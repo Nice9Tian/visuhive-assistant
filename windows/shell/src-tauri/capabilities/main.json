@@ -1,0 +1,59 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "主窗口加载的是本机后台提供的页面（http://127.0.0.1:随机端口）：只开放导入插件、同步托盘快捷启动、打开设置窗口、拖动窗口、钉在桌面、按小控件排版调整窗口大小位置，监听文件拖放，摆放和控制通用 WebView 子网页，读写更新通道，以及把别的程序窗口贴到组件上",
+  "windows": [
+    "main"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*"
+    ]
+  },
+  "permissions": [
+    "allow-import-extension",
+    "allow-set-tray-quick-launch",
+    "allow-open-detached-dialog",
+    "allow-open-settings-window",
+    "core:window:allow-start-dragging",
+    "allow-set-pinned",
+    "allow-live-wallpaper-enabled",
+    "allow-set-live-wallpaper",
+    "allow-update-channel-get",
+    "allow-set-update-channel",
+    "allow-code-update-check",
+    "allow-code-update-apply",
+    "allow-restart-app",
+    "allow-set-dialog-open",
+    "allow-set-hit-regions",
+    "allow-stick-list",
+    "allow-window-list",
+    "allow-process-metrics",
+    "allow-webview-page-layout",
+    "allow-webview-page-navigate",
+    "allow-webview-page-close",
+    "allow-webview-pages",
+    "allow-webview-register-adapter",
+    "allow-webview-adapter-action",
+    "allow-webview-semantic-snapshot",
+    "allow-stick-attach",
+    "allow-stick-attach-validated",
+    "allow-stick-detach",
+    "allow-stick-detach-generation",
+    "allow-stick-engage",
+    "allow-stick-set-maximized",
+    "allow-center-unattached-window",
+    "allow-tracking-apply",
+    "allow-tracking-release",
+    "allow-tracking-release-all",
+    "allow-tracking-close",
+    "allow-stick-sync",
+    "allow-stick-launch",
+    "allow-stick-state",
+    "allow-stick-show",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

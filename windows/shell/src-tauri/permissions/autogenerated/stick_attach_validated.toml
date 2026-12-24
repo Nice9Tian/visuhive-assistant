@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stick-attach-validated"
+description = "Enables the stick_attach_validated command without any pre-configured scope."
+commands.allow = ["stick_attach_validated"]
+
+[[permission]]
+identifier = "deny-stick-attach-validated"
+description = "Denies the stick_attach_validated command without any pre-configured scope."
+commands.deny = ["stick_attach_validated"]

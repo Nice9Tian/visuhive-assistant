@@ -1,0 +1,48 @@
+/* 活动监控面板：只管版式；颜色与线条只用主题变量，不为控件或控件外层铺底色（见 theme/theme_exception.md） */
+.activity-monitor-dialog { width: min(680px, calc(100vw - 44px)); }
+.activity-monitor-dialog .dlg-body { display: grid; gap: 12px; }
+
+.am-card { padding: 10px 12px; border-radius: 12px; box-shadow: var(--edge); display: grid; gap: 8px; }
+.am-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.am-badge { font-weight: 600; font-size: 13px; color: var(--ok); }
+.am-badge[data-mode="game"] { color: var(--accent); }
+.am-badge[data-mode="away"] { color: var(--warn); }
+.am-metric { color: var(--text); font-size: 12.5px; }
+.am-current-app { margin: 0; color: var(--text); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.am-assistant-meta { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.am-toggle-list { display: grid; gap: 8px; font-size: 13px; }
+.am-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.am-quick-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.am-quick-row button { min-height: 28px; padding: 4px 12px; font-size: 12.5px; }
+
+.am-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.am-section-head h4 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text); }
+.am-muted { color: var(--muted); font-size: 12px; }
+
+.am-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.am-item { display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+           padding: 5px 0; border-top: 1px solid var(--divider); font-size: 12.5px; }
+.am-item:first-child { border-top: none; padding-top: 0; }
+.am-item-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.am-item-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.am-empty { color: var(--muted); font-size: 12px; padding: 2px 0; }
+
+.am-board-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.am-feedback { min-height: 1.4em; margin: 10px 0 0; font-size: 12.5px; color: var(--muted); }
+.am-feedback[data-level="error"] { color: var(--error); }
+.am-feedback[data-level="ok"] { color: var(--ok); }

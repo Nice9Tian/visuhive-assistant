@@ -1,0 +1,13 @@
+<nav class="viewport-nav" data-host-overlay aria-label="窗口任务栏" hidden>
+  <div class="viewport-nav-heading" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path fill="none" stroke="currentColor" stroke-width="1.4" d="M5 3h14v5H5zm0 9h14v9H5z"/></svg></div>
+  <div class="viewport-nav-list" role="group" aria-label="可钉住的窗口"></div>
+  <div class="viewport-nav-count" aria-hidden="true"></div>
+</nav>
+<menu class="context-menu viewport-window-menu" data-host-overlay aria-label="窗口操作" hidden>
+  <li class="menu-title" data-menu-title></li>
+  <li><button type="button" data-action="open"></button></li>
+  <li><button type="button" data-action="hub">↗ 发送到 Hub</button></li>
+  <li><button type="button" data-action="quote">引用到 AI 对话</button></li>
+</menu>
+<div class="viewport-nav-tooltip" role="tooltip" id="viewport-nav-tooltip" hidden></div>
+<div class="viewport-nav-status" role="status" aria-live="polite"></div>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-center-unattached-window"
+description = "Enables the center_unattached_window command without any pre-configured scope."
+commands.allow = ["center_unattached_window"]
+
+[[permission]]
+identifier = "deny-center-unattached-window"
+description = "Denies the center_unattached_window command without any pre-configured scope."
+commands.deny = ["center_unattached_window"]

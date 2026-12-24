@@ -1,0 +1,20 @@
+# WinAuto 界面开发服务器（Vite，听 Tailscale IP，代理到本机后台），systemd 用户服务模板。装法见 devserver/README.md。
+# 占位：下面的 %h/WinAuto 是仓库 clone 的位置（%h = 家目录），clone 在别处就改这两行。
+# 监听地址固定取 `tailscale ip -4`（start.sh 里没起来就每 5 秒重试，超时退出后由 systemd 重启），不会监听 0.0.0.0。
+[Unit]
+Description=WinAuto Vite dev server (Tailscale IP -> backend on 127.0.0.1)
+Wants=winauto-backend.service
+After=winauto-backend.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/WinAuto/devserver
+EnvironmentFile=%h/.config/winauto/dev.env
+Environment=WINAUTO_VITE_HOST=tailscale
+ExecStart=/usr/bin/env bash %h/WinAuto/devserver/start.sh vite
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

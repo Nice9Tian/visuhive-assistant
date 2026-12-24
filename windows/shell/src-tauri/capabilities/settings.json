@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "设置窗口（和钉在桌面的主窗口分开的顶层窗口）：只能关掉自己，以及请主窗口打开它里面的完整设置；不继承主窗口的原生控制权限",
+  "windows": [
+    "settings"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*"
+    ]
+  },
+  "permissions": [
+    "allow-close-settings-window",
+    "allow-set-hit-regions",
+    "core:window:allow-start-dragging",
+    "core:event:allow-emit-to"
+  ]
+}

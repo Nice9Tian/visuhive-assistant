@@ -1,0 +1,52 @@
+# AI Desk Web（`web/`）
+
+公网多租户 AI Desk 第一阶段实现：零第三方运行时依赖的 Node 24 同域无状态 BFF（`web/server/`）+ 手机优先 React 19 + TypeScript + Vite 前端（`web/app/`，构建至 `web/dist/`）。
+
+## 目录结构
+
+| 路径 | 职责 |
+|---|---|
+| `web/server/` | 原生 Node 24 无状态 BFF（直接复用根目录 `mcp/crypto.mjs` 与 `assistant/src/protocol/index.ts`，零外部运行时依赖） |
+| `web/app/` | 手机优先前端应用（`base: '/ai-desk/'`，底栏「列表 / 查看」双入口，完整表格渲染、离线 KaTeX Markdown、纯文本 CSV/Markdown 编辑） |
+| `web/test/` | BFF 单元测试（`server.test.mjs`）与 Playwright `390×844` 手机视口真实浏览器 E2E 测试（`e2e.test.mjs`） |
+
+## 生产构建与启动
+
+### 1. 构建前端静态产物（输出至 `web/dist/`）
+
+```bash
+npm --prefix assistant ci
+npm --prefix web ci
+npm --prefix web run build
+```
+
+部署时将 `web/dist/` 内容同步至 nginx 静态目录（如 `/opt/visuhive-aidesk/web/ai-desk/`）；所有资源与 KaTeX 字体均离线打包在 `/ai-desk/assets/*`，零外部 CDN 请求。
+
+### 2. 启动 Node 24 BFF（无需安装 `web/node_modules` 或任何 devDependencies）
+
+```bash
+ACCOUNT_INTERNAL_SECRET_FILE=/etc/visuhive/internal.secret \
+AIDESK_LISTEN_HOST=127.0.0.1 \
+AIDESK_LISTEN_PORT=8865 \
+VISUHIVE_ACCOUNT_URL=http://127.0.0.1:8790 \
+VISUHIVE_VAULT_URL=http://127.0.0.1:8850 \
+AIDESK_ALLOWED_ORIGINS=https://visuhive.com \
+node web/server/index.mjs
+```
+
+查看全部环境变量帮助：`node web/server/index.mjs --help`（`web/server/server.mjs` 为等价入口别名）。
+
+## 本地开发与测试
+
+```bash
+npm --prefix web run typecheck
+npm --prefix web run build
+npm --prefix web test              # 运行 BFF 单测 + Playwright 390×844 E2E
+```
+
+测试脚本默认自动探测 `CHROME_BIN` / `WINAUTO_TEST_CHROME` / `/usr/bin/google-chrome`，无需额外下载浏览器二进制。
+
+## 安全模型与许可说明
+
+- **加密与上游依赖**：AI Desk BFF 通过认证会话从 VisuHive Account 获取服务端托管的 `dataKey` 在内存中加解密，并以 AES-256-GCM 密文存取于 VisuHive Vault（**服务端托管密钥的落盘加密 / Server-Managed Encryption at Rest**，非客户端零知识方案）。自托管时需配置兼容的 `VISUHIVE_ACCOUNT_URL`、`VISUHIVE_VAULT_URL`、`AIDESK_PUBLIC_ORIGIN` 与 `AIDESK_ALLOWED_ORIGINS`。
+- **许可**：本目录代码采用根目录 [`LICENSE`](../LICENSE) 的 **MIT License**。

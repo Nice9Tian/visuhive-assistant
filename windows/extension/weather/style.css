@@ -1,0 +1,52 @@
+body .weather-panel { position: relative; height: 470px; min-width: 140px; padding: 34px 18px 14px; color: var(--text); container-type: size; text-shadow: var(--text-halo); }
+/* 内容整体随控件大小缩放：基准字号取「宽度能放下」和「高度能放下」的较小者，下面的尺寸都用 em。
+   --fh 按当前这一档实际显示的内容高度来定（完整内容约 32em，去掉穿衣建议约 19em……） */
+.weather-scroll { --fw: 5.4cqw; --fh: 3.05cqh; height: 100%; overflow: auto; font-size: clamp(9px, min(var(--fw), var(--fh)), 26px); overscroll-behavior: contain; scrollbar-width: thin; padding: 0 3px; }
+.weather-scroll:focus-visible { outline: 1px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.weather-location { font-size: 1.33em; font-weight: 500; letter-spacing: .03em; overflow-wrap: anywhere; }
+.weather-region { color: var(--muted); font-size: .87em; overflow-wrap: anywhere; }
+.weather-current { display: flex; align-items: center; gap: 1.2em; margin: 1em 0 .27em; }
+.weather-icon { width: 4.8em; height: 4.8em; flex: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; filter: var(--icon-halo); }
+.weather-icon .weather-sun { stroke: var(--accent); }
+.weather-reading { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.weather-temperature { font-size: 4.4em; line-height: 1.1; font-weight: 300; letter-spacing: -.05em; }
+.weather-unit { font-size: 1.47em; vertical-align: top; margin-left: .27em; }
+.weather-condition { font-size: 1em; }
+.weather-metrics { display: flex; flex-wrap: wrap; column-gap: 1.07em; row-gap: .27em; color: var(--muted); font-size: .93em; margin-top: .8em; }
+.weather-clothes { margin-top: 1.47em; padding-top: 1em; border-top: 1px solid var(--divider); }
+.weather-eyebrow { color: var(--accent); font-size: .87em; letter-spacing: .1em; }
+.weather-clothing-now { margin: .18em 0 .32em; font-size: 1.47em; font-weight: 400; }
+.weather-clothing-day, .weather-notes { color: var(--muted); font-size: .93em; line-height: 1.65; }
+.weather-notes:empty { display: none; }
+.weather-method, .weather-updated, .weather-source { font-size: .8em; color: var(--muted); margin: .67em 0 0; }
+.weather-source { margin-top: 2px; }
+.weather-status { font-size: .93em; color: var(--muted); margin: .7em 0; }
+.weather-status:empty { display: none; }
+.weather-panel[data-stale="true"] .weather-status, .weather-outdated { color: var(--warn); }
+.weather-outdated { font-size: .93em; margin-top: 1.3em; }
+.weather-toolbar { position: absolute; top: 8px; right: 13px; z-index: 5; display: flex; gap: 4px; opacity: 0; transition: opacity 140ms; pointer-events: none; }
+.weather-panel:hover .weather-toolbar, .weather-panel:focus-within .weather-toolbar { opacity: 1; pointer-events: auto; }
+.weather-toolbar button { display: grid; place-items: center; height: 29px; width: 29px; min-height: 29px; padding: 0; border-radius: 8px; font-size: 20px; }
+.weather-panel button:focus-visible, .weather-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.weather-empty { padding: .67em 0; font-size: 1em; }
+.weather-dialog { width: min(480px, calc(100vw - 28px)); max-height: calc(100vh - 28px); overflow: auto; padding: 24px; font-size: 15px; }
+.weather-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.weather-dialog-head h2 { font-size: 22px; color: var(--text); margin: 0; }
+.weather-dialog-head button { min-width: 32px; padding: 4px; }
+.weather-search-form label { display: block; margin-bottom: 7px; }
+.weather-search-row { display: flex; gap: 8px; }
+.weather-search-row input { min-width: 0; width: 100%; border-radius: 8px; padding: 9px; font: inherit; }
+.weather-search-row input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.weather-results { display: grid; gap: 8px; }
+.weather-results button { text-align: left; font-size: 15px; overflow-wrap: anywhere; }
+.weather-results small { display: block; font-size: 13px; color: var(--muted); }
+.weather-search-status { color: var(--muted); }
+.weather-about { margin-top: 22px; font-size: 13px; color: var(--muted); }
+.weather-about a { color: var(--accent); }
+@container (width < 240px) { .weather-scroll { --fw: 9cqw; } .weather-current { gap: .55em; } .weather-icon { width: 3em; height: 3em; } }
+/* 控件小了先不显示穿衣建议，再小就只留地点、温度和天气 */
+@container (height < 360px) or (width < 190px) { .weather-scroll { --fh: 5.2cqh; } .weather-clothes, .weather-method { display: none; } }
+@container (height < 250px) { .weather-scroll { --fh: 7cqh; } .weather-updated, .weather-source, .weather-region { display: none; } }
+@container (height < 180px) { .weather-scroll { --fh: 9.5cqh; } .weather-metrics { display: none; } .weather-current { margin-top: .4em; } }
+@media (hover: none) { .weather-toolbar { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: reduce) { .weather-toolbar { transition: none; } }

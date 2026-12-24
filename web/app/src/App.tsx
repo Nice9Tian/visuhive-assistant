@@ -1,0 +1,1096 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEFAULT_AIDESK_BASE_PATH,
+  DEFAULT_MEMORY_CATEGORY,
+  buildAiDeskFilePath,
+  buildAiDeskItemPath,
+  buildAiDeskMemoryPath,
+  itemPayloadToPlainText,
+  normalizeMemoryCategory,
+  normalizeMemoryTags,
+  parseAiDeskRoute,
+  plainTextToItemPayload,
+  sortMemoryManifestItems,
+  type NotebookGroup,
+} from '@visuhive/assistant';
+import {
+  ApiError,
+  NotLoggedInError,
+  createMemory,
+  deleteFile,
+  deleteMemory,
+  fetchBootstrap,
+  fetchFiles,
+  fetchItem,
+  fetchManifest,
+  fetchMemories,
+  fetchMemory,
+  patchFile,
+  saveItem,
+  updateMemory,
+} from './api.ts';
+import { BottomNav } from './components/BottomNav.tsx';
+import { FileView } from './components/FileView.tsx';
+import { ItemView } from './components/ItemView.tsx';
+import { ListView } from './components/ListView.tsx';
+import { MemoryView } from './components/MemoryView.tsx';
+import type {
+  AccountInfo,
+  ActiveTab,
+  BlobUsageInfo,
+  FileManifestItem,
+  ListSection,
+  LoadedItem,
+  ManifestItemSummary,
+  MemoryDraft,
+  MemoryItemPayload,
+  MemoryManifestItem,
+  ViewMode,
+} from './types.ts';
+
+const LIST_CANONICAL_PATH = `${DEFAULT_AIDESK_BASE_PATH}/`;
+const MEMORY_LIST_CANONICAL_PATH = buildAiDeskMemoryPath();
+
+const EMPTY_MEMORY_DRAFT: MemoryDraft = {
+  title: '',
+  category: DEFAULT_MEMORY_CATEGORY,
+  tagsInput: '',
+  summary: '',
+  pinned: false,
+  content: '',
+};
+
+function memoryToDraft(mem: MemoryItemPayload): MemoryDraft {
+  return {
+    title: mem.title,
+    category: mem.category || DEFAULT_MEMORY_CATEGORY,
+    tagsInput: mem.tags.join(', '),
+    summary: mem.summary || '',
+    pinned: Boolean(mem.pinned),
+    content: mem.content || '',
+  };
+}
+
+function isMemoryDraftEqual(a: MemoryDraft, b: MemoryDraft): boolean {
+  return (
+    a.title === b.title
+    && a.category === b.category
+    && a.tagsInput === b.tagsInput
+    && a.summary === b.summary
+    && a.pinned === b.pinned
+    && a.content === b.content
+  );
+}
+
+function memoryPayloadToManifestItem(mem: MemoryItemPayload): MemoryManifestItem {
+  return {
+    id: mem.id,
+    title: mem.title,
+    category: mem.category,
+    tags: mem.tags,
+    summary: mem.summary,
+    pinned: Boolean(mem.pinned),
+    createdAt: mem.createdAt,
+    updatedAt: mem.updatedAt,
+  };
+}
+
+export function App() {
+  const initialRouteRef = useRef(
+    parseAiDeskRoute(window.location.pathname, window.location.search),
+  );
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(
+    initialRouteRef.current.view === 'list' ? 'list' : 'view',
+  );
+  const [listSection, setListSection] = useState<ListSection>(() => {
+    const r = initialRouteRef.current;
+    if (r.view === 'file') return 'files';
+    if (r.view === 'memory') return 'memory';
+    if (r.view === 'list' && r.section === 'memory') return 'memory';
+    return 'notebook';
+  });
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    const r = initialRouteRef.current;
+    if (r.view === 'file') return 'file';
+    if (r.view === 'memory') return 'memory';
+    return 'item';
+  });
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(
+    initialRouteRef.current.view === 'item' ? initialRouteRef.current.itemId : null,
+  );
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(
+    initialRouteRef.current.view === 'file' ? initialRouteRef.current.fileId : null,
+  );
+  const [selectedMemoryId, setSelectedMemoryId] = useState<string | null>(
+    initialRouteRef.current.view === 'memory' ? initialRouteRef.current.memoryId : null,
+  );
+
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [csrfToken, setCsrfToken] = useState<string>('');
+  const [head, setHead] = useState<number>(0);
+  const [groups, setGroups] = useState<NotebookGroup[]>([]);
+  const [items, setItems] = useState<ManifestItemSummary[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listRefreshing, setListRefreshing] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [files, setFiles] = useState<FileManifestItem[]>([]);
+  const [filesUsage, setFilesUsage] = useState<BlobUsageInfo | null>(null);
+  const [filesLoaded, setFilesLoaded] = useState(false);
+  const [filesLoading, setFilesLoading] = useState(initialRouteRef.current.view === 'file');
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [fileBusy, setFileBusy] = useState(false);
+  const [fileActionError, setFileActionError] = useState<string | null>(null);
+
+  const [loadedItem, setLoadedItem] = useState<LoadedItem | null>(null);
+  const [itemLoading, setItemLoading] = useState(initialRouteRef.current.view === 'item');
+  const [itemLoadError, setItemLoadError] = useState<string | null>(null);
+
+  const [memories, setMemories] = useState<MemoryManifestItem[]>([]);
+  const [memoriesLoaded, setMemoriesLoaded] = useState(false);
+  const [memoriesLoading, setMemoriesLoading] = useState(
+    initialRouteRef.current.view === 'list' && initialRouteRef.current.section === 'memory',
+  );
+  const [memoriesError, setMemoriesError] = useState<string | null>(null);
+
+  const [loadedMemory, setLoadedMemory] = useState<MemoryItemPayload | null>(null);
+  const [loadedMemoryVersion, setLoadedMemoryVersion] = useState<number>(0);
+  const [memoryLoading, setMemoryLoading] = useState(initialRouteRef.current.view === 'memory');
+  const [memoryLoadError, setMemoryLoadError] = useState<string | null>(null);
+  const [memoryCreating, setMemoryCreating] = useState(false);
+  const [memoryEditing, setMemoryEditing] = useState(false);
+  const [originalMemoryDraft, setOriginalMemoryDraft] = useState<MemoryDraft>(EMPTY_MEMORY_DRAFT);
+  const [memoryDraft, setMemoryDraft] = useState<MemoryDraft>(EMPTY_MEMORY_DRAFT);
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryDeleting, setMemoryDeleting] = useState(false);
+  const [memoryEditError, setMemoryEditError] = useState<string | null>(null);
+  const [memoryConflictInfo, setMemoryConflictInfo] = useState<{ currentVersion?: number; message: string } | null>(null);
+
+  const [isEditing, setIsEditing] = useState(false);
+  const [originalEditText, setOriginalEditText] = useState('');
+  const [draftText, setDraftText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [conflictInfo, setConflictInfo] = useState<{ currentVersion?: number; message: string } | null>(null);
+
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null);
+
+  const itemLoadSeqRef = useRef(0);
+  const filesLoadSeqRef = useRef(0);
+  const memoriesLoadSeqRef = useRef(0);
+  const memoryDetailSeqRef = useRef(0);
+  const statusTimerRef = useRef<number | null>(null);
+  const headRef = useRef(head);
+  headRef.current = head;
+  const isEditingRef = useRef(isEditing || memoryEditing || memoryCreating);
+  isEditingRef.current = isEditing || memoryEditing || memoryCreating;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const selectedItemIdRef = useRef(selectedItemId);
+  selectedItemIdRef.current = selectedItemId;
+  const selectedMemoryIdRef = useRef(selectedMemoryId);
+  selectedMemoryIdRef.current = selectedMemoryId;
+
+  const isDirty =
+    (isEditing && draftText !== originalEditText)
+    || ((memoryCreating || memoryEditing) && !isMemoryDraftEqual(memoryDraft, originalMemoryDraft));
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  const selectedFile = useMemo(
+    () => (selectedFileId ? files.find((f) => f.id === selectedFileId) ?? null : null),
+    [files, selectedFileId],
+  );
+
+  const flashStatus = useCallback((msg: string) => {
+    setStatusMessage(msg);
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+    }
+    statusTimerRef.current = window.setTimeout(() => {
+      setStatusMessage(null);
+      statusTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current !== null) {
+        window.clearTimeout(statusTimerRef.current);
+      }
+    };
+  }, []);
+
+  const loadFilesList = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+    const seq = ++filesLoadSeqRef.current;
+    if (!silent) {
+      setFilesLoading(true);
+      setFilesError(null);
+    }
+    try {
+      const res = await fetchFiles();
+      if (seq !== filesLoadSeqRef.current) return;
+      setFiles(res.files);
+      setFilesUsage(res.usage);
+      setFilesLoaded(true);
+      setFilesError(null);
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (seq !== filesLoadSeqRef.current) return;
+      setFilesError(err instanceof ApiError ? err.message : '加载文件列表失败，请重试。');
+    } finally {
+      if (seq === filesLoadSeqRef.current) {
+        setFilesLoading(false);
+      }
+    }
+  }, []);
+
+  const loadMemoriesList = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+    const seq = ++memoriesLoadSeqRef.current;
+    if (!silent) {
+      setMemoriesLoading(true);
+      setMemoriesError(null);
+    }
+    try {
+      const res = await fetchMemories();
+      if (seq !== memoriesLoadSeqRef.current) return;
+      setMemories(sortMemoryManifestItems(res.memories));
+      setMemoriesLoaded(true);
+      setMemoriesError(null);
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (seq !== memoriesLoadSeqRef.current) return;
+      setMemoriesError(err instanceof ApiError ? err.message : '加载记忆列表失败，请重试。');
+    } finally {
+      if (seq === memoriesLoadSeqRef.current) {
+        setMemoriesLoading(false);
+      }
+    }
+  }, []);
+
+  const loadMemoryById = useCallback(async (id: string, { silent = false }: { silent?: boolean } = {}) => {
+    const seq = ++memoryDetailSeqRef.current;
+    if (!silent) {
+      setMemoryLoading(true);
+      setMemoryLoadError(null);
+    }
+    try {
+      const res = await fetchMemory(id);
+      if (seq !== memoryDetailSeqRef.current) return;
+      setLoadedMemory(res.memory);
+      setLoadedMemoryVersion(res.version);
+      setMemoryLoadError(null);
+      setMemories((prev) => {
+        const entry = memoryPayloadToManifestItem(res.memory);
+        const exists = prev.some((m) => m.id === entry.id);
+        return sortMemoryManifestItems(
+          exists ? prev.map((m) => (m.id === entry.id ? entry : m)) : [...prev, entry],
+        );
+      });
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (seq !== memoryDetailSeqRef.current) return;
+      const msg = err instanceof ApiError ? err.message : '加载记忆失败，请重试。';
+      setMemoryLoadError(msg);
+      if (!silent) {
+        setLoadedMemory((prev) => (prev?.id === id ? prev : null));
+      }
+    } finally {
+      if (seq === memoryDetailSeqRef.current) {
+        setMemoryLoading(false);
+      }
+    }
+  }, []);
+
+  const loadItemById = useCallback(async (id: string, { silent = false }: { silent?: boolean } = {}) => {
+    const seq = ++itemLoadSeqRef.current;
+    if (!silent) {
+      setItemLoading(true);
+      setItemLoadError(null);
+    }
+    try {
+      const res = await fetchItem(id);
+      if (seq !== itemLoadSeqRef.current) return;
+      setLoadedItem(res.item);
+      setHead((prev) => Math.max(prev, res.head));
+      setItemLoadError(null);
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === res.item.id
+            ? {
+                ...entry,
+                version: res.item.version,
+                updatedAt: res.item.updatedAt,
+                writer: res.item.writer,
+              }
+            : entry,
+        ),
+      );
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (seq !== itemLoadSeqRef.current) return;
+      const msg = err instanceof ApiError ? err.message : '加载条目失败，请重试。';
+      setItemLoadError(msg);
+      if (!silent) {
+        setLoadedItem((prev) => (prev?.id === id ? prev : null));
+      }
+    } finally {
+      if (seq === itemLoadSeqRef.current) {
+        setItemLoading(false);
+      }
+    }
+  }, []);
+
+  // 启动加载：并发 bootstrap + （若深链直达）单条目内容或文件列表
+  useEffect(() => {
+    let cancelled = false;
+    const initRoute = initialRouteRef.current;
+
+    const runBootstrap = async () => {
+      setListLoading(true);
+      setListError(null);
+      try {
+        const res = await fetchBootstrap();
+        if (cancelled) return;
+        setAccount(res.account);
+        setCsrfToken(res.csrfToken);
+        setHead(res.head);
+        setGroups(res.groups);
+        setItems(res.items);
+        setBootstrapped(true);
+        if (initRoute.needsNormalize) {
+          window.history.replaceState(null, '', initRoute.canonicalPath);
+        }
+      } catch (err) {
+        if (err instanceof NotLoggedInError || cancelled) return;
+        setListError(err instanceof ApiError ? err.message : '加载清单失败，请重试。');
+      } finally {
+        if (!cancelled) setListLoading(false);
+      }
+    };
+
+    void runBootstrap();
+    if (initRoute.view === 'item' && initRoute.itemId) {
+      void loadItemById(initRoute.itemId);
+    } else if (initRoute.view === 'file' && initRoute.fileId) {
+      void loadFilesList();
+    } else if (initRoute.view === 'memory' && initRoute.memoryId) {
+      void loadMemoryById(initRoute.memoryId);
+    } else if (initRoute.view === 'list' && initRoute.section === 'memory') {
+      void loadMemoriesList();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadFilesList, loadItemById, loadMemoriesList, loadMemoryById]);
+
+  // 未保存改动时拦截关闭/刷新标签页
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  // 后台切回自动增量同步（仅查看模式下触发，不干扰编辑中的草稿）
+  useEffect(() => {
+    if (!bootstrapped) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isEditingRef.current) return;
+
+      void (async () => {
+        try {
+          const res = await fetchManifest(headRef.current);
+          if (!res.changed) return;
+          setHead(res.head);
+          setGroups(res.groups);
+          setItems(res.items);
+          if (
+            activeTabRef.current === 'view'
+            && viewModeRef.current === 'item'
+            && selectedItemIdRef.current
+            && !isEditingRef.current
+          ) {
+            await loadItemById(selectedItemIdRef.current, { silent: true });
+          } else if (
+            activeTabRef.current === 'view'
+            && viewModeRef.current === 'memory'
+            && selectedMemoryIdRef.current
+            && !isEditingRef.current
+          ) {
+            await loadMemoryById(selectedMemoryIdRef.current, { silent: true });
+          }
+          flashStatus('已同步最新内容');
+        } catch (err) {
+          if (err instanceof NotLoggedInError) return;
+          // 后台静默同步失败不打断阅读
+        }
+      })();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [bootstrapped, flashStatus, loadItemById, loadMemoryById]);
+
+  const resetEditState = useCallback(() => {
+    setIsEditing(false);
+    setOriginalEditText('');
+    setDraftText('');
+    setEditError(null);
+    setConflictInfo(null);
+    setSaving(false);
+    setMemoryCreating(false);
+    setMemoryEditing(false);
+    setOriginalMemoryDraft(EMPTY_MEMORY_DRAFT);
+    setMemoryDraft(EMPTY_MEMORY_DRAFT);
+    setMemoryEditError(null);
+    setMemoryConflictInfo(null);
+    setMemorySaving(false);
+  }, []);
+
+  const guardUnsavedLeave = useCallback((action: () => void) => {
+    if (isDirtyRef.current) {
+      setPendingLeaveAction(() => action);
+      return;
+    }
+    resetEditState();
+    action();
+  }, [resetEditState]);
+
+  // 响应浏览器前进/后退
+  useEffect(() => {
+    const onPopState = () => {
+      const route = parseAiDeskRoute(window.location.pathname, window.location.search);
+      resetEditState();
+      setFileActionError(null);
+      if (route.view === 'memory' && route.memoryId) {
+        setSelectedMemoryId(route.memoryId);
+        setListSection('memory');
+        setViewMode('memory');
+        setActiveTab('view');
+        void loadMemoryById(route.memoryId);
+      } else if (route.view === 'file' && route.fileId) {
+        setSelectedFileId(route.fileId);
+        setListSection('files');
+        setViewMode('file');
+        setActiveTab('view');
+        void loadFilesList({ silent: filesLoaded });
+      } else if (route.view === 'item' && route.itemId) {
+        setSelectedItemId(route.itemId);
+        setListSection('notebook');
+        setViewMode('item');
+        setActiveTab('view');
+        void loadItemById(route.itemId);
+      } else {
+        if (route.view === 'list' && route.section === 'memory') {
+          setListSection('memory');
+          if (!memoriesLoaded) void loadMemoriesList();
+        }
+        setActiveTab('list');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [filesLoaded, loadFilesList, loadItemById, loadMemoriesList, loadMemoryById, memoriesLoaded, resetEditState]);
+
+  const handleSelectListSection = useCallback((section: ListSection) => {
+    setListSection(section);
+    const targetPath = section === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    if (section === 'files' && !filesLoaded && !filesLoading) {
+      void loadFilesList();
+    } else if (section === 'memory' && !memoriesLoaded && !memoriesLoading) {
+      void loadMemoriesList();
+    }
+  }, [filesLoaded, filesLoading, loadFilesList, loadMemoriesList, memoriesLoaded, memoriesLoading]);
+
+  const handleManualRefresh = useCallback(async () => {
+    setListRefreshing(true);
+    setListError(null);
+    try {
+      if (listSection === 'files') {
+        await loadFilesList();
+        flashStatus('已刷新');
+      } else if (listSection === 'memory') {
+        await loadMemoriesList();
+        flashStatus('已刷新');
+      } else {
+        const res = await fetchManifest();
+        if (res.changed) {
+          setHead(res.head);
+          setGroups(res.groups);
+          setItems(res.items);
+        }
+        flashStatus('已刷新');
+      }
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setListError(err instanceof ApiError ? err.message : '刷新失败，请稍后重试。');
+    } finally {
+      setListRefreshing(false);
+    }
+  }, [flashStatus, listSection, loadFilesList, loadMemoriesList]);
+
+  const handleOpenItem = useCallback((summary: ManifestItemSummary) => {
+    const targetPath = buildAiDeskItemPath(summary.id);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    resetEditState();
+    setSelectedItemId(summary.id);
+    setViewMode('item');
+    setActiveTab('view');
+    if (loadedItem?.id !== summary.id) {
+      setLoadedItem(null);
+    }
+    void loadItemById(summary.id);
+  }, [loadItemById, loadedItem?.id, resetEditState]);
+
+  const handleOpenFile = useCallback((file: FileManifestItem) => {
+    const targetPath = buildAiDeskFilePath(file.id);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    resetEditState();
+    setFileActionError(null);
+    setSelectedFileId(file.id);
+    setViewMode('file');
+    setActiveTab('view');
+  }, [resetEditState]);
+
+  const handleOpenMemory = useCallback((summary: MemoryManifestItem) => {
+    const targetPath = buildAiDeskMemoryPath(summary.id);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    resetEditState();
+    setSelectedMemoryId(summary.id);
+    setListSection('memory');
+    setViewMode('memory');
+    setActiveTab('view');
+    if (loadedMemory?.id !== summary.id) {
+      setLoadedMemory(null);
+      setLoadedMemoryVersion(0);
+    }
+    void loadMemoryById(summary.id);
+  }, [loadMemoryById, loadedMemory?.id, resetEditState]);
+
+  const handleStartCreateMemory = useCallback(() => {
+    if (window.location.pathname !== MEMORY_LIST_CANONICAL_PATH) {
+      window.history.pushState(null, '', MEMORY_LIST_CANONICAL_PATH);
+    }
+    resetEditState();
+    setMemoryCreating(true);
+    setOriginalMemoryDraft(EMPTY_MEMORY_DRAFT);
+    setMemoryDraft(EMPTY_MEMORY_DRAFT);
+    setListSection('memory');
+    setViewMode('memory');
+    setActiveTab('view');
+  }, [resetEditState]);
+
+  const navigateToList = useCallback((targetSection?: ListSection) => {
+    const effective = targetSection ?? listSection;
+    const targetPath = effective === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    if (targetSection) {
+      setListSection(targetSection);
+    }
+    if (effective === 'memory' && !memoriesLoaded && !memoriesLoading) {
+      void loadMemoriesList();
+    } else if (effective === 'files' && !filesLoaded && !filesLoading) {
+      void loadFilesList();
+    }
+    setActiveTab('list');
+  }, [filesLoaded, filesLoading, listSection, loadFilesList, loadMemoriesList, memoriesLoaded, memoriesLoading]);
+
+  const handleBackToList = useCallback(() => {
+    guardUnsavedLeave(() => navigateToList('notebook'));
+  }, [guardUnsavedLeave, navigateToList]);
+
+  const handleBackToFilesList = useCallback(() => {
+    setFileActionError(null);
+    navigateToList('files');
+  }, [navigateToList]);
+
+  const handleBackToMemoryList = useCallback(() => {
+    guardUnsavedLeave(() => navigateToList('memory'));
+  }, [guardUnsavedLeave, navigateToList]);
+
+  const handleSelectTab = useCallback((tab: ActiveTab) => {
+    if (tab === activeTab) return;
+    if (tab === 'list') {
+      guardUnsavedLeave(() => navigateToList());
+      return;
+    }
+    // 切到「查看」页：恢复最近打开的条目、文件或记忆
+    if (viewMode === 'memory' && selectedMemoryId) {
+      const targetPath = buildAiDeskMemoryPath(selectedMemoryId);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+      if (!loadedMemory || loadedMemory.id !== selectedMemoryId) {
+        void loadMemoryById(selectedMemoryId);
+      }
+    } else if (viewMode === 'file' && selectedFileId) {
+      const targetPath = buildAiDeskFilePath(selectedFileId);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+      if (!filesLoaded && !filesLoading) {
+        void loadFilesList();
+      }
+    } else if (selectedItemId) {
+      const targetPath = buildAiDeskItemPath(selectedItemId);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+      if (!loadedItem || loadedItem.id !== selectedItemId) {
+        void loadItemById(selectedItemId);
+      }
+    }
+    setActiveTab('view');
+  }, [
+    activeTab,
+    filesLoaded,
+    filesLoading,
+    guardUnsavedLeave,
+    loadFilesList,
+    loadItemById,
+    loadMemoryById,
+    loadedItem,
+    loadedMemory,
+    navigateToList,
+    selectedFileId,
+    selectedItemId,
+    selectedMemoryId,
+    viewMode,
+  ]);
+
+  const handleRenameFile = useCallback(async (
+    id: string,
+    patch: { title: string; group: string; summary: string },
+  ): Promise<boolean> => {
+    setFileBusy(true);
+    setFileActionError(null);
+    try {
+      const res = await patchFile(id, { ...patch, csrfToken });
+      setFiles((prev) => prev.map((f) => (f.id === id ? res.file : f)));
+      flashStatus('已更新');
+      return true;
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return false;
+      setFileActionError(err instanceof ApiError ? err.message : '更新文件信息失败，请重试。');
+      return false;
+    } finally {
+      setFileBusy(false);
+    }
+  }, [csrfToken, flashStatus]);
+
+  const handleDeleteFile = useCallback(async (id: string) => {
+    setFileBusy(true);
+    setFileActionError(null);
+    try {
+      const res = await deleteFile(id, { csrfToken });
+      setFiles((prev) => prev.filter((f) => f.id !== id));
+      if (res.usage) {
+        setFilesUsage(res.usage);
+      }
+      setSelectedFileId((prev) => (prev === id ? null : prev));
+      navigateToList('files');
+      flashStatus('已删除文件');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setFileActionError(err instanceof ApiError ? err.message : '删除文件失败，请重试。');
+    } finally {
+      setFileBusy(false);
+    }
+  }, [csrfToken, flashStatus, navigateToList]);
+
+  const handleEnterEdit = useCallback(() => {
+    if (!loadedItem) return;
+    const plain = itemPayloadToPlainText(loadedItem.kind, loadedItem.payload);
+    setOriginalEditText(plain);
+    setDraftText(plain);
+    setEditError(null);
+    setConflictInfo(null);
+    setIsEditing(true);
+  }, [loadedItem]);
+
+  const handleCancelEdit = useCallback(() => {
+    resetEditState();
+  }, [resetEditState]);
+
+  const handleChangeDraft = useCallback((text: string) => {
+    setDraftText(text);
+    setEditError(null);
+  }, []);
+
+  const handleSaveAndView = useCallback(async () => {
+    if (!loadedItem || saving) return;
+
+    if (draftText === originalEditText) {
+      resetEditState();
+      return;
+    }
+
+    const decoded = plainTextToItemPayload(loadedItem.kind, draftText);
+    if (!decoded.ok) {
+      setEditError(decoded.error);
+      setConflictInfo(null);
+      return;
+    }
+
+    setSaving(true);
+    setEditError(null);
+    setConflictInfo(null);
+
+    try {
+      const res = await saveItem(loadedItem.id, {
+        baseVersion: loadedItem.version,
+        payload: decoded.payload,
+        csrfToken,
+      });
+      setLoadedItem(res.item);
+      setHead((prev) => Math.max(prev, res.head));
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === res.item.id
+            ? {
+                ...entry,
+                version: res.item.version,
+                updatedAt: res.item.updatedAt,
+                writer: res.item.writer,
+              }
+            : entry,
+        ),
+      );
+      resetEditState();
+      flashStatus('已保存');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (err instanceof ApiError && err.status === 409 && err.code === 'conflict') {
+        setConflictInfo({
+          currentVersion: err.currentVersion,
+          message: err.message,
+        });
+      } else {
+        setEditError(err instanceof ApiError ? err.message : '保存失败，请重试。');
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [csrfToken, draftText, flashStatus, loadedItem, originalEditText, resetEditState, saving]);
+
+  const handleDiscardAndReloadLatest = useCallback(() => {
+    if (!loadedItem) return;
+    resetEditState();
+    void loadItemById(loadedItem.id);
+    flashStatus('已加载云端最新版');
+  }, [flashStatus, loadItemById, loadedItem, resetEditState]);
+
+  const handleEnterMemoryEdit = useCallback(() => {
+    if (!loadedMemory) return;
+    const initial = memoryToDraft(loadedMemory);
+    setOriginalMemoryDraft(initial);
+    setMemoryDraft(initial);
+    setMemoryEditError(null);
+    setMemoryConflictInfo(null);
+    setMemoryCreating(false);
+    setMemoryEditing(true);
+  }, [loadedMemory]);
+
+  const handleCancelMemoryEdit = useCallback(() => {
+    const wasCreating = memoryCreating;
+    resetEditState();
+    if (wasCreating) {
+      navigateToList('memory');
+    }
+  }, [memoryCreating, navigateToList, resetEditState]);
+
+  const handleChangeMemoryDraft = useCallback((patch: Partial<MemoryDraft>) => {
+    setMemoryDraft((prev) => ({ ...prev, ...patch }));
+    setMemoryEditError(null);
+  }, []);
+
+  const handleSaveMemory = useCallback(async () => {
+    if (memorySaving || memoryDeleting) return;
+    const cleanTitle = memoryDraft.title.trim();
+    if (!cleanTitle) {
+      setMemoryEditError('记忆标题不能为空。');
+      setMemoryConflictInfo(null);
+      return;
+    }
+
+    const category = normalizeMemoryCategory(memoryDraft.category);
+    const tags = normalizeMemoryTags(memoryDraft.tagsInput);
+    const summary = memoryDraft.summary.trim();
+
+    if (memoryCreating) {
+      setMemorySaving(true);
+      setMemoryEditError(null);
+      setMemoryConflictInfo(null);
+      try {
+        const res = await createMemory({
+          title: cleanTitle,
+          category,
+          tags,
+          summary,
+          pinned: memoryDraft.pinned,
+          content: memoryDraft.content,
+          csrfToken,
+        });
+        const entry = memoryPayloadToManifestItem(res.memory);
+        setMemories((prev) =>
+          sortMemoryManifestItems([...prev.filter((m) => m.id !== entry.id), entry]),
+        );
+        setMemoriesLoaded(true);
+        setSelectedMemoryId(res.memory.id);
+        setLoadedMemory(res.memory);
+        setLoadedMemoryVersion(res.version);
+        const targetPath = buildAiDeskMemoryPath(res.memory.id);
+        if (window.location.pathname !== targetPath) {
+          window.history.pushState(null, '', targetPath);
+        }
+        resetEditState();
+        flashStatus('已新建记忆');
+      } catch (err) {
+        if (err instanceof NotLoggedInError) return;
+        setMemoryEditError(err instanceof ApiError ? err.message : '新建记忆失败，请重试。');
+      } finally {
+        setMemorySaving(false);
+      }
+      return;
+    }
+
+    if (!loadedMemory) return;
+    if (isMemoryDraftEqual(memoryDraft, originalMemoryDraft)) {
+      resetEditState();
+      return;
+    }
+
+    setMemorySaving(true);
+    setMemoryEditError(null);
+    setMemoryConflictInfo(null);
+    try {
+      const res = await updateMemory(loadedMemory.id, {
+        baseVersion: loadedMemoryVersion,
+        title: cleanTitle,
+        category,
+        tags,
+        summary,
+        pinned: memoryDraft.pinned,
+        content: memoryDraft.content,
+        csrfToken,
+      });
+      const entry = memoryPayloadToManifestItem(res.memory);
+      setLoadedMemory(res.memory);
+      setLoadedMemoryVersion(res.version);
+      setMemories((prev) =>
+        sortMemoryManifestItems([...prev.filter((m) => m.id !== entry.id), entry]),
+      );
+      resetEditState();
+      flashStatus('已保存');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (err instanceof ApiError && err.status === 409 && err.code === 'conflict') {
+        setMemoryConflictInfo({
+          currentVersion: err.currentVersion,
+          message: err.message,
+        });
+      } else {
+        setMemoryEditError(err instanceof ApiError ? err.message : '保存记忆失败，请重试。');
+      }
+    } finally {
+      setMemorySaving(false);
+    }
+  }, [
+    csrfToken,
+    flashStatus,
+    loadedMemory,
+    loadedMemoryVersion,
+    memoryCreating,
+    memoryDeleting,
+    memoryDraft,
+    memorySaving,
+    originalMemoryDraft,
+    resetEditState,
+  ]);
+
+  const handleDiscardMemoryAndReload = useCallback(() => {
+    if (!loadedMemory) return;
+    resetEditState();
+    void loadMemoryById(loadedMemory.id);
+    flashStatus('已加载云端最新版');
+  }, [flashStatus, loadMemoryById, loadedMemory, resetEditState]);
+
+  const handleDeleteMemory = useCallback(async (id: string) => {
+    setMemoryDeleting(true);
+    setMemoryEditError(null);
+    try {
+      await deleteMemory(id, { csrfToken });
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+      setSelectedMemoryId((prev) => (prev === id ? null : prev));
+      setLoadedMemory((prev) => (prev?.id === id ? null : prev));
+      setLoadedMemoryVersion(0);
+      resetEditState();
+      navigateToList('memory');
+      flashStatus('已删除记忆');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setMemoryEditError(err instanceof ApiError ? err.message : '删除记忆失败，请重试。');
+    } finally {
+      setMemoryDeleting(false);
+    }
+  }, [csrfToken, flashStatus, navigateToList, resetEditState]);
+
+  const handleConfirmLeave = useCallback(() => {
+    const action = pendingLeaveAction;
+    setPendingLeaveAction(null);
+    resetEditState();
+    action?.();
+  }, [pendingLeaveAction, resetEditState]);
+
+  return (
+    <div className="app-root">
+      <main className="app-main">
+        {activeTab === 'list' ? (
+          <ListView
+            account={account}
+            listSection={listSection}
+            groups={groups}
+            items={items}
+            selectedItemId={selectedItemId}
+            loading={listLoading}
+            refreshing={listRefreshing}
+            error={listError}
+            files={files}
+            filesUsage={filesUsage}
+            selectedFileId={selectedFileId}
+            filesLoading={filesLoading}
+            filesError={filesError}
+            memories={memories}
+            selectedMemoryId={selectedMemoryId}
+            memoriesLoading={memoriesLoading}
+            memoriesError={memoriesError}
+            statusMessage={statusMessage}
+            onSelectListSection={handleSelectListSection}
+            onRefresh={() => void handleManualRefresh()}
+            onOpenItem={handleOpenItem}
+            onOpenFile={handleOpenFile}
+            onOpenMemory={handleOpenMemory}
+            onCreateMemory={handleStartCreateMemory}
+          />
+        ) : viewMode === 'memory' ? (
+          <MemoryView
+            memory={loadedMemory}
+            version={loadedMemoryVersion}
+            requestedMemoryId={selectedMemoryId}
+            loading={memoryLoading}
+            loadError={memoryLoadError}
+            isCreating={memoryCreating}
+            isEditing={memoryEditing}
+            draft={memoryDraft}
+            saving={memorySaving}
+            deleting={memoryDeleting}
+            editError={memoryEditError}
+            conflictInfo={memoryConflictInfo}
+            statusMessage={statusMessage}
+            onBackToList={handleBackToMemoryList}
+            onRetryLoad={() => {
+              if (selectedMemoryId) void loadMemoryById(selectedMemoryId);
+            }}
+            onEnterEdit={handleEnterMemoryEdit}
+            onCancelEdit={handleCancelMemoryEdit}
+            onChangeDraft={handleChangeMemoryDraft}
+            onSave={() => void handleSaveMemory()}
+            onDiscardAndReloadLatest={handleDiscardMemoryAndReload}
+            onDelete={handleDeleteMemory}
+          />
+        ) : viewMode === 'file' ? (
+          <FileView
+            file={selectedFile}
+            requestedFileId={selectedFileId}
+            loading={filesLoading}
+            loadError={filesError}
+            statusMessage={statusMessage}
+            busy={fileBusy}
+            actionError={fileActionError}
+            onBackToList={handleBackToFilesList}
+            onRetryLoad={() => void loadFilesList()}
+            onRenameFile={handleRenameFile}
+            onDeleteFile={handleDeleteFile}
+          />
+        ) : (
+          <ItemView
+            item={loadedItem}
+            requestedItemId={selectedItemId}
+            loading={itemLoading}
+            loadError={itemLoadError}
+            isEditing={isEditing}
+            draftText={draftText}
+            saving={saving}
+            editError={editError}
+            conflictInfo={conflictInfo}
+            statusMessage={statusMessage}
+            onBackToList={handleBackToList}
+            onRetryLoad={() => {
+              if (selectedItemId) void loadItemById(selectedItemId);
+            }}
+            onEnterEdit={handleEnterEdit}
+            onCancelEdit={handleCancelEdit}
+            onSaveAndView={() => void handleSaveAndView()}
+            onChangeDraft={handleChangeDraft}
+            onDiscardAndReloadLatest={handleDiscardAndReloadLatest}
+          />
+        )}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        hasDirtyDraft={isDirty}
+      />
+
+      {pendingLeaveAction && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="leave-dialog-title">
+          <div className="modal-card">
+            <h2 id="leave-dialog-title" className="modal-card__title">放弃未保存的修改？</h2>
+            <p className="modal-card__desc">
+              你刚才编辑的内容还没有保存。离开后未保存的草稿会丢失。
+            </p>
+            <div className="modal-card__actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={() => setPendingLeaveAction(null)}
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger"
+                onClick={handleConfirmLeave}
+              >
+                放弃修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

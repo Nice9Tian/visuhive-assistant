@@ -1,0 +1,627 @@
+/**
+ * AI Desk 跨端协议类型与运行时校验辅助函数。
+ * 与仓库根目录 `mcp/notebook-tools.mjs` 及桌面端 `windows/extension/table/main.py` 严格对齐。
+ */
+
+export const MANIFEST_KEY = 'notebook.json';
+export const FILES_MANIFEST_KEY = 'files.json';
+export const MEMORY_MANIFEST_KEY = 'memory.json';
+export const MEMORY_ID_RE = /^mem_[a-z0-9_-]{4,64}$/;
+export const DEFAULT_MEMORY_CATEGORY = 'general';
+export const MAX_MEMORY_CONTENT_BYTES = 256 * 1024;
+export const DEFAULT_AIDESK_BASE_PATH = '/ai-desk';
+export const DEFAULT_AIDESK_PUBLIC_ORIGIN = 'https://visuhive.com';
+
+export const NOTEBOOK_ACCESS_VALUES = ['write', 'read', 'secret'] as const;
+export type NotebookAccess = (typeof NOTEBOOK_ACCESS_VALUES)[number];
+
+export const NOTEBOOK_KIND_VALUES = ['sheet', 'plan', 'doc'] as const;
+export type NotebookKind = (typeof NOTEBOOK_KIND_VALUES)[number];
+
+export const PLAN_COLUMNS = ['状态', '任务', '时间', '备注'] as const;
+export type PlanColumn = (typeof PLAN_COLUMNS)[number];
+
+export const PLAN_STATUSES = ['待办', '进行中', '完成', '取消'] as const;
+export type PlanStatus = (typeof PLAN_STATUSES)[number];
+
+export const BUILTIN_GROUP_TITLES = {
+  sheet: '表格',
+  doc: 'MD',
+} as const;
+
+export const NON_FILE_GROUP_IDS = ['schedule', 'hub', 'agent'] as const;
+const NON_FILE_GROUP_SET: ReadonlySet<string> = new Set(NON_FILE_GROUP_IDS);
+
+export interface NotebookGroup {
+  id: string;
+  title: string;
+  builtin?: boolean;
+}
+
+export interface NotebookManifestItem {
+  id: string;
+  kind: NotebookKind;
+  title: string;
+  group?: string;
+  access?: NotebookAccess;
+}
+
+export interface NotebookManifest {
+  update_time?: string;
+  items: NotebookManifestItem[];
+  groups?: NotebookGroup[];
+  deleted?: string[];
+  deleted_groups?: string[];
+}
+
+export interface TablePayload {
+  cols: string[];
+  rows: string[][];
+}
+
+export interface DocPayload {
+  text: string;
+}
+
+export type NotebookItemPayload = TablePayload | DocPayload;
+
+export interface FileManifestItem {
+  id: string;
+  blobId: string;
+  title: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  group?: string;
+  summary?: string;
+  previewBlobId?: string | null;
+  previewSize?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FilesManifest {
+  version?: number;
+  updatedAt?: string;
+  files: FileManifestItem[];
+}
+
+export interface BlobUsageInfo {
+  usedBytes: number;
+  limitBytes: number;
+  blobCount: number;
+  maxFileBytes: number;
+}
+
+export interface MemoryManifestItem {
+  id: string;
+  title: string;
+  category: string;
+  tags: string[];
+  summary: string;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryManifest {
+  version: number;
+  updatedAt?: string;
+  entries: MemoryManifestItem[];
+}
+
+export interface MemoryItemPayload extends MemoryManifestItem {
+  content: string;
+}
+
+export type AiDeskRoute =
+  | {
+      view: 'list';
+      itemId: null;
+      fileId?: null;
+      memoryId?: null;
+      section?: 'notebook' | 'files' | 'memory';
+      canonicalPath: string;
+      needsNormalize: boolean;
+    }
+  | {
+      view: 'item';
+      itemId: string;
+      fileId?: null;
+      memoryId?: null;
+      canonicalPath: string;
+      needsNormalize: boolean;
+    }
+  | {
+      view: 'file';
+      itemId: null;
+      fileId: string;
+      memoryId?: null;
+      canonicalPath: string;
+      needsNormalize: boolean;
+    }
+  | {
+      view: 'memory';
+      itemId: null;
+      fileId?: null;
+      memoryId: string;
+      canonicalPath: string;
+      needsNormalize: boolean;
+    };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isNotebookKind(value: unknown): value is NotebookKind {
+  return value === 'sheet' || value === 'plan' || value === 'doc';
+}
+
+export function isNotebookAccess(value: unknown): value is NotebookAccess {
+  return value === 'write' || value === 'read' || value === 'secret';
+}
+
+/** 缺省/空串按 write；无法识别的值按只读 read 处理（与 mcp/notebook-tools.mjs 一致）。 */
+export function normalizeAccess(raw: unknown): NotebookAccess {
+  if (raw === undefined || raw === null || raw === '' || raw === 'write') return 'write';
+  if (raw === 'read' || raw === 'secret') return raw;
+  return 'read';
+}
+
+export function isPlanStatus(value: unknown): value is PlanStatus {
+  return typeof value === 'string' && (PLAN_STATUSES as readonly string[]).includes(value);
+}
+
+export function hasValidPlanColumns(cols: readonly string[]): boolean {
+  return cols.length === PLAN_COLUMNS.length && PLAN_COLUMNS.every((col, index) => cols[index] === col);
+}
+
+export function isTablePayload(value: unknown): value is TablePayload {
+  if (!isPlainObject(value)) return false;
+  if (!Array.isArray(value.cols) || !Array.isArray(value.rows)) return false;
+  if (!value.cols.every((c) => typeof c === 'string')) return false;
+  return value.rows.every((row) => Array.isArray(row) && row.every((cell) => typeof cell === 'string'));
+}
+
+export function isDocPayload(value: unknown): value is DocPayload {
+  return isPlainObject(value) && typeof value.text === 'string';
+}
+
+export function normalizeTablePayload(raw: unknown): TablePayload {
+  if (!isPlainObject(raw)) return { cols: [], rows: [] };
+  const cols = Array.isArray(raw.cols) ? raw.cols.map((c) => (c == null ? '' : String(c))) : [];
+  const rows = Array.isArray(raw.rows)
+    ? raw.rows.map((r) => (Array.isArray(r) ? r.map((c) => (c == null ? '' : String(c))) : []))
+    : [];
+  return { cols, rows };
+}
+
+export function normalizeDocPayload(raw: unknown): DocPayload {
+  if (!isPlainObject(raw)) return { text: '' };
+  return { text: raw.text == null ? '' : String(raw.text) };
+}
+
+/**
+ * 过滤出清单中全部未删除的有效条目（含 write / read / secret）。
+ * 人类本人在 AI Desk 中可见并可编辑自己全部条目。
+ */
+export function getValidManifestItems(manifest: NotebookManifest | null | undefined): NotebookManifestItem[] {
+  if (!manifest || !Array.isArray(manifest.items)) return [];
+  const deleted = new Set((manifest.deleted ?? []).map(String));
+  const result: NotebookManifestItem[] = [];
+  for (const raw of manifest.items) {
+    if (!isPlainObject(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id : String(raw.id ?? '');
+    if (!id || !isNotebookKind(raw.kind) || deleted.has(id)) continue;
+    result.push({
+      id,
+      kind: raw.kind,
+      title: typeof raw.title === 'string' ? raw.title : id,
+      group: typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim() : undefined,
+      access: normalizeAccess(raw.access),
+    });
+  }
+  return result;
+}
+
+/** 过滤出大模型/MCP 可见的条目（排除 secret）。 */
+export function getAiVisibleManifestItems(manifest: NotebookManifest | null | undefined): NotebookManifestItem[] {
+  return getValidManifestItems(manifest).filter((item) => normalizeAccess(item.access) !== 'secret');
+}
+
+/** 提取可放置文件/表格的分组列表：内置「表格」「MD」加未删除的自定义分组。 */
+export function getFileGroups(manifest: NotebookManifest | null | undefined): NotebookGroup[] {
+  const raw = Array.isArray(manifest?.groups) ? manifest.groups : [];
+  const deletedGroups = new Set((manifest?.deleted_groups ?? []).map(String));
+  const titles: { sheet: string; doc: string } = { ...BUILTIN_GROUP_TITLES };
+  const custom: NotebookGroup[] = [];
+
+  for (const g of raw) {
+    if (!isPlainObject(g)) continue;
+    const id = String(g.id ?? '').trim();
+    const title = String(g.title ?? '').trim().slice(0, 40);
+    if (!id || !title) continue;
+    if (id === 'sheet') {
+      titles.sheet = title;
+      continue;
+    }
+    if (id === 'doc') {
+      titles.doc = title;
+      continue;
+    }
+    if (NON_FILE_GROUP_SET.has(id) || deletedGroups.has(id) || custom.some((c) => c.id === id)) continue;
+    custom.push({ id, title, builtin: false });
+  }
+
+  return [
+    { id: 'sheet', title: titles.sheet, builtin: true },
+    { id: 'doc', title: titles.doc, builtin: true },
+    ...custom,
+  ];
+}
+
+export function resolveItemGroupTitle(
+  manifest: NotebookManifest | null | undefined,
+  item: Pick<NotebookManifestItem, 'kind' | 'group'>,
+): string {
+  const groups = getFileGroups(manifest);
+  const gid = String(item.group ?? '').trim();
+  const fallbackId = item.kind === 'doc' ? 'doc' : 'sheet';
+  const hit = groups.find((g) => g.id === gid) ?? groups.find((g) => g.id === fallbackId);
+  return hit ? hit.title : BUILTIN_GROUP_TITLES[fallbackId];
+}
+
+/** 构造规范的站内单条目深链路径：`/ai-desk/item/<encodeURIComponent(id)>`。 */
+export function buildAiDeskItemPath(id: string): string {
+  return `${DEFAULT_AIDESK_BASE_PATH}/item/${encodeURIComponent(String(id))}`;
+}
+
+/** 构造完整的公网单条目深链 URL。 */
+export function buildAiDeskItemUrl(
+  id: string,
+  baseUrl = `${DEFAULT_AIDESK_PUBLIC_ORIGIN}${DEFAULT_AIDESK_BASE_PATH}`,
+): string {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '') || `${DEFAULT_AIDESK_PUBLIC_ORIGIN}${DEFAULT_AIDESK_BASE_PATH}`;
+  return `${cleanBase}/item/${encodeURIComponent(String(id))}`;
+}
+
+/** 构造规范的站内文件深链路径：`/ai-desk/file/<encodeURIComponent(fileId)>`。 */
+export function buildAiDeskFilePath(fileId: string): string {
+  return `${DEFAULT_AIDESK_BASE_PATH}/file/${encodeURIComponent(String(fileId))}`;
+}
+
+/** 构造完整的公网文件深链 URL（同时兼容传入 origin 或含 /ai-desk 的 baseUrl）。 */
+export function buildAiDeskFileUrl(
+  fileId: string,
+  originOrBase = DEFAULT_AIDESK_PUBLIC_ORIGIN,
+): string {
+  const clean = String(originOrBase || '').trim().replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_ORIGIN;
+  const base = clean.endsWith(DEFAULT_AIDESK_BASE_PATH)
+    ? clean
+    : `${clean}${DEFAULT_AIDESK_BASE_PATH}`;
+  return `${base}/file/${encodeURIComponent(String(fileId))}`;
+}
+
+/** 构造规范的站内记忆路径：`/ai-desk/memory` 或 `/ai-desk/memory/<encodeURIComponent(id)>`。 */
+export function buildAiDeskMemoryPath(memoryId?: string | null): string {
+  const cleanId = memoryId === undefined || memoryId === null ? '' : String(memoryId).trim();
+  if (!cleanId) return `${DEFAULT_AIDESK_BASE_PATH}/memory`;
+  return `${DEFAULT_AIDESK_BASE_PATH}/memory/${encodeURIComponent(cleanId)}`;
+}
+
+/** 构造完整的公网记忆深链 URL（同时兼容传入 origin 或含 /ai-desk 的 baseUrl）。 */
+export function buildAiDeskMemoryUrl(
+  memoryId: string,
+  originOrBase = DEFAULT_AIDESK_PUBLIC_ORIGIN,
+): string {
+  const clean = String(originOrBase || '').trim().replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_ORIGIN;
+  const base = clean.endsWith(DEFAULT_AIDESK_BASE_PATH)
+    ? clean
+    : `${clean}${DEFAULT_AIDESK_BASE_PATH}`;
+  return `${base}/memory/${encodeURIComponent(String(memoryId))}`;
+}
+
+export function isValidMemoryId(value: unknown): value is string {
+  return typeof value === 'string' && MEMORY_ID_RE.test(value);
+}
+
+/** 规范化记忆分类：去控制字符、收尾去空白、缺省回退 `'general'`。 */
+export function normalizeMemoryCategory(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_MEMORY_CATEGORY;
+  const cleaned = raw.replace(/[\r\n\0\t]+/g, ' ').trim().slice(0, 64);
+  return cleaned || DEFAULT_MEMORY_CATEGORY;
+}
+
+/** 规范化记忆标签数组：支持数组或逗号分隔字符串，去空白、去控制字符、大小写不敏感去重并保留首次出现的大小写。 */
+export function normalizeMemoryTags(raw: unknown): string[] {
+  let parts: unknown[];
+  if (Array.isArray(raw)) {
+    parts = raw;
+  } else if (typeof raw === 'string') {
+    parts = raw.split(/[,，]/);
+  } else {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parts) {
+    if (typeof item !== 'string') continue;
+    const tag = item.replace(/[\r\n\0\t]+/g, ' ').trim().slice(0, 48);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+  }
+  return out;
+}
+
+/** 规范化单行记忆摘要。 */
+export function normalizeMemorySummary(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 300);
+}
+
+/** 归一化记忆清单 `memory.json` 中的有效条目数组。 */
+export function getValidMemoryManifestItems(
+  manifest: MemoryManifest | null | undefined,
+): MemoryManifestItem[] {
+  if (!manifest || !Array.isArray(manifest.entries)) return [];
+  const byId = new Map<string, MemoryManifestItem>();
+  for (const raw of manifest.entries) {
+    if (!isPlainObject(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!isValidMemoryId(id)) continue;
+    const title = typeof raw.title === 'string' && raw.title.trim()
+      ? raw.title.replace(/[\r\n\0]+/g, ' ').trim()
+      : id;
+    const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : '';
+    const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : createdAt;
+    byId.set(id, {
+      id,
+      title,
+      category: normalizeMemoryCategory(raw.category),
+      tags: normalizeMemoryTags(raw.tags),
+      summary: normalizeMemorySummary(raw.summary),
+      pinned: Boolean(raw.pinned),
+      createdAt,
+      updatedAt,
+    });
+  }
+  return [...byId.values()];
+}
+
+/** 对记忆清单排序：置顶（pinned: true）优先，同级按 `updatedAt` 倒序。 */
+export function sortMemoryManifestItems(
+  items: readonly MemoryManifestItem[],
+): MemoryManifestItem[] {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+    if (tb !== ta) return tb - ta;
+    const cmpTime = String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    if (cmpTime !== 0) return cmpTime;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+/** 归一化单条记忆载荷（合并元信息与 Markdown 正文）。 */
+export function normalizeMemoryItemPayload(
+  raw: unknown,
+  fallbackMeta?: Partial<MemoryManifestItem>,
+): MemoryItemPayload {
+  const obj = isPlainObject(raw) ? raw : {};
+  const id = typeof obj.id === 'string' && obj.id.trim()
+    ? obj.id.trim()
+    : (fallbackMeta?.id ?? '');
+  const titleRaw = typeof obj.title === 'string' && obj.title.trim()
+    ? obj.title
+    : (fallbackMeta?.title ?? id);
+  const createdAt = typeof obj.createdAt === 'string' && obj.createdAt
+    ? obj.createdAt
+    : (fallbackMeta?.createdAt ?? '');
+  const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt
+    ? obj.updatedAt
+    : (fallbackMeta?.updatedAt ?? createdAt);
+  return {
+    id,
+    title: titleRaw.replace(/[\r\n\0]+/g, ' ').trim() || id,
+    category: normalizeMemoryCategory(obj.category ?? fallbackMeta?.category),
+    tags: normalizeMemoryTags(obj.tags !== undefined ? obj.tags : fallbackMeta?.tags),
+    summary: normalizeMemorySummary(obj.summary !== undefined ? obj.summary : fallbackMeta?.summary),
+    pinned: obj.pinned !== undefined ? Boolean(obj.pinned) : Boolean(fallbackMeta?.pinned),
+    createdAt,
+    updatedAt,
+    content: typeof obj.content === 'string' ? obj.content : '',
+  };
+}
+
+/** 归一化文件清单 `files.json` 中的条目数组。 */
+export function getValidFileManifestItems(manifest: FilesManifest | null | undefined): FileManifestItem[] {
+  if (!manifest || !Array.isArray(manifest.files)) return [];
+  const out: FileManifestItem[] = [];
+  for (const raw of manifest.files) {
+    if (!isPlainObject(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    const blobId = typeof raw.blobId === 'string' ? raw.blobId.trim() : '';
+    const fileName = typeof raw.fileName === 'string' ? raw.fileName.trim() : '';
+    if (!id || !blobId || !fileName) continue;
+    const size = Number(raw.size);
+    if (!Number.isFinite(size) || size < 0) continue;
+    const item: FileManifestItem = {
+      id,
+      blobId,
+      title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : fileName,
+      fileName,
+      mimeType: typeof raw.mimeType === 'string' && raw.mimeType.trim()
+        ? raw.mimeType.trim()
+        : 'application/octet-stream',
+      size,
+      sha256: typeof raw.sha256 === 'string' ? raw.sha256.trim() : '',
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    };
+    if (typeof raw.group === 'string' && raw.group.trim()) {
+      item.group = raw.group.trim();
+    }
+    if (typeof raw.summary === 'string' && raw.summary.trim()) {
+      item.summary = raw.summary.trim();
+    }
+    if (typeof raw.previewBlobId === 'string' && raw.previewBlobId.trim()) {
+      item.previewBlobId = raw.previewBlobId.trim();
+    } else if (raw.previewBlobId === null) {
+      item.previewBlobId = null;
+    }
+    if (typeof raw.previewSize === 'number' && Number.isFinite(raw.previewSize) && raw.previewSize >= 0) {
+      item.previewSize = raw.previewSize;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function safeDecodeSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析 AI Desk 前端路由，同时兼容：
+ * - 规范条目路径：`/ai-desk/item/<encodeURIComponent(id)>`
+ * - 规范文件路径：`/ai-desk/file/<encodeURIComponent(fileId)>`
+ * - 规范记忆列表/详情路径：`/ai-desk/memory`、`/ai-desk/memory/<encodeURIComponent(memoryId)>`
+ * - 兼容查询参数：`/ai-desk/?item=<id>`、`/ai-desk/?file=<fileId>`、`/ai-desk/?memory=<id>`（标记 `needsNormalize: true`）
+ * - 列表页：`/ai-desk/` 或 `/ai-desk`
+ */
+export function parseAiDeskRoute(pathname: string, search = ''): AiDeskRoute {
+  const rawPath = String(pathname || '/ai-desk/');
+  const rawSearch = String(search || '');
+  const queryString = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
+  const params = new URLSearchParams(queryString);
+
+  if (rawPath === `${DEFAULT_AIDESK_BASE_PATH}/memory` || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/memory/`) {
+    const canonicalPath = buildAiDeskMemoryPath();
+    const needsNormalize = rawPath !== canonicalPath || params.has('item') || params.has('file') || params.has('memory');
+    return {
+      view: 'list',
+      itemId: null,
+      section: 'memory',
+      canonicalPath,
+      needsNormalize,
+    };
+  }
+
+  const memoryPathMatch = /^\/ai-desk\/memory\/([^/]+)\/?$/.exec(rawPath);
+  if (memoryPathMatch && memoryPathMatch[1]) {
+    const decoded = safeDecodeSegment(memoryPathMatch[1]);
+    if (decoded !== null && decoded.length > 0) {
+      const canonicalPath = buildAiDeskMemoryPath(decoded);
+      const needsNormalize = rawPath !== canonicalPath || params.has('memory') || params.has('item') || params.has('file');
+      return {
+        view: 'memory',
+        itemId: null,
+        memoryId: decoded,
+        canonicalPath,
+        needsNormalize,
+      };
+    }
+    return {
+      view: 'list',
+      itemId: null,
+      section: 'memory',
+      canonicalPath: buildAiDeskMemoryPath(),
+      needsNormalize: true,
+    };
+  }
+
+  const filePathMatch = /^\/ai-desk\/file\/([^/]+)\/?$/.exec(rawPath);
+  if (filePathMatch && filePathMatch[1]) {
+    const decoded = safeDecodeSegment(filePathMatch[1]);
+    if (decoded !== null && decoded.length > 0) {
+      const canonicalPath = buildAiDeskFilePath(decoded);
+      const needsNormalize = rawPath !== canonicalPath || params.has('file') || params.has('item') || params.has('memory');
+      return {
+        view: 'file',
+        itemId: null,
+        fileId: decoded,
+        canonicalPath,
+        needsNormalize,
+      };
+    }
+    return {
+      view: 'list',
+      itemId: null,
+      canonicalPath: `${DEFAULT_AIDESK_BASE_PATH}/`,
+      needsNormalize: true,
+    };
+  }
+
+  const pathMatch = /^\/ai-desk\/item\/([^/]+)\/?$/.exec(rawPath);
+  if (pathMatch && pathMatch[1]) {
+    const decoded = safeDecodeSegment(pathMatch[1]);
+    if (decoded !== null && decoded.length > 0) {
+      const canonicalPath = buildAiDeskItemPath(decoded);
+      const needsNormalize = rawPath !== canonicalPath || params.has('item') || params.has('file') || params.has('memory');
+      return {
+        view: 'item',
+        itemId: decoded,
+        canonicalPath,
+        needsNormalize,
+      };
+    }
+    return {
+      view: 'list',
+      itemId: null,
+      canonicalPath: `${DEFAULT_AIDESK_BASE_PATH}/`,
+      needsNormalize: true,
+    };
+  }
+
+  const isRootDesk = rawPath === DEFAULT_AIDESK_BASE_PATH || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/`;
+  const queryMemory = params.get('memory');
+  if (isRootDesk && queryMemory !== null && queryMemory.length > 0) {
+    return {
+      view: 'memory',
+      itemId: null,
+      memoryId: queryMemory,
+      canonicalPath: buildAiDeskMemoryPath(queryMemory),
+      needsNormalize: true,
+    };
+  }
+
+  const queryFile = params.get('file');
+  if (isRootDesk && queryFile !== null && queryFile.length > 0) {
+    return {
+      view: 'file',
+      itemId: null,
+      fileId: queryFile,
+      canonicalPath: buildAiDeskFilePath(queryFile),
+      needsNormalize: true,
+    };
+  }
+
+  const queryItem = params.get('item');
+  if (isRootDesk && queryItem !== null && queryItem.length > 0) {
+    return {
+      view: 'item',
+      itemId: queryItem,
+      canonicalPath: buildAiDeskItemPath(queryItem),
+      needsNormalize: true,
+    };
+  }
+
+  return {
+    view: 'list',
+    itemId: null,
+    canonicalPath: `${DEFAULT_AIDESK_BASE_PATH}/`,
+    needsNormalize: rawPath !== `${DEFAULT_AIDESK_BASE_PATH}/` || params.has('item') || params.has('file') || params.has('memory'),
+  };
+}
+
+export const parseAiDeskLocation = parseAiDeskRoute;

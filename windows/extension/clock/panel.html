@@ -1,0 +1,27 @@
+<section class="clock-panel" data-widget-label="时钟" data-widget-no-close="true" data-appearance="bare" aria-label="时钟">
+  <div class="clock-controls" data-widget-host-actions>
+    <button type="button" class="clock-settings-toggle" aria-label="时钟设置" title="时钟设置" aria-expanded="false">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="m9 3-.7 2.5-2.2 1L3.7 6l-1.4 2.4L4 10.3v2.5l-1.7 1.8L3.7 17l2.4-.5 2.2 1L9 20h3l.7-2.5 2.2-1 2.4.5 1.4-2.4-1.7-1.8v-2.5l1.7-1.9L17.3 6l-2.4.5-2.2-1L12 3Z"/><circle cx="10.5" cy="11.5" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    </button>
+    <button type="button" class="clock-remove" aria-label="隐藏时钟分页" title="隐藏这个时钟（设置 → 显示分页里勾回来）">×</button>
+  </div>
+  <div class="clock-face">
+    <div class="clock-digital">
+      <time class="clock-time" aria-label="当前时间">--:--</time><span class="clock-tail"><span class="clock-icon" aria-hidden="true" hidden></span><span class="clock-seconds" aria-hidden="true">--</span></span>
+    </div>
+    <svg class="clock-analog" viewBox="0 0 200 200" role="img" aria-label="圆形时钟" hidden>
+      <g class="clock-ticks" fill="none" stroke="currentColor"></g>
+      <g class="clock-dial-icon" aria-hidden="true"></g>
+      <g fill="currentColor" font-size="12" font-family="Segoe UI, sans-serif" text-anchor="middle"><text x="100" y="34">12</text><text x="170" y="104">3</text><text x="100" y="174">6</text><text x="30" y="104">9</text></g>
+      <path class="clock-hour" d="M100 108V57"/><path class="clock-minute" d="M100 111V36"/>
+      <path class="clock-second" d="M100 116V28"/><circle class="clock-pivot" cx="100" cy="100" r="3.5"/>
+    </svg>
+    <p class="clock-date"><span class="clock-zone"></span><span class="clock-day"></span></p>
+  </div>
+  <div class="clock-settings popover-surface" role="group" aria-label="时钟样式" hidden>
+    <button type="button" data-clock-style="digital" aria-pressed="true">电子表</button>
+    <button type="button" data-clock-style="analog" aria-pressed="false">圆形时钟</button>
+    <button type="button" class="clock-icon-toggle" aria-pressed="true" title="时区图标开关">图标</button>
+    <button type="button" class="clock-edit-all">时区…</button>
+  </div>
+</section>

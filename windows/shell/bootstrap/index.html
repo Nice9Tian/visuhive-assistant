@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WinAuto</title>
+<style>
+  /* 窗口是透明的（桌面组件）：进度信息放在一张半透明深色卡片里，四周留出阴影的位置 */
+  :root { color-scheme: dark; --fg: #ecebee; --muted: #c9c7cc; --accent: #e7a86a; --err: #ff9b8f; }
+  html, body { margin: 0; height: 100%; background: transparent; color: var(--fg); font: 14px "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+  body { display: flex; align-items: center; justify-content: center; padding: 28px; box-sizing: border-box; }
+  main { width: 100%; max-height: 100%; display: flex; flex-direction: column; justify-content: center; padding: 26px 28px; box-sizing: border-box;
+         border-radius: 22px; background: rgba(44, 43, 47, .88); box-shadow: 12px 12px 28px rgba(0, 0, 0, .55), inset 0 0 0 1px rgba(255, 255, 255, .18); }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  #stage { color: var(--muted); margin-bottom: 18px; }
+  .bar { height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 18%, transparent); overflow: hidden; }
+  .bar::after { content: ""; display: block; width: 35%; height: 100%; background: var(--accent); animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+  #msg { margin-top: 14px; min-height: 3em; color: var(--muted); white-space: pre-wrap; word-break: break-all; font-size: 12px; max-height: 50vh; overflow: auto; }
+  body.error .bar { display: none; }
+  body.error #stage { color: var(--err); }
+  body.error #msg { color: var(--fg); }
+</style>
+<script src="bootstrap.js"></script>
+</head>
+<body>
+<main>
+  <h1>WinAuto</h1>
+  <div id="stage">准备中</div>
+  <div class="bar"></div>
+  <div id="msg"></div>
+</main>
+</body>
+</html>

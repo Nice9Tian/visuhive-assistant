@@ -1,0 +1,123 @@
+// 个人端 VisuHive Assistant MCP 插件入口：供 visuhive-mcp 统一网关挂载（namespace: 'assistant'）。
+// 仅在账号鉴权模式（存在 accessToken 与 32 字节 dataKey）下激活；纯本地静态 Token 模式自动隐藏。
+import { createVaultClient, vaultSession } from './vault.mjs';
+import {
+  hasNotebookAuth,
+  visuhiveNotebookListTool,
+  visuhiveNotebookReadTool,
+  visuhiveNotebookSearchTool,
+  notebookBatchHandler,
+} from './notebook-tools.mjs';
+import {
+  visuhiveFileListTool,
+  visuhiveFileDeleteTool,
+} from './file-tools.mjs';
+import {
+  visuhiveMemoryListTool,
+  visuhiveMemoryReadTool,
+  visuhiveMemoryWriteTool,
+  visuhiveMemoryDeleteTool,
+} from './memory-tools.mjs';
+
+export const ASSISTANT_INSTRUCTIONS =
+  '这是用户自己的记事本 / 笔记、加密文件与独立 AI 长期记忆空间（VisuHive AI Desk）。'
+  + '用户说「我的记事本」「我的笔记」「我记的」时指普通记事本：先用 visuhive_notebook_list 查看清单拿到 id，再用 visuhive_notebook_read 阅读；'
+  + '所有记事本修改统一打包在一次 visuhive_batch_write 调用的 operations 数组中提交（服务端先全量校验、后统一落盘），标了只读的条目不能改。'
+  + '用户说「记住」「写到记忆里」「查一下你记得的」「长期记忆」时，必须使用独立的 visuhive_memory_* 工具（visuhive_memory_list / visuhive_memory_read / visuhive_memory_write / visuhive_memory_delete），不要将 AI 长期记忆混写入普通记事本（visuhive_notebook_*）。'
+  + '新会话需要加载用户长期记忆时，可直接调用无参的 visuhive_memory_read({}) 一次性读取全部置顶核心记忆与其余记忆索引。'
+  + '大文件（PPT、PDF、图片、压缩包等）可用 visuhive_file_list 查看清单与空间配额、用 visuhive_file_delete 删除（本机 CLI 桥还提供 visuhive_file_upload / visuhive_file_download / visuhive_notebook_export）。'
+  + '记事本、文件与记忆工具返回结果中均带有在线查看链接（https://visuhive.com/ai-desk/item/<id>、https://visuhive.com/ai-desk/file/<id>、https://visuhive.com/ai-desk/memory/<id>），在回复用户时可附上对应链接方便用户点击查看或管理。';
+
+export function createAssistantPlugin(options = {}) {
+  const vaultOrigin =
+    options.vaultOrigin
+    || options.VAULT_ORIGIN
+    || process.env.VAULT_ORIGIN
+    || 'http://127.0.0.1:8850';
+  const aideskPublicBase =
+    options.aideskPublicBase
+    || options.AIDESK_PUBLIC_BASE
+    || undefined;
+  const fetchImpl = options.fetchImpl || fetch;
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const vaultClient = createVaultClient({ vaultOrigin, fetchImpl, timeoutMs });
+
+  return {
+    namespace: 'assistant',
+    instructions: ASSISTANT_INSTRUCTIONS,
+    createContext(ctx) {
+      if (!hasNotebookAuth(ctx)) return {};
+      return {
+        ...(aideskPublicBase ? { aideskPublicBase } : {}),
+        vault: vaultSession({
+          client: vaultClient,
+          who: ctx.auth,
+          reauth: ctx.auth.reauth,
+        }),
+      };
+    },
+    tools: [
+      visuhiveNotebookListTool,
+      visuhiveNotebookReadTool,
+      visuhiveNotebookSearchTool,
+      visuhiveFileListTool,
+      visuhiveFileDeleteTool,
+      visuhiveMemoryListTool,
+      visuhiveMemoryReadTool,
+      visuhiveMemoryWriteTool,
+      visuhiveMemoryDeleteTool,
+    ],
+    batchHandlers: [notebookBatchHandler],
+  };
+}
+
+export {
+  hasNotebookAuth,
+  itemUrl,
+  visuhiveNotebookListTool,
+  visuhiveNotebookReadTool,
+  visuhiveNotebookSearchTool,
+  notebookBatchHandler,
+} from './notebook-tools.mjs';
+export {
+  FILES_MANIFEST_KEY,
+  fileUrl,
+  formatBytes,
+  visuhiveFileListTool,
+  visuhiveFileDeleteTool,
+} from './file-tools.mjs';
+export {
+  MEMORY_MANIFEST_KEY,
+  MEMORY_ID_RE,
+  DEFAULT_MEMORY_CATEGORY,
+  MAX_MEMORY_CONTENT_BYTES,
+  memoryUrl,
+  normalizeMemoryCategory,
+  normalizeMemoryTags,
+  normalizeMemorySummary,
+  getValidMemoryManifestItems,
+  sortMemoryManifestItems,
+  visuhiveMemoryListTool,
+  visuhiveMemoryReadTool,
+  visuhiveMemoryWriteTool,
+  visuhiveMemoryDeleteTool,
+} from './memory-tools.mjs';
+export { createVaultClient, vaultSession, VaultError, Conflict, Unreadable } from './vault.mjs';
+export { seal, unseal, canonical, KeyMismatch, Corrupt } from './crypto.mjs';
+export {
+  VHB1_MAGIC,
+  CHUNK_PLAIN_BYTES,
+  FRAME_OVERHEAD_BYTES,
+  CHUNK_FRAME_BYTES,
+  MAX_FILE_BYTES,
+  MAX_ACCOUNT_BLOB_BYTES,
+  BLOB_ID_RE,
+  normalizeKeyIdUint32,
+  buildBlobChunkAad,
+  computeChunkCount,
+  computeTotalEncBytes,
+  expectedChunkPlainLen,
+  parseBlobFrameHeader,
+  sealBlobChunk,
+  unsealBlobChunk,
+} from './blob-crypto.mjs';

@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "detached-dialog",
+  "description": "扩展独立工具窗：只允许关闭自身、上报透明穿透区域和标题栏拖动，不继承主窗口的其他原生控制权限",
+  "windows": [
+    "detached-*"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*"
+    ]
+  },
+  "permissions": [
+    "allow-close-detached-dialog",
+    "allow-set-hit-regions",
+    "core:window:allow-start-dragging"
+  ]
+}

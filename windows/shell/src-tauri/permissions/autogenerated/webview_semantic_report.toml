@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-webview-semantic-report"
+description = "Enables the webview_semantic_report command without any pre-configured scope."
+commands.allow = ["webview_semantic_report"]
+
+[[permission]]
+identifier = "deny-webview-semantic-report"
+description = "Denies the webview_semantic_report command without any pre-configured scope."
+commands.deny = ["webview_semantic_report"]

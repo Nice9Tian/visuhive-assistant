@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stick-detach"
+description = "Enables the stick_detach command without any pre-configured scope."
+commands.allow = ["stick_detach"]
+
+[[permission]]
+identifier = "deny-stick-detach"
+description = "Denies the stick_detach command without any pre-configured scope."
+commands.deny = ["stick_detach"]

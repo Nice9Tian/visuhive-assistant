@@ -1,0 +1,169 @@
+/*
+ * 主题：default_glass（默认玻璃）。宿主的一切「看得见的外观」都在这里声明：颜色变量、玻璃表面、两套外观。
+ * web/style.css 只管排版，开头 @import 这个文件；扩展只能用这里的变量画外观（例外见 theme/theme_exception.md）。
+ * 以后要加主题，就在 theme/ 下新建一个同样结构的子文件夹。
+ *
+ * 桌面组件外观：窗口透明，界面浮在桌面壁纸上。
+ *
+ * 磨砂 = 元素 ::before 铺一张「模糊后的桌面壁纸」（后台 /desktop/frost 生成，main.js 按窗口在屏幕上的
+ * 位置算好 --wall-* 让它和桌面对齐）+ 一层半透明底色。CSS backdrop-filter 采样不到窗口外的桌面，所以不用它。
+ * 内凹阴影和 1px 细亮边画在 ::after 上，盖在磨砂层上面；外侧阴影直接用 box-shadow。
+ *
+ * 两套外观（body.theme-B / body.theme-C，设置里切换）：
+ *   B 控件磨砂：卡片透明只留轮廓，按钮、下拉框、表格区域这些可交互控件磨砂，外侧只有暗影
+ *   C 错位印刷：卡片上印一张没校准位置的壁纸，控件磨砂同一张错位图
+ * 子窗口、右键菜单、提示条两套都磨砂。
+ */
+:root {
+  color-scheme: dark;
+  --text: #ecebee;
+  --muted: #c9c7cc;
+  --accent: #e7a86a;
+  --ok: #8fd6a3;
+  --warn: #f2c26b;
+  --error: #ff9b8f;
+  --tint: rgba(62, 61, 65, .5);
+  --tint-strong: rgba(52, 51, 55, .62);
+  --dark: rgba(0, 0, 0, .55);
+  /* 提亮不是盖一层白色，而是在原来的颜色上加亮：::after 用 plus-lighter 叠加，rgb(26,26,26) = 每个通道 +10% */
+  --lift: rgb(26, 26, 26);
+  --lift-edge: rgb(34, 34, 34);
+  /* 按钮的 1px 亮边：直接画半透明白色，不走 plus-lighter。
+     ::after 的混合只能提亮页面画出来的像素，窗口透明处（圆角抗锯齿的边缘像素）提不亮，会露出底下磨砂层的暗边，
+     看起来是断断续续的小黑线 */
+  --edge: inset 0 0 0 1px rgba(255, 255, 255, .12);
+  --edge-hover: inset 0 0 0 1px rgba(255, 255, 255, .16);
+  --text-halo: 0 1px 2px rgba(0, 0, 0, .9), 0 0 6px rgba(0, 0, 0, .6);
+  /* 由 main.js 设置 */
+  --wall-image: none;
+  --wall-sharp: none;
+  --wall-print: none;
+  --wall-print-blur: none;
+  --wall-x: 0px;
+  --wall-y: 0px;
+  --wall-w: 100vw;
+  --wall-h: 100vh;
+
+  /* ---- 扩展共用的外观变量：扩展只能用这些画外观，不能写死颜色（backend/test_extension_theme.py 检查） */
+  /* 分隔线、悬停底色、强调色淡底 */
+  --divider: rgba(255, 255, 255, .15);
+  --surface-hover: rgba(255, 255, 255, .07);
+  --accent-soft: rgba(231, 168, 106, .14);
+  /* 浮在分页之上的浮层（设置小面板、导航栏、提示框、决策面板、标签）：实底 / 半透明底 */
+  --popover: rgb(36, 36, 41);
+  --popover-glass: rgba(30, 36, 44, .9);
+  --shadow-float: 0 6px 20px rgba(0, 0, 0, .3);
+  --shadow-soft: 0 1px 4px rgba(0, 0, 0, .28);
+  /* 图标、表盘直接画在壁纸上（钉在桌面没有玻璃底）时的投影，用在 filter 上 */
+  --icon-halo: drop-shadow(0 2px 3px rgba(0, 0, 0, .5));
+  /* 流光的活动配色：读、写、使用、计算忙、出声、内存 */
+  --activity-read: #8acfee;
+  --activity-write: #e7a86a;
+  --activity-use: #d4dce0;
+  --activity-busy: #a2acd6;
+  --activity-audio: #8de0bc;
+  --activity-memory: #b6a9d5;
+  /* 讲述中的彩色喇叭 */
+  --speak-1: #3ee8b5;
+  --speak-2: #3fa9ff;
+  --speak-3: #8d6bff;
+  --speak-4: #ff7ac8;
+}
+
+/* ---------------------------------------------------------------- 表面：磨砂层、暗影层、加亮层 */
+
+/*
+ * 每个表面两层伪元素（都在内容下面）：
+ *   ::before  磨砂（需要时）+ 内凹暗影 --shade
+ *   ::after   所有提亮 --shine（内凹高光、1px 亮边、卡片里按钮的外发光），mix-blend-mode: plus-lighter，
+ *             在底下原来的颜色上加亮，黑色只会变成很深的灰，不会出现一块白雾
+ * 外侧暗影直接用元素自己的 box-shadow。
+ * 卡片、子窗口、菜单、提示条自成一组（isolation）；按钮、下拉框、表格区域不隔离，
+ * 它们的加亮层才能和所在卡片的磨砂层叠加。
+ */
+.group, .widget-glass, .table-panel, .table-wrap, button, .select-wrap, .chip { position: relative; }
+.group, .widget-glass, .table-panel, dialog.dlg, .context-menu, .toast, .popover-surface { isolation: isolate; }
+
+.group::before, .widget-glass::before, .table-panel::before, .table-wrap::before, button::before, .select-wrap::before,
+.chip::before, dialog.dlg::before, .context-menu::before, .toast::before, .popover-surface::before {
+  content: ""; position: absolute; inset: 0; z-index: -2; border-radius: inherit; pointer-events: none;
+  box-shadow: var(--shade, none);
+}
+.group::after, .widget-glass::after, .table-panel::after, .table-wrap::after, button::after, .select-wrap::after,
+.chip::after, dialog.dlg::after, .context-menu::after, .toast::after, .popover-surface::after {
+  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+  box-shadow: var(--shine, none);
+  mix-blend-mode: plus-lighter;
+}
+
+/* 磨砂：谁需要磨砂，由外观规则挑出来给 ::before 加背景 */
+.theme-B :is(button, .select-wrap, .table-wrap)::before,
+.theme-C :is(button, .select-wrap, .table-wrap, .chip)::before,
+:is(dialog.dlg, .context-menu, .toast, .popover-surface)::before {
+  background-color: rgb(40, 40, 44);
+  background-image: linear-gradient(var(--tint), var(--tint)), var(--wall-image);
+  background-position: 0 0, var(--wall-x) var(--wall-y);
+  background-size: auto, var(--wall-w) var(--wall-h);
+  background-repeat: no-repeat;
+  background-attachment: scroll, fixed;
+}
+/* 钉住的窗口比视口大时，挡住它露在视口外那部分的实体背景：和桌面对齐的清晰壁纸，
+   透明玻璃后面看起来还是桌面，窗口被实实在在挡住（壁纸没加载时是深色底） */
+.window-backdrop {
+  background: rgb(40, 40, 44) var(--wall-sharp) var(--wall-x) var(--wall-y) / var(--wall-w) var(--wall-h) no-repeat fixed;
+}
+/* 扩展自己的小浮层（如时钟的设置条）：和右键菜单同一套磨砂玻璃，只管外观不管版式 */
+.popover-surface { position: relative; box-shadow: 8px 8px 20px var(--dark); --shine: inset 0 0 0 1px var(--lift-edge); }
+/* 菜单里的按钮、分页右上角的「×」是平的 */
+.context-menu button::before, .context-menu button::after,
+body .widget .widget-close::before, body .widget .widget-close::after { content: none; }
+
+/* ---------------------------------------------------------------- B：控件磨砂 */
+
+/* 卡片透明：外侧只有暗影。1px 亮边底下是窗口外的真实桌面，页面里的混合模式碰不到它，
+   所以亮边用一圈「对齐的清晰壁纸 + 明度 +10 滤镜」来画 */
+.theme-B .group, .theme-B .widget-glass, .theme-B .table-panel { box-shadow: 10px 10px 22px var(--dark); }
+.theme-B :is(.group, .widget-glass, .table-panel)::before {
+  padding: 1px; box-shadow: none;
+  background: var(--wall-sharp) var(--wall-x) var(--wall-y) / var(--wall-w) var(--wall-h) no-repeat fixed;
+  filter: url(#lift10);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+}
+.theme-B :is(.group, .widget-glass, .table-panel) :is(h2, .hint, .muted) { text-shadow: var(--text-halo); color: #dcdadf; }
+.theme-B button, .theme-B .select-wrap { box-shadow: 5px 5px 11px var(--dark), var(--edge); --shine: none; }
+.theme-B button:hover:not(:disabled) { box-shadow: 6px 6px 14px var(--dark), var(--edge-hover); }
+.theme-B .table-wrap { --shade: inset 6px 6px 14px var(--dark); --shine: inset -5px -5px 12px var(--lift), inset 0 0 0 1px var(--lift-edge); }
+/* 倒计时标签在 B 里是透明的，底下是真实桌面，只留内凹暗影 */
+.theme-B .chip { --shine: none; }
+
+/* ---------------------------------------------------------------- C：错位印刷 */
+
+/* 分页上直接印一张「没有校准位置」的原样壁纸，和周围真实桌面错开，形成描边、重影的效果；
+   可操作的控件照 B 的做法磨砂，保证看得清 */
+.theme-C .group, .theme-C .widget-glass, .theme-C .table-panel { box-shadow: 10px 10px 22px var(--dark); --shine: inset 0 0 0 1px var(--lift-edge); }
+.theme-C :is(.group, .widget-glass, .table-panel)::before {
+  background: rgb(40, 40, 44) var(--wall-print) var(--wall-x) var(--wall-y) / var(--wall-w) var(--wall-h) no-repeat fixed;
+}
+/* 卡片上的按钮、表格区域：磨砂模糊的是卡片上印出来的那张错位图，玻璃和画面连得上 */
+.theme-C :is(.group, .widget-glass, .table-panel) :is(button, .table-wrap)::before {
+  background-image: linear-gradient(var(--tint), var(--tint)), var(--wall-print-blur);
+}
+.theme-C :is(.group, .widget-glass, .table-panel) :is(h2, .hint, .muted) { text-shadow: var(--text-halo); color: #ecebee; }
+.theme-C button, .theme-C .select-wrap { box-shadow: 5px 5px 11px var(--dark), var(--edge); --shine: none; }
+.theme-C button:hover:not(:disabled) { box-shadow: 6px 6px 14px var(--dark), var(--edge-hover); }
+.theme-C .table-wrap { --shade: inset 6px 6px 14px var(--dark); --shine: inset -5px -5px 12px var(--lift), inset 0 0 0 1px var(--lift-edge); }
+
+/* ---------------------------------------------------------------- 动态壁纸 */
+
+/* 动态壁纸开着时（body.wall-live，见 web/wallpaper/glass.js），磨砂控件和 B 皮肤卡片的 1px 亮边改由页面最底下
+   两块每帧刷新的画布显示（模糊图 / 明度 +10 的图，渲染器算好的），表面自己不再铺壁纸：
+   磨砂控件只留半透明底色盖在模糊画布上，卡片亮边整个交给画布。
+   子窗口、右键菜单、提示条、浮层在浏览器顶层，画布伸不到，照旧用上面的规则（底图换成每秒一张的截图） */
+body.wall-live.theme-B :is(button, .select-wrap, .table-wrap)::before,
+body.wall-live.theme-C :is(button, .select-wrap, .table-wrap, .chip)::before,
+body.wall-live.theme-C :is(.group, .widget-glass, .table-panel) :is(button, .table-wrap)::before {
+  background-color: transparent;
+  background-image: linear-gradient(var(--tint), var(--tint));
+}
+body.wall-live.theme-B :is(.group, .widget-glass, .table-panel)::before { background: none; }

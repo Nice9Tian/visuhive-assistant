@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-dialog-open"
+description = "Enables the set_dialog_open command without any pre-configured scope."
+commands.allow = ["set_dialog_open"]
+
+[[permission]]
+identifier = "deny-set-dialog-open"
+description = "Denies the set_dialog_open command without any pre-configured scope."
+commands.deny = ["set_dialog_open"]

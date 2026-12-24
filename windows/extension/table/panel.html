@@ -1,0 +1,190 @@
+<!-- data-hub-host：这个分页充当「发送到 Hub」的 Hub，发送过来的分页叠在 [data-hub-area] 上显示 -->
+<section class="table-panel notebook" data-hub-host>
+  <div class="table-head">
+    <h2>AI 记事本 <span id="table-status" class="muted"></span></h2>
+    <!-- VisuHive 账号（visuhive_account 扩展）：没登录时写「登录」，登录后写账号名，点开有「立即同步」「退出登录」。
+         那个扩展没加载时整个按钮藏起来，记事本只存本机 -->
+    <button id="notebook-account" class="small" type="button" hidden>登录</button>
+    <!-- 把当前这张表 / 这篇文档另存为文件（计划任务视图不显示） -->
+    <button id="notebook-export" class="small" type="button" title="把当前这张表或这篇文档另存为文件">导出</button>
+    <button id="notebook-fit-height" class="widget-fit-height" type="button" title="根据当前内容适应高度" aria-label="根据当前内容适应高度">
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v18M8 7l4-4 4 4M8 17l4 4 4-4"/></svg>
+    </button>
+    <!-- 展开 / 收起：两种状态各记各的大小（web/layout.js） -->
+    <button class="widget-fold" data-widget-fold type="button" title="收起">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M6 15l6-6 6 6"/></svg>
+    </button>
+  </div>
+  <div class="notebook-body">
+    <!-- 侧边栏：表格 / MD / 更多（Agent 管理：计划、记忆、授权文件夹）；ui.js 生成 -->
+    <nav class="notebook-side" id="notebook-side" aria-label="记事本目录" data-resizable-side></nav>
+    <div class="notebook-main" data-hub-area>
+      <!-- Hub：发送过来的分页由宿主叠在这块内容区上显示；这里只是它底下的占位 -->
+      <div class="table-wrap hub-view" data-view="hub" hidden>
+        <p class="hub-view-hint">分页暂时显示不出来（可能被收起或隐藏了）。分页右上角的 ↗ 可以把它拉回原位。</p>
+      </div>
+      <!-- table-wrap 不滚动（磨砂层铺在它上面），滚动放在里层 -->
+      <div class="table-wrap" data-view="sheet">
+        <div class="table-scroll">
+          <table id="task-table"><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+      <div class="table-wrap" data-view="doc" hidden>
+        <div class="table-scroll">
+          <!-- 浏览态直接可编辑（所见即所得）；右键「详细编辑」换成下面的 Markdown 源码框 -->
+          <article id="doc-view" class="md" contenteditable="true" spellcheck="false"
+                   data-placeholder="还没有内容。直接在这里写（可以用 Markdown 语法），或者在下面让 AI 帮你写。"></article>
+          <textarea id="doc-edit" spellcheck="false" hidden></textarea>
+        </div>
+      </div>
+      <!-- Agent 的计划任务：由 AI 语音扩展的调度器提供（ai_schedule_* 命令），这里新建、查看、编辑和管理。
+           「执行」列平时显示后台给的文字描述（description），点编辑才显示表达式原文 -->
+      <div class="table-wrap" data-view="schedule" hidden>
+        <div class="table-scroll memory-view">
+          <div class="memory-toolbar">
+            <button id="schedule-new" class="small" type="button">新建计划</button>
+            <span class="muted">到点做事都在这里：「执行」写组件方法（如 Music.toggle()）直接执行，「内容」写给 Agent 的要求；表格里写时间不再自动放音乐</span>
+          </div>
+          <table id="schedule-table"><thead></thead><tbody></tbody></table>
+          <form id="schedule-editor" class="memory-editor schedule-editor" hidden>
+            <input name="id" type="hidden">
+            <div class="schedule-editor-row">
+              <label>触发<select name="trigger">
+                <option value="time">到点</option>
+                <option value="startup">程序启动</option>
+                <option value="presence_away">用户离席</option>
+                <option value="presence_return">用户回归</option>
+                <option value="process_start">进程启动</option>
+                <option value="process_stop">进程停止</option>
+              </select></label>
+              <label data-field="at">时间<input name="at" placeholder="18:30、2026-09-18 08:00 或 +20m"></label>
+              <label data-field="process">进程<input name="process" placeholder="notepad.exe"></label>
+              <label>重复<select name="repeat"></select></label>
+              <label data-field="every">间隔分钟<input name="every_minutes" type="number" min="1" step="1"></label>
+            </div>
+            <label>执行（表达式）<textarea name="expression" rows="3" spellcheck="false"
+              placeholder='Music.toggle()　或　try(YouTubeMusic.play()); Speaker.say(text="开始播放")'></textarea></label>
+            <label>内容（到点叫醒 Agent 去做的事，可不填）<textarea name="message" rows="3"></textarea></label>
+            <label class="schedule-editor-check"><input name="wake_on_failure" type="checkbox"> 执行出错时叫醒 Agent</label>
+            <div class="memory-actions">
+              <button class="small" type="submit">保存</button>
+              <button class="small" id="schedule-cancel" type="button">取消</button>
+            </div>
+          </form>
+        </div>
+      </div>
+      <div class="table-wrap" data-view="memory" hidden>
+        <div class="table-scroll memory-view">
+          <div class="memory-toolbar">
+            <button id="memory-new" class="small" type="button">新建记忆</button>
+            <span class="muted">系统提示只带标题和短说明，正文由 Agent 按需读取</span>
+          </div>
+          <table id="memory-table"><thead></thead><tbody></tbody></table>
+          <form id="memory-editor" class="memory-editor" hidden>
+            <input name="id" type="hidden">
+            <label>标题<input name="title" maxlength="100" required></label>
+            <label>短说明<input name="summary" maxlength="300" required></label>
+            <label>完整内容<textarea name="content" rows="8" maxlength="100000"></textarea></label>
+            <div class="memory-actions">
+              <button class="small" type="submit">保存</button>
+              <button class="small" id="memory-cancel" type="button">取消</button>
+            </div>
+          </form>
+        </div>
+      </div>
+      <div class="table-wrap" data-view="folders" hidden>
+        <div class="table-scroll agent-folders-view">
+          <form id="agent-folder-add" class="agent-folder-add">
+            <input name="path" type="text" placeholder="绝对目录，例如 C:\Projects\demo" required>
+            <select name="access" aria-label="新目录权限">
+              <option value="read">只读</option>
+              <option value="write">读写</option>
+            </select>
+            <button class="small" type="submit">添加目录</button>
+          </form>
+          <p class="muted agent-folder-hint">这里与每个分页“…”菜单中的 Agent 权限使用同一份状态；任一处修改都会同步。</p>
+          <div class="agent-folder-table-scroll">
+            <table id="agent-folder-table"><thead></thead><tbody></tbody></table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- 和 AI 对话的输入框：由 AI 语音扩展填充（chat.js），回复显示在 AI_chat 分页；没有 AI 语音扩展时一直隐藏 -->
+  <div class="chat-composer notebook-composer" data-chat-composer data-file-drop hidden></div>
+</section>
+
+<menu id="row-menu" class="context-menu" hidden>
+  <li><button data-action="above">向上插入</button></li>
+  <li><button data-action="below">向下插入</button></li>
+  <li><button data-action="column">新建列</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="delete" class="danger">删除当前行</button></li>
+  <li><button data-action="delete-column" class="danger">删除这一列</button></li>
+</menu>
+
+<menu id="doc-menu" class="context-menu" hidden>
+  <li><button data-action="source">详细编辑（Markdown 源码）</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="export">导出…</button></li>
+</menu>
+
+<menu id="notebook-menu" class="context-menu" hidden>
+  <li><button data-action="rename">重命名</button></li>
+  <li><button data-action="move">移到分组…</button></li>
+  <li><button data-action="access">属性 ▸</button></li>
+  <!-- 登录了 VisuHive 账号才显示（ui.js 打开菜单时按登录状态切换） -->
+  <li data-history-entry><button data-action="history">历史版本…</button></li>
+  <li><button data-action="export">导出…</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="delete" class="danger">删除</button></li>
+</menu>
+
+<menu id="notebook-move-menu" class="context-menu" hidden></menu>
+
+<!-- 「属性 ▸」：读写 / 只读 / 保密，只约束大模型（ui.js 生成，当前那个打 ✓） -->
+<menu id="notebook-access-menu" class="context-menu" hidden></menu>
+
+<menu id="notebook-account-menu" class="context-menu" hidden>
+  <li><button data-action="sync">立即同步</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="logout">退出登录</button></li>
+</menu>
+
+<!-- 宿主对话框：dlg 给玻璃和宽度；form 是第一个子元素、h3 是 form 的第一个子元素，宿主才认它作拖动把手 -->
+<dialog id="notebook-login-dialog" class="dlg">
+  <form method="dialog" class="notebook-login-form">
+    <h3>登录 VisuHive 账号</h3>
+    <p class="muted">登录后，记事本里的表格、文档和 Agent 记忆在这台电脑上加密后存一份到 VisuHive，你的几台电脑据此对上。没登录就只存在这台电脑上。还没有账号的话，先到 visuhive.com 注册。</p>
+    <label class="field"><span>账号名</span><input name="name" autocomplete="username" required></label>
+    <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <p class="notebook-login-error" role="alert" hidden></p>
+    <footer>
+      <button type="button" data-close>取消</button>
+      <button type="submit" class="primary">登录</button>
+    </footer>
+  </form>
+</dialog>
+
+<menu id="notebook-group-menu" class="context-menu" hidden>
+  <li><button data-action="rename">重命名</button></li>
+  <li class="sep" role="separator" data-group-delete-sep></li>
+  <li><button data-action="delete" class="danger" data-group-delete>删除</button></li>
+</menu>
+
+<!-- 历史版本（登录了 VisuHive 才有）：左边 VisuHive 上留着的各版（时间、谁改的），右边选中那一版的内容；
+     「恢复到这一版」把它当成新的一版存回去。宿主对话框约定同登录框：form 第一个子元素、h3 是 form 的第一个子元素 -->
+<dialog id="notebook-history-dialog" class="dlg notebook-history">
+  <form method="dialog" class="notebook-history-form">
+    <h3>历史版本 <span class="notebook-history-name"></span></h3>
+    <p class="muted notebook-history-hint">VisuHive 上每一项留最近 50 版。恢复会把选中的那一版当成新的一版存回去，现在的内容也留在历史里，之后还能恢复回来。</p>
+    <div class="notebook-history-panes">
+      <div class="notebook-history-list" role="listbox" aria-label="版本"></div>
+      <div class="notebook-history-preview" aria-live="polite"></div>
+    </div>
+    <footer>
+      <button type="button" data-close>关闭</button>
+      <button type="button" class="primary" data-history-restore disabled>恢复到这一版</button>
+    </footer>
+  </form>
+</dialog>

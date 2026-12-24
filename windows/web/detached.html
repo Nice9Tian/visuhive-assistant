@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinAuto 工具</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/vendor/katex/katex.min.css">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/detached.css">
+<script type="module" src="/detached.js"></script>
+</head>
+<body class="theme-B detached-window frameless-window">
+<main id="detached-content" aria-live="polite"></main>
+<div id="toasts" aria-live="polite"></div>
+<dialog id="message-dialog" class="dlg">
+  <h3 id="message-title"></h3>
+  <p id="message-text" class="pre"></p>
+  <details id="message-details" hidden><summary>详细内容</summary><pre></pre></details>
+  <footer><button class="primary" data-close>确定</button></footer>
+</dialog>
+<dialog id="prompt-dialog" class="dlg">
+  <h3 id="prompt-title"></h3>
+  <label class="field"><span id="prompt-label"></span><input id="prompt-input"></label>
+  <footer><button data-close>取消</button><button class="primary" id="prompt-ok">确定</button></footer>
+</dialog>
+<dialog id="confirm-dialog" class="dlg">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-text" class="pre"></p>
+  <footer><button id="confirm-cancel" data-close>取消</button><button class="primary" id="confirm-ok">确定</button></footer>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,948 @@
+// 个人端 AI 记事本 MCP 工具（3 个只读工具 + 两阶段原子批量写入处理器 notebookBatchHandler）。
+// 清单 notebook.json 里每项的 access：write（缺省）能读能写；read 能列能读、写一律拒绝；secret 当它不存在（列表、读、写、搜索都看不到）。
+// 内容形状同 extension/table/main.py：表 {cols, rows}，文档 {text}，清单 {update_time, items, groups, deleted, deleted_groups}。
+import { randomBytes } from 'node:crypto';
+import { AuthError, ToolError, UpstreamError, defineTool } from 'visuhive-mcp';
+import { Conflict, Unreadable, VaultError } from './vault.mjs';
+
+export const MANIFEST = 'notebook.json';
+export const DEFAULT_AIDESK_PUBLIC_BASE = 'https://visuhive.com/ai-desk';
+const KINDS = { sheet: '表格', plan: '计划表格', doc: 'Markdown 文档' };
+const BUILTIN_GROUP_TITLES = { sheet: '表格', doc: 'MD' };
+const NOT_FILE_GROUPS = new Set(['schedule', 'hub', 'agent']);
+const PLAN_STATUSES = ['待办', '进行中', '完成', '取消'];
+const ACCESS_LABEL = { write: '读写', read: '只读' };
+const SEARCH_LIMIT = 50;
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** 记事本工具依赖账号鉴权解出的 accessToken 与 32 字节 dataKey；本地静态 Token 模式返回 false 优雅隐藏。 */
+export function hasNotebookAuth(ctx) {
+  const auth = ctx?.auth;
+  return Boolean(
+    auth
+    && typeof auth.accessToken === 'string'
+    && auth.accessToken.length > 0
+    && auth.dataKey
+    && typeof auth.dataKey.keyId === 'string'
+    && auth.dataKey.keyId.length > 0
+    && auth.dataKey.key
+    && auth.dataKey.key.length === 32
+    && auth.account?.id,
+  );
+}
+
+/** 缺省（没写、空）是读写；认不得的值按只读算，宁可少给权限。 */
+export function accessOf(item) {
+  const a = item?.access;
+  if (a === undefined || a === null || a === '' || a === 'write') return 'write';
+  if (a === 'read' || a === 'secret') return a;
+  return 'read';
+}
+
+function validItems(manifest) {
+  const deleted = new Set((manifest?.deleted ?? []).map(String));
+  return (Array.isArray(manifest?.items) ? manifest.items : [])
+    .filter((i) => i && typeof i === 'object' && i.id && KINDS[i.kind] && !deleted.has(String(i.id)));
+}
+
+const visibleItems = (manifest) => validItems(manifest).filter((i) => accessOf(i) !== 'secret');
+
+/** 能放文件的分组：内置「表格」「MD」加没删的自定义分组。[{ id, title }] */
+function fileGroups(manifest) {
+  const raw = Array.isArray(manifest?.groups) ? manifest.groups : [];
+  const deletedGroups = new Set((manifest?.deleted_groups ?? []).map(String));
+  const titles = { ...BUILTIN_GROUP_TITLES };
+  const custom = [];
+  for (const g of raw) {
+    const id = String(g?.id ?? '').trim();
+    const title = String(g?.title ?? '').trim().slice(0, 40);
+    if (!id || !title) continue;
+    if (id in BUILTIN_GROUP_TITLES) { titles[id] = title; continue; }
+    if (NOT_FILE_GROUPS.has(id) || deletedGroups.has(id) || custom.some((c) => c.id === id)) continue;
+    custom.push({ id, title });
+  }
+  return [{ id: 'sheet', title: titles.sheet }, { id: 'doc', title: titles.doc }, ...custom];
+}
+
+function groupTitleOf(manifest, item) {
+  const groups = fileGroups(manifest);
+  const gid = String(item.group ?? '').trim();
+  const hit = groups.find((g) => g.id === gid) || groups.find((g) => g.id === (item.kind === 'doc' ? 'doc' : 'sheet'));
+  return hit.title;
+}
+
+function requireVault(ctx) {
+  if (!ctx?.vault) {
+    throw new ToolError('当前会话未启用 VisuHive 记事本访问凭证，无法操作记事本。', { code: 'NO_VAULT' });
+  }
+  return ctx.vault;
+}
+
+async function runWithVaultErrors(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof ToolError || e?.isToolError) throw e;
+    if (e instanceof Unreadable) throw new ToolError(e.message, { code: 'UNREADABLE' });
+    if (e instanceof AuthError || e?.isAuthError) {
+      throw new ToolError(e.message || '登录已经失效。', { code: 'AUTH_ERROR' });
+    }
+    if (e instanceof UpstreamError || e?.isUpstreamError) {
+      throw new ToolError(e.message || '保险箱连不上，过一会儿再试。', { code: 'UPSTREAM_ERROR' });
+    }
+    if (e instanceof VaultError) {
+      throw new ToolError(e.message || `保险箱错误（${e.code}）`, { code: e.code });
+    }
+    throw e;
+  }
+}
+
+async function loadManifest(vault) {
+  const r = await vault.read(MANIFEST);
+  if (!r.exists || !r.payload || typeof r.payload !== 'object') {
+    throw new ToolError(
+      '这个账号的 AI 记事本还没有同步到 VisuHive（保险箱里没有清单）。请先在 WinAuto 里登录 VisuHive 账号同步一次。',
+      { code: 'NO_MANIFEST' },
+    );
+  }
+  return r;
+}
+
+/** 按 id 找（找不到再按唯一的标题找）。保密的和没有的一样回「没有这一项」。 */
+function findItem(manifest, ref) {
+  const want = String(ref ?? '').trim();
+  if (!want) throw new ToolError('要给出 id（visuhive_notebook_list 里的那一列）。');
+  const items = visibleItems(manifest);
+  let item = items.find((i) => String(i.id) === want);
+  if (!item) {
+    const byTitle = items.filter((i) => String(i.title ?? '') === want);
+    if (byTitle.length === 1) item = byTitle[0];
+    else if (byTitle.length > 1) {
+      throw new ToolError(`有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => i.id).join('、')}`);
+    }
+  }
+  if (!item) throw new ToolError(`没有这一项：${want}。先用 visuhive_notebook_list 看有哪些。`);
+  return item;
+}
+
+const str = (v) => (v === null || v === undefined ? '' : String(v));
+const tableOf = (payload) => ({
+  cols: Array.isArray(payload?.cols) ? payload.cols.map(str) : [],
+  rows: Array.isArray(payload?.rows) ? payload.rows.map((r) => (Array.isArray(r) ? r.map(str) : [])) : [],
+});
+const docText = (payload) => str(payload?.text);
+const mdCell = (v) => str(v).replace(/\|/g, '\\|').replace(/\r\n/g, '\n').replace(/\n/g, '<br>');
+
+/** Markdown 表格，第一列是行号（从 startRow 开始，不含表头），列名前标列号。 */
+export function tableMarkdown({ cols, rows }, startRow = 1) {
+  const width = Math.max(cols.length, ...rows.map((r) => r.length), 0);
+  if (!width) return '（空表：没有列）';
+  const heads = Array.from({ length: width }, (_, i) => `${i + 1}. ${cols[i] || `列${i + 1}`}`);
+  const lines = [`| 行号 | ${heads.map(mdCell).join(' | ')} |`, `| --- | ${heads.map(() => '---').join(' | ')} |`];
+  rows.forEach((row, r) => {
+    lines.push(`| ${startRow + r} | ${Array.from({ length: width }, (_, c) => mdCell(row[c] ?? '')).join(' | ')} |`);
+  });
+  if (!rows.length) lines.push('', '（还没有数据行）');
+  return lines.join('\n');
+}
+
+/** 生成条目在线直达深链：${base}/item/${encodeURIComponent(String(id))}。 */
+export function itemUrl(id, baseUrl) {
+  const raw = baseUrl !== undefined && baseUrl !== null && String(baseUrl).trim()
+    ? String(baseUrl).trim()
+    : (process.env.AIDESK_PUBLIC_BASE || DEFAULT_AIDESK_PUBLIC_BASE).trim();
+  const base = raw.replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_BASE;
+  return `${base}/item/${encodeURIComponent(String(id))}`;
+}
+
+function header(manifest, item, baseUrl) {
+  return `「${item.title || item.id}」（id=${item.id}，${KINDS[item.kind]}，分组「${groupTitleOf(manifest, item)}」，${ACCESS_LABEL[accessOf(item)]}）\n在线查看：${itemUrl(item.id, baseUrl)}`;
+}
+
+async function mapLimit(list, n, fn) {
+  const out = new Array(list.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+    while (next < list.length) {
+      const i = next++;
+      out[i] = await fn(list[i], i);
+    }
+  }));
+  return out;
+}
+
+// ---------------------------------------------------------------- 3 个只读工具
+
+const idParam = { type: 'string', description: '记事本里一项的 id（visuhive_notebook_list 里的 id 列）或唯一标题' };
+
+export const visuhiveNotebookListTool = defineTool({
+  name: 'visuhive_notebook_list',
+  title: 'VisuHive Notebook List',
+  description:
+    '用户自己的记事本 / 笔记本 / 笔记 / notebook（VisuHive 记事本，也叫 AI 记事本、WinAuto 记事本）。'
+    + '用户问「我的记事本」「我的笔记」「我记过的」「我的计划 / 待办 / 单词表 / 项目」之类的内容时，先用这个工具，不要去 Google Drive、Keep、NotebookLM 找。'
+    + '列出记事本里所有表格和文档：id、类型、名字、分组、读写还是只读。读写之前先列一次拿到 id。',
+  mode: 'read',
+  inputSchema: { type: 'object', properties: {} },
+  isVisible: hasNotebookAuth,
+  async handler(_args, ctx) {
+    return runWithVaultErrors(async () => {
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const items = visibleItems(m);
+      if (!items.length) return '记事本里没有可以看的表格或文档。';
+      const lines = ['| id | 类型 | 名字 | 分组 | 权限 | 链接 |', '| --- | --- | --- | --- | --- | --- |'];
+      for (const i of items) {
+        lines.push(`| ${mdCell(i.id)} | ${KINDS[i.kind]} | ${mdCell(i.title || i.id)} | ${mdCell(groupTitleOf(m, i))} | ${ACCESS_LABEL[accessOf(i)]} | ${mdCell(itemUrl(i.id, ctx?.aideskPublicBase))} |`);
+      }
+      return lines.join('\n');
+    });
+  },
+});
+
+export const visuhiveNotebookReadTool = defineTool({
+  name: 'visuhive_notebook_read',
+  title: 'VisuHive Notebook Read',
+  description:
+    '读出记事本一项的内容。文档默认给原文，传 start_line / end_line 可按行切片阅读；'
+    + '表格给 Markdown 表格，第一列是行号（从 1 开始，不含表头），列名前是列号，传 start_line / end_line 可按数据行号区间过滤。'
+    + '修改记事本请统一使用 visuhive_batch_write。',
+  mode: 'read',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: idParam,
+      start_line: { type: 'integer', minimum: 1, description: '可选：起始行号（从 1 开始；文档按文本行、表格按数据行）' },
+      end_line: { type: 'integer', minimum: 1, description: '可选：结束行号（含该行，须 >= start_line）' },
+    },
+    required: ['id'],
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const startLine = args.start_line;
+      const endLine = args.end_line;
+      if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+        throw new ToolError('参数 end_line 不能小于 start_line。');
+      }
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const item = findItem(m, args.id);
+      const { payload } = await vault.read(String(item.id));
+      const hasRange = startLine !== undefined || endLine !== undefined;
+
+      const headLine = header(m, item, ctx?.aideskPublicBase);
+
+      if (item.kind === 'doc') {
+        const text = docText(payload);
+        if (!hasRange) {
+          return `${headLine}\n\n${text || '（空文档）'}`;
+        }
+        if (!text) {
+          return `${headLine}\n行范围：0/0（空文档）`;
+        }
+        const allLines = text.split(/\r?\n/);
+        const total = allLines.length;
+        const from = startLine ?? 1;
+        if (from > total) {
+          throw new ToolError(`起始行号 start_line=${from} 超出文档总行数（共 ${total} 行）。`);
+        }
+        const to = Math.min(endLine ?? total, total);
+        const body = allLines.slice(from - 1, to).join('\n');
+        return `${headLine}\n行范围：第 ${from}–${to} 行（共 ${total} 行）\n\n${body}`;
+      }
+
+      const t = tableOf(payload);
+      const cols = t.cols.length ? `\n列：${t.cols.map((c, i) => `${i + 1}=${c || `列${i + 1}`}`).join('，')}` : '';
+      const plan = item.kind === 'plan' ? `\n第一列是状态，可填：${PLAN_STATUSES.join('、')}` : '';
+      if (!hasRange) {
+        return `${headLine}${cols}${plan}\n\n${tableMarkdown(t, 1)}`;
+      }
+      const totalRows = t.rows.length;
+      if (totalRows === 0) {
+        return `${headLine}${cols}${plan}\n行范围：0/0（还没有数据行）\n\n${tableMarkdown(t, 1)}`;
+      }
+      const from = startLine ?? 1;
+      if (from > totalRows) {
+        throw new ToolError(`起始行号 start_line=${from} 超出表格总行数（共 ${totalRows} 行）。`);
+      }
+      const to = Math.min(endLine ?? totalRows, totalRows);
+      const sliced = { cols: t.cols, rows: t.rows.slice(from - 1, to) };
+      return `${headLine}${cols}${plan}\n行范围：第 ${from}–${to} 行（共 ${totalRows} 行）\n\n${tableMarkdown(sliced, from)}`;
+    });
+  },
+});
+
+export const visuhiveNotebookSearchTool = defineTool({
+  name: 'visuhive_notebook_search',
+  title: 'VisuHive Notebook Search',
+  description:
+    '在用户的记事本（VisuHive 记事本）所有能读的表格和文档里搜一段文字（不分大小写），回出现在哪一项、第几行（表格还给第几列）。',
+  mode: 'read',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: '要找的文字' },
+    },
+    required: ['query'],
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const query = String(args.query ?? '').trim();
+      if (!query) throw new ToolError('参数 query 不能为空。');
+      const q = query.toLowerCase();
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const items = visibleItems(m);
+      const hits = [];
+      const skipped = [];
+      const contents = await mapLimit(items, 6, async (i) => {
+        try {
+          return (await vault.read(String(i.id))).payload;
+        } catch (e) {
+          if (e instanceof Unreadable) { skipped.push(i.title || i.id); return null; }
+          throw e;
+        }
+      });
+      const clip = (s) => (s.length > 200 ? `${s.slice(0, 200)}…` : s);
+      items.forEach((item, idx) => {
+        const name = `「${item.title || item.id}」（id=${item.id}）`;
+        if (String(item.title ?? '').toLowerCase().includes(q)) hits.push(`- ${name}：名字里有`);
+        const payload = contents[idx];
+        if (item.kind === 'doc') {
+          docText(payload).split(/\r?\n/).forEach((line, n) => {
+            if (line.toLowerCase().includes(q)) hits.push(`- ${name} 第 ${n + 1} 行：${clip(line)}`);
+          });
+        } else {
+          const t = tableOf(payload);
+          t.cols.forEach((c, ci) => {
+            if (c.toLowerCase().includes(q)) hits.push(`- ${name} 表头第 ${ci + 1} 列：${clip(c)}`);
+          });
+          t.rows.forEach((row, r) => row.forEach((cell, c) => {
+            if (cell.toLowerCase().includes(q)) {
+              hits.push(`- ${name} 第 ${r + 1} 行第 ${c + 1} 列（${t.cols[c] || `列${c + 1}`}）：${clip(cell)}`);
+            }
+          }));
+        }
+      });
+      const note = skipped.length ? `\n（有 ${skipped.length} 项解不开，没搜：${skipped.join('、')}）` : '';
+      if (!hits.length) return `没找到「${query}」。${note}`;
+      const more = hits.length > SEARCH_LIMIT ? `\n……还有 ${hits.length - SEARCH_LIMIT} 处，没列出` : '';
+      return `「${query}」出现 ${hits.length} 处：\n${hits.slice(0, SEARCH_LIMIT).join('\n')}${more}${note}`;
+    });
+  },
+});
+
+// ---------------------------------------------------------------- 两阶段批量写入处理器（notebookBatchHandler）
+
+/** 解析文档中某个 Markdown 标题对应的章节字符范围 [start, end]（忽略围栏代码块内的 # 行）。 */
+function findHeadingSection(text, heading, docLabel, fail) {
+  const want = heading.trim();
+  const wantMatch = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(want);
+  const wantLevel = wantMatch ? wantMatch[1].length : null;
+  const wantTitle = wantMatch ? wantMatch[2].trim() : want;
+
+  const headings = [];
+  let offset = 0;
+  let fence = null;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const trimmed = lineNoCr.trim();
+    if (fence) {
+      if (trimmed.startsWith(fence)) fence = null;
+    } else {
+      const fm = /^(```|~~~)/.exec(trimmed);
+      if (fm) {
+        fence = fm[1];
+      } else {
+        const hm = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lineNoCr);
+        if (hm) {
+          headings.push({
+            level: hm[1].length,
+            title: hm[2].trim(),
+            raw: trimmed,
+            start: offset,
+          });
+        }
+      }
+    }
+    offset += rawLine.length + (i < lines.length - 1 ? 1 : 0);
+  }
+
+  const matchedIndices = [];
+  for (let i = 0; i < headings.length; i++) {
+    const h = headings[i];
+    const levelOk = wantLevel === null || h.level === wantLevel;
+    if ((levelOk && h.title === wantTitle) || h.raw === want) {
+      matchedIndices.push(i);
+    }
+  }
+
+  if (matchedIndices.length === 0) {
+    fail(`在文档「${docLabel}」中未找到标题「${want}」。`);
+  }
+  if (matchedIndices.length > 1) {
+    fail(`文档「${docLabel}」中标题「${want}」匹配了 ${matchedIndices.length} 处（不唯一），请补充 # 级别或更精确标题。`);
+  }
+
+  const idx = matchedIndices[0];
+  const target = headings[idx];
+  let end = text.length;
+  for (let j = idx + 1; j < headings.length; j++) {
+    if (headings[j].level <= target.level) {
+      end = headings[j].start;
+      break;
+    }
+  }
+  return { start: target.start, end };
+}
+
+/** 统计 needle 在 haystack 中的所有非重叠起始偏移。 */
+function findAllNonOverlapping(haystack, needle) {
+  const positions = [];
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const hit = haystack.indexOf(needle, pos);
+    if (hit === -1) break;
+    positions.push(hit);
+    pos = hit + needle.length;
+  }
+  return positions;
+}
+
+/** 解析列号（支持 1-based 数字字符串或精确表头列名）。 */
+function resolveColIndex(cols, rawKey, fail) {
+  const k = String(rawKey ?? '').trim();
+  const avail = cols.map((c, i) => `${i + 1}=${c || `列${i + 1}`}`).join('、');
+  if (/^\d+$/.test(k)) {
+    const idx = Number(k) - 1;
+    if (idx < 0 || idx >= cols.length) {
+      fail(`第 ${k} 列不存在：这张表有 ${cols.length} 列（${avail}）。`);
+    }
+    return idx;
+  }
+  const matches = [];
+  cols.forEach((c, i) => { if (c === k) matches.push(i); });
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) fail(`列名「${k}」不唯一，请改用 1-based 列号（${avail}）。`);
+  fail(`找不到列「${k}」：可用列 ${avail}。`);
+}
+
+function isCellScalar(v) {
+  return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+}
+
+function checkPlanStatusOrFail(item, value, fail) {
+  if (item.kind === 'plan' && value && !PLAN_STATUSES.includes(value)) {
+    fail(`计划表格第一列是状态，只能填：${PLAN_STATUSES.join('、')}。`);
+  }
+}
+
+/** 从保险箱找一个未占用且不存在的 doc_<6位hex> id（只读检测，不写入）。 */
+async function allocateDocId(vault, takenIds, fail) {
+  for (let tries = 0; tries < 8; tries++) {
+    const candidate = `doc_${randomBytes(3).toString('hex')}`;
+    if (takenIds.has(candidate)) continue;
+    const cur = await vault.read(candidate);
+    if (cur.exists) {
+      takenIds.add(candidate);
+      continue;
+    }
+    takenIds.add(candidate);
+    return { id: candidate, baseVersion: cur.version };
+  }
+  fail('没能生成不重复的新文档 id，请稍后重试。');
+}
+
+async function prepareNotebookBatch(entries, ctx) {
+  return runWithVaultErrors(async () => {
+    const vault = requireVault(ctx);
+    const manifestSnap = await loadManifest(vault);
+    const workingManifest = structuredClone(manifestSnap.payload);
+    if (!Array.isArray(workingManifest.items)) workingManifest.items = [];
+
+    const takenIds = new Set([
+      ...workingManifest.items.map((i) => String(i?.id)),
+      ...(workingManifest.deleted ?? []).map(String),
+    ]);
+
+    // 预扫描需要读取的既有条目（不含本批将要新建的 ref_id），一次性并发拉取快照。
+    const declaredRefs = new Set();
+    for (const { op } of entries) {
+      if (op.op === 'doc_create' && typeof op.ref_id === 'string' && op.ref_id.trim()) {
+        declaredRefs.add(op.ref_id.trim());
+      }
+    }
+    const existingIdsToLoad = [];
+    const seenLoadIds = new Set();
+    const initialVisible = visibleItems(workingManifest);
+    for (const { op } of entries) {
+      if (op.op === 'doc_create') continue;
+      const want = typeof op.id === 'string' ? op.id.trim() : '';
+      if (!want || declaredRefs.has(want)) continue;
+      let hit = initialVisible.find((i) => String(i.id) === want);
+      if (!hit) {
+        const byTitle = initialVisible.filter((i) => String(i.title ?? '') === want);
+        if (byTitle.length === 1) hit = byTitle[0];
+      }
+      if (hit && !seenLoadIds.has(String(hit.id))) {
+        seenLoadIds.add(String(hit.id));
+        existingIdsToLoad.push(String(hit.id));
+      }
+    }
+
+    const originals = new Map();       // id -> { version, payload }
+    const workingPayloads = new Map(); // id -> mutable cloned payload
+    const unreadableErrors = new Map();
+    await mapLimit(existingIdsToLoad, 6, async (id) => {
+      try {
+        const snap = await vault.read(id);
+        originals.set(id, { version: snap.version, payload: structuredClone(snap.payload) });
+        workingPayloads.set(id, structuredClone(snap.payload));
+      } catch (e) {
+        if (e instanceof Unreadable) {
+          unreadableErrors.set(id, e.message);
+        } else {
+          throw e;
+        }
+      }
+    });
+
+    const dirtyExisting = new Set();
+    const createdDocs = []; // [{ id, refId, entry, groupTitle, baseVersion }]
+    const createdIdSet = new Set();
+    const refMap = new Map(); // ref_id -> generatedDocId
+    const stepPlans = [];
+
+    for (const { index, op } of entries) {
+      const opName = String(op.op ?? '').trim();
+      const fail = (msg) => {
+        throw new ToolError(`第 ${index + 1} 项 (${opName}): ${msg}`, {
+          code: 'BATCH_PREPARE_FAILED',
+          details: { index, op: opName },
+        });
+      };
+
+      const resolveTarget = (rawRef) => {
+        if (typeof rawRef !== 'string' || !rawRef.trim()) {
+          fail('缺少必填参数 id。');
+        }
+        const want = rawRef.trim();
+        let item = null;
+        if (refMap.has(want)) {
+          const mappedId = refMap.get(want);
+          item = workingManifest.items.find((i) => String(i.id) === mappedId) || null;
+        } else {
+          const items = visibleItems(workingManifest);
+          item = items.find((i) => String(i.id) === want) || null;
+          if (!item) {
+            const byTitle = items.filter((i) => String(i.title ?? '') === want);
+            if (byTitle.length === 1) item = byTitle[0];
+            else if (byTitle.length > 1) {
+              fail(`有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => i.id).join('、')}`);
+            }
+          }
+        }
+        if (!item) fail(`没有这一项：${want}。先用 visuhive_notebook_list 看有哪些。`);
+        if (accessOf(item) !== 'write') {
+          fail(`「${item.title || item.id}」是只读的，不能改。`);
+        }
+        const id = String(item.id);
+        if (unreadableErrors.has(id)) {
+          fail(unreadableErrors.get(id));
+        }
+        return { item, id, isCreated: createdIdSet.has(id) };
+      };
+
+      const ensureLoaded = async (id) => {
+        if (workingPayloads.has(id)) return;
+        try {
+          const snap = await vault.read(id);
+          originals.set(id, { version: snap.version, payload: structuredClone(snap.payload) });
+          workingPayloads.set(id, structuredClone(snap.payload));
+        } catch (e) {
+          if (e instanceof Unreadable) fail(e.message);
+          throw e;
+        }
+      };
+
+      if (opName === 'doc_create') {
+        if (typeof op.title !== 'string' || !op.title.trim()) {
+          fail('doc_create 缺少非空字符串参数 title。');
+        }
+        if (typeof op.content !== 'string') {
+          fail('doc_create 缺少字符串参数 content。');
+        }
+        const title = op.title.trim().slice(0, 40);
+        const content = op.content;
+        const groups = fileGroups(workingManifest);
+        let group = 'doc';
+        if (op.group !== undefined && op.group !== null && op.group !== '') {
+          if (typeof op.group !== 'string') fail('参数 group 必须是字符串。');
+          const groupRef = op.group.trim();
+          const hit = groups.find((g) => g.id === groupRef) || groups.find((g) => g.title === groupRef);
+          if (!hit) {
+            fail(`没有分组「${groupRef}」。现有分组：${groups.map((g) => `${g.id}=${g.title}`).join('、')}`);
+          }
+          group = hit.id;
+        }
+        let refId = null;
+        if (op.ref_id !== undefined && op.ref_id !== null) {
+          if (typeof op.ref_id !== 'string' || !op.ref_id.trim()) {
+            fail('参数 ref_id 必须是非空字符串。');
+          }
+          refId = op.ref_id.trim();
+          if (refMap.has(refId)) {
+            fail(`ref_id「${refId}」在同一批次中重复。`);
+          }
+        }
+        const { id, baseVersion } = await allocateDocId(vault, takenIds, fail);
+        const manifestEntry = { id, kind: 'doc', title, group, access: 'write' };
+        const groupTitle = groups.find((g) => g.id === group)?.title ?? group;
+        workingManifest.items.push(manifestEntry);
+        workingPayloads.set(id, { text: content });
+        createdIdSet.add(id);
+        if (refId) refMap.set(refId, id);
+        createdDocs.push({ id, refId, entry: manifestEntry, groupTitle, baseVersion });
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `新建文档「${title}」（id=${id}，分组「${groupTitle}」${refId ? `，ref_id=${refId}` : ''}） ${url}`,
+          data: { id, title, group, url, ...(refId ? { ref_id: refId } : {}) },
+        });
+      } else if (opName === 'doc_write') {
+        if (typeof op.content !== 'string') fail('doc_write 缺少字符串参数 content。');
+        const { item, id, isCreated } = resolveTarget(op.id);
+        if (item.kind !== 'doc') fail(`「${item.title || id}」是${KINDS[item.kind]}，doc_write 只能用于 Markdown 文档。`);
+        await ensureLoaded(id);
+        workingPayloads.set(id, { text: op.content });
+        if (!isCreated) dirtyExisting.add(id);
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `覆盖写入文档「${item.title || id}」（id=${id}，${op.content.length} 字） ${url}`,
+          data: { id, length: op.content.length, url },
+        });
+      } else if (opName === 'doc_append') {
+        if (typeof op.text !== 'string' || !op.text.trim()) fail('doc_append 缺少非空字符串参数 text。');
+        const { item, id, isCreated } = resolveTarget(op.id);
+        if (item.kind !== 'doc') fail(`「${item.title || id}」是${KINDS[item.kind]}，doc_append 只能用于 Markdown 文档。`);
+        await ensureLoaded(id);
+        const old = docText(workingPayloads.get(id));
+        const next = (old.trim() ? `${old.replace(/\n+$/, '')}\n\n` : '') + op.text;
+        workingPayloads.set(id, { text: next });
+        if (!isCreated) dirtyExisting.add(id);
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `追加内容到文档「${item.title || id}」（id=${id}） ${url}`,
+          data: { id, url },
+        });
+      } else if (opName === 'doc_patch') {
+        if (typeof op.old_text !== 'string' || !op.old_text.length) fail('doc_patch 缺少非空字符串参数 old_text。');
+        if (typeof op.new_text !== 'string') fail('doc_patch 缺少字符串参数 new_text。');
+        let heading = null;
+        if (op.heading !== undefined && op.heading !== null && op.heading !== '') {
+          if (typeof op.heading !== 'string') fail('参数 heading 必须是字符串。');
+          heading = op.heading.trim();
+        }
+        const { item, id, isCreated } = resolveTarget(op.id);
+        if (item.kind !== 'doc') fail(`「${item.title || id}」是${KINDS[item.kind]}，doc_patch 只能用于 Markdown 文档。`);
+        await ensureLoaded(id);
+        const text = docText(workingPayloads.get(id));
+        const docLabel = item.title || id;
+        let secStart = 0;
+        let secEnd = text.length;
+        if (heading) {
+          ({ start: secStart, end: secEnd } = findHeadingSection(text, heading, docLabel, fail));
+        }
+        const slice = text.slice(secStart, secEnd);
+        const hits = findAllNonOverlapping(slice, op.old_text);
+        if (hits.length === 0) {
+          fail(`在文档「${docLabel}」${heading ? `章节「${heading}」` : ''}中未找到 old_text，请先调用 visuhive_notebook_read 核对原文。`);
+        }
+        if (hits.length > 1) {
+          fail(`old_text 在文档「${docLabel}」${heading ? `章节「${heading}」` : ''}中匹配了 ${hits.length} 处（不唯一），请补充更多上下文或传入 heading。`);
+        }
+        const absPos = secStart + hits[0];
+        const next = text.slice(0, absPos) + op.new_text + text.slice(absPos + op.old_text.length);
+        workingPayloads.set(id, { text: next });
+        if (!isCreated) dirtyExisting.add(id);
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `局部替换文档「${docLabel}」（id=${id}${heading ? `，章节「${heading}」` : ''}） ${url}`,
+          data: { id, url, ...(heading ? { heading } : {}) },
+        });
+      } else if (opName === 'table_update_row') {
+        if (!isPlainObject(op.cells) || Object.keys(op.cells).length === 0) {
+          fail('table_update_row 缺少非空对象参数 cells。');
+        }
+        const { item, id } = resolveTarget(op.id);
+        if (item.kind !== 'sheet' && item.kind !== 'plan') {
+          fail(`「${item.title || id}」是${KINDS[item.kind]}，table_update_row 只能用于表格或计划表格。`);
+        }
+        await ensureLoaded(id);
+        const currentPayload = workingPayloads.get(id);
+        const t = tableOf(currentPayload);
+        if (!t.cols.length) fail('这张表还没有列。');
+
+        const hasRow = op.row !== undefined && op.row !== null;
+        const hasWhere = op.where !== undefined && op.where !== null;
+        if (!hasRow && !hasWhere) {
+          fail('必须提供 row（1-based 行号）或 where（行匹配条件对象）定位目标行。');
+        }
+        let rowFromNum = null;
+        if (hasRow) {
+          if (typeof op.row !== 'number' || !Number.isInteger(op.row) || op.row < 1) {
+            fail('参数 row 必须是从 1 开始的整数。');
+          }
+          if (op.row > t.rows.length) {
+            fail(`第 ${op.row} 行不存在：这张表有 ${t.rows.length} 行（不含表头）。`);
+          }
+          rowFromNum = op.row;
+        }
+        let rowFromWhere = null;
+        if (hasWhere) {
+          if (!isPlainObject(op.where) || Object.keys(op.where).length === 0) {
+            fail('参数 where 必须是非空对象。');
+          }
+          const conds = Object.entries(op.where).map(([colKey, expected]) => {
+            if (!isCellScalar(expected)) fail(`where 条件中列「${colKey}」的值必须是字符串、数字或布尔值。`);
+            return [resolveColIndex(t.cols, colKey, fail), str(expected)];
+          });
+          const matched = [];
+          t.rows.forEach((r, ri) => {
+            if (conds.every(([ci, exp]) => str(r[ci] ?? '') === exp)) matched.push(ri + 1);
+          });
+          if (matched.length === 0) fail('where 条件未匹配到任何行。');
+          if (matched.length > 1) fail(`where 条件匹配了 ${matched.length} 行（第 ${matched.join('、')} 行），必须唯一匹配 1 行。`);
+          rowFromWhere = matched[0];
+        }
+        if (rowFromNum !== null && rowFromWhere !== null && rowFromNum !== rowFromWhere) {
+          fail(`row=${rowFromNum} 与 where 匹配到的第 ${rowFromWhere} 行不一致。`);
+        }
+        const targetRow = rowFromNum ?? rowFromWhere;
+
+        const updates = [];
+        for (const [colKey, rawVal] of Object.entries(op.cells)) {
+          if (!isCellScalar(rawVal)) {
+            fail(`cells 中列「${colKey}」的值必须是字符串、数字或布尔值。`);
+          }
+          const colIdx = resolveColIndex(t.cols, colKey, fail);
+          const val = str(rawVal);
+          if (colIdx === 0) checkPlanStatusOrFail(item, val, fail);
+          updates.push({ colIdx, colName: t.cols[colIdx] || `列${colIdx + 1}`, val });
+        }
+
+        const rowArr = t.rows[targetRow - 1];
+        while (rowArr.length < t.cols.length) rowArr.push('');
+        for (const u of updates) rowArr[u.colIdx] = u.val;
+        workingPayloads.set(id, { ...(isPlainObject(currentPayload) ? currentPayload : {}), cols: t.cols, rows: t.rows });
+        dirtyExisting.add(id);
+
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `更新「${item.title || id}」第 ${targetRow} 行（${updates.map((u) => `${u.colName}=${u.val}`).join('，')}） ${url}`,
+          data: { id, row: targetRow, url },
+        });
+      } else if (opName === 'table_append_rows') {
+        if (!Array.isArray(op.rows) || op.rows.length === 0) {
+          fail('table_append_rows 缺少非空二维数组参数 rows。');
+        }
+        const { item, id } = resolveTarget(op.id);
+        if (item.kind !== 'sheet' && item.kind !== 'plan') {
+          fail(`「${item.title || id}」是${KINDS[item.kind]}，table_append_rows 只能用于表格或计划表格。`);
+        }
+        await ensureLoaded(id);
+        const currentPayload = workingPayloads.get(id);
+        const t = tableOf(currentPayload);
+        if (!t.cols.length) fail('这张表还没有列。');
+
+        const parsedRows = [];
+        for (let ri = 0; ri < op.rows.length; ri++) {
+          const rawRow = op.rows[ri];
+          if (!Array.isArray(rawRow)) {
+            fail(`rows[${ri}] 必须是数组。`);
+          }
+          if (rawRow.some((cell) => !isCellScalar(cell))) {
+            fail(`rows[${ri}] 的每个单元格值必须是字符串、数字或布尔值。`);
+          }
+          if (rawRow.length > t.cols.length) {
+            fail(`rows[${ri}] 有 ${rawRow.length} 列，超过表格列数 ${t.cols.length}（${t.cols.join('、')}）。`);
+          }
+          const cells = rawRow.map(str);
+          checkPlanStatusOrFail(item, cells[0], fail);
+          parsedRows.push([...cells, ...Array(t.cols.length - cells.length).fill('')]);
+        }
+
+        const startRow = t.rows.length + 1;
+        t.rows.push(...parsedRows);
+        const endRow = t.rows.length;
+        workingPayloads.set(id, { ...(isPlainObject(currentPayload) ? currentPayload : {}), cols: t.cols, rows: t.rows });
+        dirtyExisting.add(id);
+
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `向「${item.title || id}」追加 ${parsedRows.length} 行（第 ${startRow}${endRow > startRow ? `–${endRow}` : ''} 行） ${url}`,
+          data: { id, start_row: startRow, end_row: endRow, count: parsedRows.length, url },
+        });
+      } else {
+        fail(`不支持的操作类型 "${opName}"。`);
+      }
+    }
+
+    return {
+      entries,
+      manifestSnap,
+      originals,
+      workingPayloads,
+      dirtyExisting: [...dirtyExisting],
+      createdDocs,
+      stepPlans,
+    };
+  });
+}
+
+async function commitManifestWithRetry(vault, manifestSnap, createdDocs) {
+  const newEntries = createdDocs.map((d) => d.entry);
+  let curSnap = manifestSnap;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const basePayload = curSnap.payload;
+    if (!basePayload || typeof basePayload !== 'object') {
+      throw new ToolError('清单不见了，没能登记新文档。', { code: 'MANIFEST_MISSING' });
+    }
+    const existingItems = Array.isArray(basePayload.items) ? basePayload.items : [];
+    const existingIdSet = new Set(existingItems.map((i) => String(i?.id)));
+    const toAppend = newEntries.filter((e) => !existingIdSet.has(e.id));
+    // 严格保持最新清单的 update_time 和其它字段不变
+    const nextManifest = { ...basePayload, items: [...existingItems, ...toAppend] };
+    try {
+      await vault.write(MANIFEST, curSnap.version, nextManifest);
+      return;
+    } catch (e) {
+      if (!(e instanceof Conflict) || attempt >= 1) {
+        if (e instanceof Conflict) {
+          throw new ToolError('清单 notebook.json 刚被别的设备连续修改，请稍后重试。', { code: 'MANIFEST_CONFLICT' });
+        }
+        throw e;
+      }
+      curSnap = await vault.read(MANIFEST);
+    }
+  }
+}
+
+async function commitNotebookBatch(prepared, ctx, attempt = 0) {
+  return runWithVaultErrors(async () => {
+    const vault = requireVault(ctx);
+    const {
+      entries,
+      manifestSnap,
+      originals,
+      workingPayloads,
+      dirtyExisting,
+      createdDocs,
+      stepPlans,
+    } = prepared;
+
+    const writtenCreated = [];
+    const writtenExisting = []; // [{ id, newVersion, originalPayload }]
+
+    // 1. 写入新建文档（每个新建 id 仅写一次最终合并内容）
+    for (const doc of createdDocs) {
+      try {
+        await vault.write(doc.id, doc.baseVersion, workingPayloads.get(doc.id));
+        writtenCreated.push(doc.id);
+      } catch (e) {
+        if (e instanceof Conflict && writtenCreated.length === 0 && attempt === 0) {
+          const reprepared = await prepareNotebookBatch(entries, ctx);
+          return commitNotebookBatch(reprepared, ctx, 1);
+        }
+        if (e instanceof Conflict) {
+          throw new ToolError(`新建文档（${doc.id}）写入时遇到并发冲突，清单未变更，请稍后重试。`, {
+            code: 'COMMIT_CONFLICT',
+          });
+        }
+        throw e;
+      }
+    }
+
+    // 2. 按条目归并写入被修改的既有文档/表格（每个 id 仅写一次）
+    for (const id of dirtyExisting) {
+      const orig = originals.get(id);
+      try {
+        const res = await vault.write(id, orig.version, workingPayloads.get(id));
+        writtenExisting.push({ id, newVersion: res.version, originalPayload: orig.payload });
+      } catch (e) {
+        if (e instanceof Conflict) {
+          // 尚无任何条目落盘：自动整批重跑一次 prepare -> commit
+          if (writtenCreated.length === 0 && writtenExisting.length === 0 && attempt === 0) {
+            const reprepared = await prepareNotebookBatch(entries, ctx);
+            return commitNotebookBatch(reprepared, ctx, 1);
+          }
+          // 中途冲突：对前面已成功改写的既有条目执行最佳努力补偿回滚
+          const rolledBack = [];
+          const rollbackFailed = [];
+          for (const done of [...writtenExisting].reverse()) {
+            try {
+              await vault.write(done.id, done.newVersion, done.originalPayload);
+              rolledBack.push(done.id);
+            } catch {
+              rollbackFailed.push(done.id);
+            }
+          }
+          const parts = [`写入「${id}」时遇到 409 并发冲突（刚被别的设备改过）。`];
+          if (rolledBack.length) parts.push(`已补偿回滚 ${rolledBack.length} 项：${rolledBack.join('、')}。`);
+          if (rollbackFailed.length) parts.push(`补偿回滚失败 ${rollbackFailed.length} 项：${rollbackFailed.join('、')}（可在历史版本中恢复）。`);
+          if (writtenCreated.length) parts.push('清单 notebook.json 未更新，新文档未暴露。');
+          throw new ToolError(parts.join(''), {
+            code: 'COMMIT_CONFLICT',
+            details: { conflictId: id, rolledBack, rollbackFailed },
+          });
+        }
+        throw e;
+      }
+    }
+
+    // 3. 若有新建文档，最后更新 notebook.json 清单（撞 409 重读最新清单仅追加新条目）
+    if (createdDocs.length > 0) {
+      await commitManifestWithRetry(vault, manifestSnap, createdDocs);
+    }
+
+    return { results: stepPlans };
+  });
+}
+
+export const notebookBatchHandler = {
+  target: 'notebook',
+  ops: [
+    'doc_create',
+    'doc_write',
+    'doc_append',
+    'doc_patch',
+    'table_update_row',
+    'table_append_rows',
+  ],
+  opProperties: {
+    rows: {
+      type: 'array',
+      description: '批量追加的二维行数组（每行是单元格值数组，如 [["待办", "任务A", "2026-12-12", "备注"]]）',
+      items: {
+        type: 'array',
+        description: '单行单元格值数组',
+      },
+    },
+  },
+  description: 'VisuHive AI 记事本批量原子写入（doc_create / doc_write / doc_append / doc_patch / table_update_row / table_append_rows）',
+  isVisible: hasNotebookAuth,
+  prepare: prepareNotebookBatch,
+  commit: commitNotebookBatch,
+};

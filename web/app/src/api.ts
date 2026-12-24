@@ -1,0 +1,284 @@
+import type { NotebookItemPayload } from '@visuhive/assistant';
+import type {
+  BootstrapResponse,
+  DeleteFileResponse,
+  DeleteMemoryResponse,
+  FilesResponse,
+  ItemResponse,
+  ManifestResponse,
+  MemoriesResponse,
+  MemoryDetailResponse,
+  PatchFileResponse,
+} from './types.ts';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly currentVersion?: number;
+
+  constructor(status: number, code: string, message: string, currentVersion?: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.currentVersion = currentVersion;
+  }
+}
+
+export class NotLoggedInError extends ApiError {
+  constructor(message = '请先登录。') {
+    super(401, 'not-logged-in', message);
+    this.name = 'NotLoggedInError';
+  }
+}
+
+export function redirectToLogin(): void {
+  const next = `${window.location.pathname}${window.location.search}`;
+  window.location.replace(`/login?next=${encodeURIComponent(next)}`);
+}
+
+async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: 'same-origin',
+      ...init,
+      headers: {
+        accept: 'application/json',
+        ...(init.headers || {}),
+      },
+    });
+  } catch {
+    throw new ApiError(0, 'network', '网络连接失败，请检查网络后重试。');
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+
+  if (res.status === 401 && (data.code === 'not-logged-in' || !data.code)) {
+    redirectToLogin();
+    throw new NotLoggedInError(String(data.message || '请先登录。'));
+  }
+
+  if (!res.ok || data.ok === false) {
+    const code = String(data.code || `http-${res.status}`);
+    const message = String(data.message || `请求失败（${res.status}）`);
+    const currentVersion = typeof data.currentVersion === 'number' ? data.currentVersion : undefined;
+    throw new ApiError(res.status, code, message, currentVersion);
+  }
+
+  return data as unknown as T;
+}
+
+export function fetchBootstrap(): Promise<BootstrapResponse> {
+  return requestJson<BootstrapResponse>('/api/ai-desk/bootstrap');
+}
+
+export function fetchManifest(ifHead?: number): Promise<ManifestResponse> {
+  const qs = typeof ifHead === 'number' ? `?ifHead=${encodeURIComponent(String(ifHead))}` : '';
+  return requestJson<ManifestResponse>(`/api/ai-desk/manifest${qs}`);
+}
+
+export function fetchItem(id: string): Promise<ItemResponse> {
+  return requestJson<ItemResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}`);
+}
+
+export function saveItem(
+  id: string,
+  params: { baseVersion: number; payload: NotebookItemPayload; csrfToken: string },
+): Promise<ItemResponse> {
+  return requestJson<ItemResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      baseVersion: params.baseVersion,
+      payload: params.payload,
+    }),
+  });
+}
+
+export function fetchFiles(): Promise<FilesResponse> {
+  return requestJson<FilesResponse>('/api/ai-desk/files');
+}
+
+export function patchFile(
+  id: string,
+  params: { title?: string; group?: string; summary?: string; csrfToken: string },
+): Promise<PatchFileResponse> {
+  const body: Record<string, string> = {};
+  if (params.title !== undefined) body.title = params.title;
+  if (params.group !== undefined) body.group = params.group;
+  if (params.summary !== undefined) body.summary = params.summary;
+  return requestJson<PatchFileResponse>(`/api/ai-desk/files/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteFile(
+  id: string,
+  params: { csrfToken: string },
+): Promise<DeleteFileResponse> {
+  return requestJson<DeleteFileResponse>(`/api/ai-desk/files/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      'x-csrf-token': params.csrfToken,
+    },
+  });
+}
+
+export function fetchMemories(): Promise<MemoriesResponse> {
+  return requestJson<MemoriesResponse>('/api/ai-desk/memories');
+}
+
+export function fetchMemory(id: string): Promise<MemoryDetailResponse> {
+  return requestJson<MemoryDetailResponse>(`/api/ai-desk/memories/${encodeURIComponent(id)}`);
+}
+
+export function createMemory(params: {
+  title: string;
+  content: string;
+  category?: string;
+  tags?: string[];
+  summary?: string;
+  pinned?: boolean;
+  csrfToken: string;
+}): Promise<MemoryDetailResponse> {
+  return requestJson<MemoryDetailResponse>('/api/ai-desk/memories', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      title: params.title,
+      content: params.content,
+      category: params.category,
+      tags: params.tags,
+      summary: params.summary,
+      pinned: params.pinned,
+    }),
+  });
+}
+
+export function updateMemory(
+  id: string,
+  params: {
+    baseVersion: number;
+    title?: string;
+    content?: string;
+    category?: string;
+    tags?: string[];
+    summary?: string;
+    pinned?: boolean;
+    csrfToken: string;
+  },
+): Promise<MemoryDetailResponse> {
+  const body: Record<string, unknown> = {
+    baseVersion: params.baseVersion,
+  };
+  if (params.title !== undefined) body.title = params.title;
+  if (params.content !== undefined) body.content = params.content;
+  if (params.category !== undefined) body.category = params.category;
+  if (params.tags !== undefined) body.tags = params.tags;
+  if (params.summary !== undefined) body.summary = params.summary;
+  if (params.pinned !== undefined) body.pinned = params.pinned;
+  return requestJson<MemoryDetailResponse>(`/api/ai-desk/memories/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteMemory(
+  id: string,
+  params: { csrfToken: string },
+): Promise<DeleteMemoryResponse> {
+  return requestJson<DeleteMemoryResponse>(`/api/ai-desk/memories/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      'x-csrf-token': params.csrfToken,
+    },
+  });
+}
+
+export function buildFileContentUrl(
+  id: string,
+  opts: { disposition?: 'inline' | 'attachment'; preview?: boolean } = {},
+): string {
+  const params = new URLSearchParams();
+  if (opts.disposition) params.set('disposition', opts.disposition);
+  if (opts.preview) params.set('preview', '1');
+  const qs = params.toString();
+  return `/api/ai-desk/files/${encodeURIComponent(id)}/content${qs ? `?${qs}` : ''}`;
+}
+
+export function formatFileSize(bytes: number | null | undefined): string {
+  const n = Number(bytes ?? 0);
+  if (!Number.isFinite(n) || n < 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = n / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  const digits = val >= 100 ? 1 : (val >= 10 ? 1 : 2);
+  return `${val.toFixed(digits)} ${units[idx]}`;
+}
+
+export function formatUpdatedAt(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '';
+  let date: Date;
+  if (typeof value === 'number') {
+    const ms = value < 1e12 ? value * 1000 : value;
+    date = new Date(ms);
+  } else {
+    const num = Number(value);
+    if (Number.isFinite(num) && /^\d+$/.test(value.trim())) {
+      date = new Date(num < 1e12 ? num * 1000 : num);
+    } else {
+      date = new Date(value.replace(' ', 'T'));
+    }
+  }
+  if (Number.isNaN(date.getTime())) {
+    return typeof value === 'string' ? value : '';
+  }
+
+  const now = new Date();
+  const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return '刚刚';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const sameDay = sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+  if (sameDay) {
+    return `今天 ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  if (sameYear) {
+    return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function formatWriter(writer: { name?: string } | string | null | undefined): string {
+  if (!writer) return '';
+  if (typeof writer === 'string') return writer;
+  return writer.name ? String(writer.name) : '';
+}

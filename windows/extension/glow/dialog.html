@@ -1,0 +1,12 @@
+<dialog class="dlg glow-dialog" id="glow-dialog" aria-labelledby="glow-title">
+  <div class="glow-dialog-head"><h2 id="glow-title">流光反馈</h2><button type="button" data-close aria-label="关闭流光设置">×</button></div>
+  <p class="glow-legend"><span class="glow-legend-read">读取</span><span class="glow-legend-write">写入</span><span>同一分页可同时呈现</span></p>
+  <label class="glow-choice"><input type="checkbox" id="glow-enabled" checked>显示工作状态流光</label>
+  <p class="glow-setting-status" role="status" aria-live="polite"></p>
+  <div class="glow-settings-lists">
+    <fieldset><legend>显示流光的分页</legend><div id="glow-pages"></div></fieldset>
+    <fieldset><legend>监听的工具</legend><div id="glow-tools"></div></fieldset>
+  </div>
+  <p class="glow-note">只按宿主报告的目标和读写类型显示。来源标识用于区分调用，不代表权限认证。开启系统“减少动态效果”时改为静态描边。</p>
+  <button type="button" id="glow-save">保存设置</button>
+</dialog>

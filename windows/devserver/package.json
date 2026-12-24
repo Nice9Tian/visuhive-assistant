@@ -1,0 +1,19 @@
+{
+  "name": "winauto-devserver",
+  "private": true,
+  "version": "0.0.0",
+  "license": "MIT",
+  "description": "WinAuto 界面开发服务器（Vite 代理到本机后台）和浏览器测试用的 Playwright",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --config vite.config.js",
+    "test:browser": "node run_browser_tests.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.64.1",
+    "vite": "8.3.8"
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  }
+}

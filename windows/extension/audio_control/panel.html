@@ -1,0 +1,40 @@
+<section class="audio-panel" aria-label="声音与蓝牙设备控制">
+  <header class="audio-head" data-widget-host-actions>
+    <div><h2>声音与蓝牙</h2><p>Windows 默认设备组合</p></div>
+    <button type="button" class="small" data-audio-refresh>刷新</button>
+  </header>
+  <!-- 中间全部内容由 .audio-body 自己滚：标题栏（宿主的按钮在这一栏）和状态栏固定，分页玻璃不跟着走 -->
+  <div class="audio-body">
+    <div class="audio-current" aria-live="polite">
+      <div><span>扬声器</span><strong data-audio-output>读取中…</strong></div>
+      <div><span>麦克风</span><strong data-audio-input>读取中…</strong></div>
+    </div>
+    <div class="audio-bluetooth">
+      <div><span>蓝牙</span><strong data-bluetooth-state>读取中…</strong></div>
+      <button type="button" data-bluetooth-toggle disabled>切换蓝牙</button>
+    </div>
+    <div class="audio-actions">
+      <button type="button" data-preset-current>标记当前设备</button>
+      <button type="button" data-preset-new>新建设备组合</button>
+    </div>
+    <p class="audio-broadcast" data-broadcast-note hidden></p>
+    <div class="audio-presets" data-audio-presets></div>
+  </div>
+  <p class="audio-status" role="status" aria-live="polite"></p>
+</section>
+
+<!-- 宿主对话框：dlg wide 给玻璃和宽度；form 是第一个子元素、h3 是 form 的第一个子元素，宿主才认它作拖动把手 -->
+<dialog id="audio-preset-dialog" class="dlg wide audio-preset-dialog">
+  <form method="dialog" data-audio-preset-form>
+    <h3>声音设备组合</h3>
+    <input type="hidden" name="preset_id">
+    <label>名称<input name="name" maxlength="80" required placeholder="例如 办公耳机"></label>
+    <label>默认扬声器<select name="output_id" required></select></label>
+    <label>默认麦克风<select name="input_id" required></select></label>
+    <p class="hint">应用时会同时设置普通、媒体和通信三个 Windows 角色；任一步失败会尝试恢复原设备。</p>
+    <footer>
+      <button type="button" data-close>取消</button>
+      <button type="submit" class="primary">保存组合</button>
+    </footer>
+  </form>
+</dialog>

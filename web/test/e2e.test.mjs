@@ -1,0 +1,533 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { startAiDeskWorld } from './helpers.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = path.resolve(__dirname, '../dist');
+
+function resolveChromeExecutable() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    process.env.WINAUTO_TEST_CHROME,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error('找不到本机 Chrome/Chromium 可执行文件，请设置 CHROME_BIN 或 WINAUTO_TEST_CHROME');
+}
+
+let browser;
+
+before(async () => {
+  assert.ok(
+    fs.existsSync(path.join(DIST_DIR, 'index.html')),
+    `请先运行 npm --prefix web run build 生成静态产物：${DIST_DIR}`,
+  );
+  browser = await chromium.launch({
+    executablePath: resolveChromeExecutable(),
+    headless: true,
+    args: ['--no-sandbox', '--password-store=basic', '--use-mock-keychain'],
+  });
+});
+
+after(async () => {
+  await browser?.close();
+});
+
+async function createMobileContext(world, { authenticated = true } = {}) {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  });
+
+  if (authenticated) {
+    const url = new URL(world.bffOrigin);
+    await context.addCookies([
+      {
+        name: 'vh_session',
+        value: world.sessionToken,
+        domain: url.hostname,
+        path: '/',
+        httpOnly: true,
+        sameSite: 'Lax',
+      },
+    ]);
+  }
+
+  const page = await context.newPage();
+  const consoleErrors = [];
+  const pageErrors = [];
+  const externalRequests = [];
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(String(err));
+  });
+  page.on('request', (req) => {
+    const reqUrl = req.url();
+    if (reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) {
+      if (!reqUrl.startsWith(world.bffOrigin)) {
+        externalRequests.push(reqUrl);
+      }
+    }
+  });
+
+  return { context, page, consoleErrors, pageErrors, externalRequests };
+}
+
+test('E2E-1: 未登录访问 /ai-desk/item/plan 自动重定向到 /login?next=%2Fai-desk%2Fitem%2Fplan', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, externalRequests } = await createMobileContext(world, { authenticated: false });
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'domcontentloaded' });
+    await page.waitForURL((u) => u.pathname === '/login', { timeout: 10_000 });
+    const finalUrl = new URL(page.url());
+    assert.equal(finalUrl.pathname, '/login');
+    assert.equal(finalUrl.searchParams.get('next'), '/ai-desk/item/plan');
+    assert.equal(finalUrl.search, '?next=%2Fai-desk%2Fitem%2Fplan');
+    assert.deepEqual(externalRequests, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防呆、双栏列表切换与离线 KaTeX Markdown 编辑', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  try {
+    // --- 旅程 2：Gemini 深链直达查看与纯文本 CSV 改表 ---
+    await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'networkidle' });
+
+    // 底部导航栏仅有且只有「列表」和「查看」两项，且当前直接激活「查看」
+    const navButtons = page.locator('nav.bottom-nav button');
+    assert.equal(await navButtons.count(), 2);
+    assert.deepEqual(await navButtons.allInnerTexts(), ['列表', '查看']);
+    assert.equal(await navButtons.nth(1).getAttribute('aria-current'), 'page');
+
+    // 直接渲染完整计划表与状态胶囊
+    await page.locator('table.data-table').waitFor({ state: 'visible' });
+    const statusBadges = page.locator('.plan-badge');
+    assert.equal(await statusBadges.count(), 2);
+    assert.equal(await statusBadges.nth(0).innerText(), '待办');
+    assert.equal(await statusBadges.nth(1).innerText(), '完成');
+
+    // 右上角按钮严格为「切换到编辑模式」
+    const editBtn = page.getByRole('button', { name: '切换到编辑模式' });
+    await editBtn.waitFor({ state: 'visible' });
+    await editBtn.click();
+
+    // 进入编辑模式：右上角变为「查看模式」，且 textarea font-size 为 16px 防 iOS 放大
+    const viewBtn = page.getByRole('button', { name: '查看模式', exact: true });
+    await viewBtn.waitFor({ state: 'visible' });
+    const textarea = page.locator('textarea.editor-textarea');
+    await textarea.waitFor({ state: 'visible' });
+    const fontSize = await textarea.evaluate((el) => getComputedStyle(el).fontSize);
+    assert.equal(fontSize, '16px');
+
+    const currentCsv = await textarea.inputValue();
+    const updatedCsv = `${currentCsv}\n进行中,联调手机网页,"15:30, 线上",测试逗号转义`;
+    await textarea.fill(updatedCsv);
+    await viewBtn.click();
+
+    // 回到查看模式：渲染新行含「进行中」状态胶囊与「15:30, 线上」，后端密文版本 +1
+    await page.locator('table.data-table').waitFor({ state: 'visible' });
+    await page.getByText('15:30, 线上').waitFor({ state: 'visible' });
+    await page.locator('.plan-badge--doing', { hasText: '进行中' }).waitFor({ state: 'visible' });
+    await page.locator('.version-pill', { hasText: 'v2' }).waitFor({ state: 'visible' });
+
+    const vaultPlan = world.vault.readDecrypted('plan');
+    assert.equal(world.vault.getMeta('plan').version, 2);
+    assert.deepEqual(vaultPlan.rows[2], ['进行中', '联调手机网页', '15:30, 线上', '测试逗号转义']);
+
+    // --- 旅程 3：计划表误删/改坏表头防呆 + 取消恢复 ---
+    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    const brokenCsv = (await textarea.inputValue()).replace('状态,任务,时间,备注', '状态,名称,时间,备注');
+    await textarea.fill(brokenCsv);
+    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+
+    // 停留在编辑模式，显示中文校验报错且草稿不丢失
+    const alertBox = page.locator('[role="alert"]');
+    await alertBox.waitFor({ state: 'visible' });
+    assert.ok((await alertBox.innerText()).includes('计划表第一行表头必须保持为'));
+    assert.equal(await textarea.inputValue(), brokenCsv);
+
+    // 点「取消」恢复查看模式，原数据完好
+    await page.getByRole('button', { name: '取消' }).click();
+    await page.locator('table.data-table').waitFor({ state: 'visible' });
+    await page.getByText('15:30, 线上').waitFor({ state: 'visible' });
+
+    // --- 旅程 4：底栏切「列表」+ 本人可见只读/保密项 + Markdown 离线 KaTeX 渲染与编辑 ---
+    await navButtons.nth(0).click();
+    await page.locator('.group-list').waitFor({ state: 'visible' });
+
+    // 确认 AI 只读与仅自己可见条目本人均可看到
+    await page.getByText('团队规范').waitFor({ state: 'visible' });
+    await page.getByText('AI 只读').waitFor({ state: 'visible' });
+    await page.getByText('私人备忘').waitFor({ state: 'visible' });
+    await page.getByText('仅自己可见').waitFor({ state: 'visible' });
+
+    // 点击含公式的 Markdown 文档
+    await page.getByRole('button', { name: /物理公式笔记/ }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/notebook.md');
+
+    // 验证离线 KaTeX 渲染（行内与块级均有 .katex 元素），且无外部请求或报错
+    await page.locator('.markdown-body .katex').first().waitFor({ state: 'visible' });
+    const katexCount = await page.locator('.markdown-body .katex').count();
+    assert.ok(katexCount >= 2, `期望至少渲染 2 个 KaTeX 公式，实际 ${katexCount}`);
+    assert.ok(await page.locator('.markdown-body .md-math-block .katex').count() >= 1);
+
+    // 切编辑模式追加一段文字再点「查看模式」保存
+    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    const docTa = page.locator('textarea.editor-textarea');
+    const origMd = await docTa.inputValue();
+    await docTa.fill(`${origMd}\n\n## 手机端保存验证\n\n纯文本编辑保存顺滑。`);
+    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+
+    await page.getByRole('heading', { name: '手机端保存验证' }).waitFor({ state: 'visible' });
+    assert.equal(world.vault.getMeta('notebook.md').version, 2);
+    assert.ok(world.vault.readDecrypted('notebook.md').text.includes('纯文本编辑保存顺滑。'));
+
+    // 零外部 CDN 请求、零控制台报错、零页面异常
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-5: 兼容 ?item= 深链规范化、visibilitychange 自动同步与 409 冲突草稿保护', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  try {
+    // 1. ?item=table 自动规范化为 /ai-desk/item/table 并直接展示完整表格
+    await page.goto(`${world.bffOrigin}/ai-desk/?item=table`, { waitUntil: 'networkidle' });
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/table' && u.search === '');
+    await page.getByText('笔记本, A5').waitFor({ state: 'visible' });
+
+    // 2. 模拟云端（如 Gemini MCP）更新 table，页面从后台切回触发 visibilitychange 自动同步
+    world.vault.seed('table', {
+      cols: ['分类', '物品', '数量', '备注'],
+      rows: [
+        ['水果', '苹果', '6', '红富士'],
+        ['办公', '笔记本, A5', '2', '第一行\n第二行'],
+        ['饮品', '气泡水', '12', 'Gemini 追加'],
+      ],
+    });
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.getByText('Gemini 追加').waitFor({ state: 'visible' });
+    await page.getByText('已同步最新内容').waitFor({ state: 'visible' });
+
+    // 3. 409 并发冲突保护：保留用户草稿，提供复制草稿与加载云端最新版按钮
+    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    const ta = page.locator('textarea.editor-textarea');
+    const myDraft = `${await ta.inputValue()}\n零食,黑巧,3,手机本地草稿`;
+    await ta.fill(myDraft);
+
+    // 模拟在用户保存前另一台设备抢先更新了一版
+    world.vault.seed('table', {
+      cols: ['分类', '物品', '数量', '备注'],
+      rows: [
+        ['水果', '苹果', '6', '红富士'],
+        ['办公', '笔记本, A5', '2', '第一行\n第二行'],
+        ['饮品', '气泡水', '12', 'Gemini 追加'],
+        ['家居', '台灯', '1', '桌面端并发写入'],
+      ],
+    });
+
+    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+
+    // 停留在编辑模式且保留本地草稿
+    const conflictBanner = page.locator('.alert-banner--conflict');
+    await conflictBanner.waitFor({ state: 'visible' });
+    assert.equal(await ta.inputValue(), myDraft);
+    await page.getByRole('button', { name: '复制当前草稿' }).waitFor({ state: 'visible' });
+
+    // 点击「放弃草稿加载云端最新版」恢复云端最新内容
+    await page.getByRole('button', { name: '放弃草稿加载云端最新版' }).click();
+    await page.getByText('桌面端并发写入').waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    // E2E-5 主动制造了一次预期的 409 Conflict 响应，其余不应有任何控制台错误
+    const unexpectedConsoleErrors = consoleErrors.filter((m) => !m.includes('409 (Conflict)'));
+    assert.deepEqual(unexpectedConsoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+// 1x1 像素透明 PNG，用于真实浏览器 <img> 预览渲染验证
+const TINY_PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf0000000501015b79f0b30000000049454e44ae426082',
+  'hex',
+);
+const TINY_PDF = Buffer.from(
+  '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n',
+  'utf8',
+);
+
+test('E2E-6: 手机视口切换「文件」列表、存储配额、深链 /ai-desk/file/<id> 预览、重命名、删除与未登录重定向', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const pngFile = world.vault.seedFile({
+    id: 'file_img00000001',
+    title: '架构示意图',
+    fileName: 'arch.png',
+    mimeType: 'image/png',
+    content: TINY_PNG,
+    group: '设计',
+    summary: 'Stage 1 拓扑图',
+  });
+  const pptxFile = world.vault.seedFile({
+    id: 'file_ppt00000002',
+    title: '季度总结演示',
+    fileName: 'q4.pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    content: Buffer.from('PK\x03\x04pptx-binary'),
+    previewContent: TINY_PDF,
+    group: '汇报',
+  });
+  const zipFile = world.vault.seedFile({
+    id: 'file_zip00000003',
+    title: '实验数据集',
+    fileName: 'dataset.zip',
+    mimeType: 'application/zip',
+    content: Buffer.from('PK\x05\x06empty-zip'),
+  });
+
+  // 1. 未登录访问 /ai-desk/file/<id> 自动重定向到 /login?next=...
+  const anon = await createMobileContext(world, { authenticated: false });
+  try {
+    await anon.page.goto(`${world.bffOrigin}/ai-desk/file/${pngFile.id}`, { waitUntil: 'domcontentloaded' });
+    await anon.page.waitForURL((u) => u.pathname === '/login', { timeout: 10_000 });
+    const loginUrl = new URL(anon.page.url());
+    assert.equal(loginUrl.searchParams.get('next'), `/ai-desk/file/${pngFile.id}`);
+  } finally {
+    await anon.context.close();
+  }
+
+  // 2. 已登录手机视口（390x844）：列表页切「文件」-> 配额进度条 -> 预览 -> 重命名 -> 删除
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+
+    // 分段控件切到「文件」
+    const filesTab = page.getByRole('tab', { name: /文件/ });
+    await filesTab.waitFor({ state: 'visible' });
+    await filesTab.click();
+
+    // 校验配额进度条与文件列表
+    const quotaCard = page.locator('.quota-card');
+    await quotaCard.waitFor({ state: 'visible' });
+    assert.match(await quotaCard.innerText(), /已用 .* \/ 2\.00 GB/);
+    await page.getByText('架构示意图').waitFor({ state: 'visible' });
+    await page.getByText('季度总结演示').waitFor({ state: 'visible' });
+    await page.getByText('实验数据集').waitFor({ state: 'visible' });
+
+    // 点击图片文件 -> URL 变为 /ai-desk/file/<id> 并渲染 <img> 预览
+    await page.getByRole('button', { name: /架构示意图/ }).click();
+    await page.waitForURL((u) => u.pathname === `/ai-desk/file/${pngFile.id}`);
+    const previewImg = page.locator('img.file-preview-image');
+    await previewImg.waitFor({ state: 'visible' });
+    const imgSrc = await previewImg.getAttribute('src');
+    assert.equal(imgSrc, `/api/ai-desk/files/${pngFile.id}/content?disposition=inline`);
+    await page.waitForFunction(() => {
+      const el = document.querySelector('img.file-preview-image');
+      return Boolean(el && el.complete && el.naturalWidth > 0);
+    });
+
+    // 重命名文件
+    await page.getByRole('button', { name: '重命名' }).click();
+    const titleInput = page.locator('#file-title-input');
+    await titleInput.waitFor({ state: 'visible' });
+    await titleInput.fill('系统架构总图');
+    await page.getByRole('button', { name: '保存' }).click();
+    await page.getByRole('heading', { name: '系统架构总图' }).waitFor({ state: 'visible' });
+    assert.equal(
+      world.vault.readDecrypted('files.json').files.find((f) => f.id === pngFile.id).title,
+      '系统架构总图',
+    );
+
+    // 3. 深链直达带 PDF 预览的 PPTX（?file=<id> 规范化 -> /ai-desk/file/<id> + iframe preview=1）
+    await page.goto(`${world.bffOrigin}/ai-desk/?file=${pptxFile.id}`, { waitUntil: 'networkidle' });
+    await page.waitForURL((u) => u.pathname === `/ai-desk/file/${pptxFile.id}` && u.search === '');
+    const iframe = page.locator('iframe.file-preview-iframe');
+    await iframe.waitFor({ state: 'visible' });
+    assert.equal(
+      await iframe.getAttribute('src'),
+      `/api/ai-desk/files/${pptxFile.id}/content?disposition=inline&preview=1`,
+    );
+    const dlLink = page.getByRole('link', { name: '下载原文件' });
+    assert.equal(
+      await dlLink.getAttribute('href'),
+      `/api/ai-desk/files/${pptxFile.id}/content?disposition=attachment`,
+    );
+
+    // 4. 删除 PPTX 文件 -> 跳回「文件」列表且彻底删除 Vault 中的 blob
+    await page.getByRole('button', { name: '删除' }).click();
+    await page.getByRole('button', { name: '确认删除' }).click();
+    await page.locator('.quota-card').waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('季度总结演示').count(), 0);
+    assert.equal(world.vault.blobs.has(pptxFile.blobId), false);
+    assert.equal(world.vault.blobs.has(pptxFile.previewBlobId), false);
+
+    // 5. 深链直达非预览类型（ZIP）：展示文件信息卡片与「下载文件」主按钮（无 iframe/img）
+    await page.goto(`${world.bffOrigin}/ai-desk/file/${zipFile.id}`, { waitUntil: 'networkidle' });
+    await page.locator('.file-info-card').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('iframe').count(), 0);
+    const zipDl = page.getByRole('link', { name: '下载文件' });
+    assert.equal(
+      await zipDl.getAttribute('href'),
+      `/api/ai-desk/files/${zipFile.id}/content?disposition=attachment`,
+    );
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、编辑与置顶、删除及 /ai-desk/memory/<id> 深链直达', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const seeded = world.vault.seedMemory({
+    id: 'mem_seed00000001',
+    title: '初始核心画像',
+    category: 'profile',
+    tags: ['身份', '语言'],
+    summary: '偏好简体中文与直接结论',
+    pinned: true,
+    content: '# 核心画像\n\n质能方程：$E=mc^2$。',
+  });
+
+  // 1. 未登录访问 /ai-desk/memory/<id> 自动重定向到 /login?next=%2Fai-desk%2Fmemory%2F...
+  const anon = await createMobileContext(world, { authenticated: false });
+  try {
+    await anon.page.goto(`${world.bffOrigin}/ai-desk/memory/${seeded.memory.id}`, { waitUntil: 'domcontentloaded' });
+    await anon.page.waitForURL((u) => u.pathname === '/login', { timeout: 10_000 });
+    const loginUrl = new URL(anon.page.url());
+    assert.equal(loginUrl.searchParams.get('next'), `/ai-desk/memory/${seeded.memory.id}`);
+  } finally {
+    await anon.context.close();
+  }
+
+  // 2. 已登录手机视口（390x844）：切换「记忆」分栏 -> 搜索 -> 新建 -> 查看 -> 编辑与置顶 -> 409 冲突 -> 删除 -> 深链直达
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+
+    // 切到「记忆」标签
+    const memoryTab = page.getByRole('tab', { name: /记忆/ });
+    await memoryTab.waitFor({ state: 'visible' });
+    await memoryTab.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/memory');
+
+    // 验证初始记忆显示且 390px 视口无水平溢出
+    await page.getByText('初始核心画像').waitFor({ state: 'visible' });
+    await page.locator('.memory-pin-badge', { hasText: '置顶' }).first().waitFor({ state: 'visible' });
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    assert.equal(overflow, false, '390x844 视口记忆列表不应出现水平溢出');
+
+    // 新建一条记忆
+    await page.getByRole('button', { name: '新建记忆' }).click();
+    await page.locator('#memory-title-input').fill('代码评审习惯');
+    await page.locator('#memory-category-input').fill('preferences');
+    await page.locator('#memory-tags-input').fill('CodeReview, 规范');
+    await page.locator('#memory-summary-input').fill('先看边界条件与测试覆盖');
+    await page.locator('#memory-content-input').fill('## 评审清单\n\n- 检查加密隔离\n- 验证公式：$\\alpha + \\beta = \\gamma$');
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+
+    // 跳转到新记忆深链并渲染 Markdown + 离线 KaTeX
+    await page.waitForURL((u) => /^\/ai-desk\/memory\/mem_[a-z0-9_-]+$/.test(u.pathname));
+    const createdId = new URL(page.url()).pathname.split('/').pop();
+    assert.ok(createdId && createdId.startsWith('mem_'));
+    await page.getByRole('heading', { name: '评审清单' }).waitFor({ state: 'visible' });
+    await page.locator('.markdown-body .katex').first().waitFor({ state: 'visible' });
+    await page.getByText('#CodeReview').waitFor({ state: 'visible' });
+
+    // 编辑并置顶该记忆，先验证未保存离开弹窗，再继续编辑保存
+    await page.getByRole('button', { name: '编辑' }).click();
+    await page.locator('#memory-pinned-checkbox').check();
+    await page.locator('#memory-content-input').fill('## 评审清单\n\n- 已置顶的核心评审标准');
+
+    // 点击返回应触发未保存离开确认弹窗
+    await page.getByRole('button', { name: '返回记忆列表' }).click();
+    await page.getByRole('heading', { name: '放弃未保存的修改？' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '继续编辑' }).click();
+
+    // 正常保存
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await page.getByText('已置顶的核心评审标准').waitFor({ state: 'visible' });
+    await page.locator('.version-pill', { hasText: 'v2' }).waitFor({ state: 'visible' });
+    assert.equal(world.vault.readDecrypted(createdId).pinned, true);
+
+    // 模拟 409 冲突保护
+    await page.getByRole('button', { name: '编辑' }).click();
+    await page.locator('#memory-content-input').fill('手机本地未提交草稿');
+    world.vault.seedMemory({
+      id: createdId,
+      title: '代码评审习惯',
+      category: 'preferences',
+      tags: ['CodeReview', '规范'],
+      summary: '先看边界条件与测试覆盖',
+      pinned: true,
+      content: 'AI 刚刚写入的云端最新版',
+    });
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await page.locator('.alert-banner--conflict').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#memory-content-input').inputValue(), '手机本地未提交草稿');
+    await page.getByRole('button', { name: '放弃草稿加载云端最新版' }).click();
+    await page.getByText('AI 刚刚写入的云端最新版').waitFor({ state: 'visible' });
+
+    // 删除该记忆（二次确认）-> 返回 /ai-desk/memory 列表
+    await page.getByRole('button', { name: '删除' }).click();
+    await page.getByRole('button', { name: '确认删除' }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/memory');
+    assert.equal(await page.getByText('代码评审习惯').count(), 0);
+    assert.equal(world.vault.readDecrypted(createdId), null);
+    assert.equal(world.vault.getMeta(createdId)?.deleted, true);
+
+    // 深链直达已有记忆 /ai-desk/memory/<id>
+    await page.goto(`${world.bffOrigin}/ai-desk/memory/${seeded.memory.id}`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: '初始核心画像' }).waitFor({ state: 'visible' });
+    await page.locator('.markdown-body .katex').first().waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    const unexpectedConsoleErrors = consoleErrors.filter((m) => !m.includes('409 (Conflict)'));
+    assert.deepEqual(unexpectedConsoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

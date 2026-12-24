@@ -1,0 +1,13 @@
+<dialog id="shutdown-dialog" class="dlg">
+  <h3>定时关机/待机</h3>
+  <div class="form">
+    <label>时间</label>
+    <div class="row"><input name="hours" class="num" inputmode="numeric"> 时 <input name="minutes" class="num" inputmode="numeric"> 分</div>
+    <label>操作</label>
+    <select name="action">
+      <option value="Shutdown">关机（Shutdown）</option>
+      <option value="Sleep">待机（Sleep）</option>
+    </select>
+  </div>
+  <footer><button data-close>取消</button><button class="primary" id="shutdown-ok">确定</button></footer>
+</dialog>

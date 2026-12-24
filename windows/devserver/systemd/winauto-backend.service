@@ -1,0 +1,17 @@
+# WinAuto 后台（开发用，只听 127.0.0.1），systemd 用户服务模板。装法见 devserver/README.md。
+# 占位：下面的 %h/WinAuto 是仓库 clone 的位置（%h = 家目录），clone 在别处就改这两行。
+# 端口、数据目录、python 写在 ~/.config/winauto/dev.env（模板 devserver/systemd/dev.env.example），两个服务共用。
+[Unit]
+Description=WinAuto backend (dev, 127.0.0.1 only)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/WinAuto/devserver
+EnvironmentFile=%h/.config/winauto/dev.env
+ExecStart=/usr/bin/env bash %h/WinAuto/devserver/start.sh backend
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

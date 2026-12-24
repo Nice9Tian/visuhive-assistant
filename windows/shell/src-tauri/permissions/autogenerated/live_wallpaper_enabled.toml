@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-live-wallpaper-enabled"
+description = "Enables the live_wallpaper_enabled command without any pre-configured scope."
+commands.allow = ["live_wallpaper_enabled"]
+
+[[permission]]
+identifier = "deny-live-wallpaper-enabled"
+description = "Denies the live_wallpaper_enabled command without any pre-configured scope."
+commands.deny = ["live_wallpaper_enabled"]

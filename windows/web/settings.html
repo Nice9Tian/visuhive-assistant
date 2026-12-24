@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinAuto 设置</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/detached.css">
+<script type="module" src="/settings.js"></script>
+</head>
+<!-- 设置的独立原生窗口（壳 shell/src-tauri/src/settings_window.rs 打开）：和钉在桌面的主窗口是两个顶层窗口。
+     demo 阶段只搬了「皮肤」；别的设置项还在主窗口的 #settings-dialog 里，用下面的按钮请主窗口打开 -->
+<body class="theme-B detached-window settings-window frameless-window">
+<main id="detached-content">
+  <dialog id="settings-native" class="dlg">
+    <div class="dlg-head" data-window-drag>
+      <h3>设置</h3>
+      <button type="button" class="dlg-close" data-close aria-label="关闭设置" title="关闭">×</button>
+    </div>
+    <div class="dlg-body">
+      <div class="form">
+        <label>皮肤</label>
+        <div class="row" id="settings-theme">
+          <button type="button" data-theme="B">B 控件磨砂</button>
+          <button type="button" data-theme="C">C 错位印刷</button>
+        </div>
+        <label class="top">其他设置</label>
+        <div>
+          <button type="button" id="open-legacy-settings">在主窗口里打开完整设置</button>
+          <p class="hint">这是独立设置窗口的试验版：目前只有皮肤搬到了这里，其余设置（分页、排版预设、授权文件夹、托盘快捷启动等）还在主窗口里。</p>
+        </div>
+      </div>
+    </div>
+    <footer><button class="primary" data-close>完成</button></footer>
+  </dialog>
+</main>
+<div id="toasts" aria-live="polite"></div>
+</body>
+</html>

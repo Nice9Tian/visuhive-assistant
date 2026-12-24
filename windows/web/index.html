@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>自动化工具</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<!-- 明度 +10 滤镜：B 皮肤透明卡片的亮边，在对齐的壁纸上加亮（style.css） -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="lift10" color-interpolation-filters="sRGB">
+    <feComponentTransfer>
+      <feFuncR type="linear" slope="1" intercept="0.1"/>
+      <feFuncG type="linear" slope="1" intercept="0.1"/>
+      <feFuncB type="linear" slope="1" intercept="0.1"/>
+    </feComponentTransfer>
+  </filter>
+</svg>
+<!-- 窗口无边框：顶栏空白处可以拖动窗口（按钮、下拉框不受影响） -->
+<header class="topbar" data-tauri-drag-region="deep">
+  <h1>自动化工具</h1>
+  <span id="topbar-chips"></span>
+  <div id="topbar-presets" class="topbar-presets" role="toolbar" aria-label="排版预设"></div>
+  <!-- 运行中更新：查到新版本或本地改动时才出现，点开看要更新什么（web/code_update.js） -->
+  <button id="code-update" class="code-update" title="有更新" hidden>更新</button>
+  <!-- 由壳弹出文件夹选择框并登记扩展 -->
+  <button id="import-extension">导入插件</button>
+  <button id="open-settings" class="icon" title="设置">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6a.5.5 0 0 0 .1-.6l-1.9-3.3a.5.5 0 0 0-.6-.2l-2.4 1a7.3 7.3 0 0 0-1.7-1l-.4-2.5a.5.5 0 0 0-.5-.4h-3.8a.5.5 0 0 0-.5.4l-.4 2.5a7.3 7.3 0 0 0-1.7 1l-2.4-1a.5.5 0 0 0-.6.2L2.2 8.8a.5.5 0 0 0 .1.6l2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6a.5.5 0 0 0-.1.6l1.9 3.3c.1.2.4.3.6.2l2.4-1c.5.4 1.1.7 1.7 1l.4 2.5c0 .2.3.4.5.4h3.8c.2 0 .5-.2.5-.4l.4-2.5c.6-.3 1.2-.6 1.7-1l2.4 1c.2.1.5 0 .6-.2l1.9-3.3a.5.5 0 0 0-.1-.6l-2-1.6zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>
+  </button>
+  <!-- 动态壁纸开关（壳里的底图窗口）；旧壳没有这个功能时按钮隐藏 -->
+  <button id="live-wallpaper" class="icon" title="动态壁纸" hidden>
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M11 2l1.9 5.6L18.5 9.5l-5.6 1.9L11 17l-1.9-5.6L3.5 9.5l5.6-1.9zM18.5 14l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9z"/></svg>
+  </button>
+  <!-- 动态壁纸的小球颜色：点一下换下一种（红、黄、绿、蓝），记在界面设置里；动态壁纸关着时隐藏 -->
+  <button id="wallpaper-accent" class="icon" title="换小球颜色" hidden>
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18c1 0 1.7-.8 1.7-1.7 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.8-1.7 1.7-1.7H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3zM6.5 12a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
+  </button>
+  <!-- 钉住：窗口固定在所有窗口最下面（桌面层），顶栏不能再拖动 -->
+  <button id="pin-window" class="icon" title="钉在桌面">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M15.5 2.3a1 1 0 0 1 1.4 0l4.8 4.8a1 1 0 0 1 0 1.4 3 3 0 0 1-3.2.7l-2.7 2.7.3 3.7a1 1 0 0 1-.3.8l-1.4 1.4a1 1 0 0 1-1.4 0L9.8 14.6 4.7 19.7a1 1 0 0 1-1.4-1.4l5.1-5.1-3.2-3.2a1 1 0 0 1 0-1.4l1.4-1.4a1 1 0 0 1 .8-.3l3.7.3 2.7-2.7a3 3 0 0 1 .7-3.2z"/></svg>
+  </button>
+</header>
+
+<main>
+  <!-- 按钮分组：由扩展的 extension.ini 生成 -->
+  <section id="groups" class="groups"></section>
+  <!-- 面板：扩展 [web] panel 片段 -->
+  <div id="panels"></div>
+</main>
+
+<!-- 扩展 [web] html 片段（子窗口）挂在这里 -->
+<div id="extension-dialogs"></div>
+
+<!-- 快捷方式按钮的右键菜单 -->
+<menu id="shortcut-menu" class="context-menu" hidden>
+  <li><button data-action="rename">重命名</button></li>
+  <li><button data-action="locate">打开所在位置</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="delete" class="danger">删除快捷方式</button></li>
+</menu>
+
+<!-- 分页右上角「…」：快捷切换 Agent Tag，或进入该分页的目录授权。 -->
+<menu id="widget-permission-menu" class="context-menu widget-permission-menu" data-host-overlay hidden>
+  <li class="menu-title" data-menu-title></li>
+  <li><button type="button" data-action="hub">↗ 发送到 Hub</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button type="button" role="menuitemradio" data-access="inherited">继承（兼容旧分页）</button></li>
+  <li><button type="button" role="menuitemradio" data-access="read">Agent 只读</button></li>
+  <li><button type="button" role="menuitemradio" data-access="use">Agent 可使用</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button type="button" data-action="folders">授权文件夹…</button></li>
+</menu>
+
+<div id="toasts" aria-live="polite"></div>
+
+<dialog id="message-dialog" class="dlg">
+  <h3 id="message-title"></h3>
+  <p id="message-text" class="pre"></p>
+  <details id="message-details" hidden><summary>详细内容</summary><pre></pre></details>
+  <footer><button class="primary" data-close>确定</button></footer>
+</dialog>
+
+<!-- 运行中更新：列出这次要更新的部分和各自怎么生效，用户点「更新」才动手（web/code_update.js） -->
+<dialog id="code-update-dialog" class="dlg">
+  <h3>更新</h3>
+  <div class="dlg-body">
+    <ul id="code-update-list" class="code-update-list"></ul>
+    <p id="code-update-hint" class="hint"></p>
+  </div>
+  <footer><button type="button" id="code-update-recheck">重新检查</button><span class="spacer"></span><button data-close>稍后</button><button class="primary" id="code-update-apply">更新</button></footer>
+</dialog>
+
+<dialog id="settings-dialog" class="dlg">
+  <h3>设置</h3>
+  <div class="dlg-body">
+    <div class="form">
+      <label>皮肤</label>
+      <div class="row" id="settings-theme">
+        <button type="button" data-theme="B">B 控件磨砂</button>
+        <button type="button" data-theme="C">C 错位印刷</button>
+      </div>
+      <!-- 动态壁纸画面的帧率（物理计算不受影响，一直按 120 步 / 秒）；壳不支持动态壁纸时隐藏 -->
+      <label id="settings-wallpaper-fps-label" hidden>动态壁纸帧率</label>
+      <div class="row" id="settings-wallpaper-fps" hidden>
+        <button type="button" data-fps="30">30</button>
+        <button type="button" data-fps="60">60</button>
+        <button type="button" data-fps="90">90</button>
+      </div>
+      <!-- 更新通道：壳下次启动拉 release 还是 main（beta）；选择记在壳那边，老壳和纯浏览器里整行藏着（web/update_channel.js） -->
+      <label id="settings-update-channel-label" class="top" hidden>更新通道</label>
+      <div id="settings-update-channel-box" hidden>
+        <div class="row" id="settings-update-channel">
+          <button type="button" data-channel="release">release</button>
+          <button type="button" data-channel="beta">beta</button>
+        </div>
+        <p class="hint">release：只有验证过的功能。beta：主分支最新代码，可能有没测好的功能。切换后重启 WinAuto 生效。</p>
+      </div>
+      <label class="top">显示分页</label>
+      <div>
+        <div id="settings-widgets" class="checks"></div>
+        <button type="button" id="new-page" class="add-page">＋ 新建空白分页</button>
+      </div>
+      <label class="top">排版预设</label>
+      <div>
+        <div id="settings-presets" class="checks"></div>
+        <div class="row preset-actions">
+          <button type="button" id="save-current-preset">把当前排版存为预设</button>
+          <button type="button" id="new-preset">＋ 新建预设</button>
+          <button type="button" id="add-example-preset" hidden>＋ AI沉浸模式（示例）</button>
+        </div>
+        <div id="preset-editor" class="preset-editor" hidden></div>
+      </div>
+      <label class="top">Agent 授权文件夹</label>
+      <div id="settings-permission-folders" class="permission-audit"></div>
+      <label class="top">托盘快捷启动</label>
+      <div class="quick-launch-settings">
+        <div id="settings-quick-launch" class="quick-launch-list"></div>
+        <button type="button" id="add-quick-launch" class="add-page">＋ 新建快捷启动项</button>
+        <p class="hint">配置后显示在托盘右键菜单顶部；点击即按顺序打开扩展或点扩展里的按钮。</p>
+      </div>
+    </div>
+    <p class="hint">双击分页名字可以改标题。分页顶端拖动移动、边缘拖动改大小，按钮可以拖到别的位置或别的分页，把文件拖进分页会建成快捷方式。钉住后这些都锁定。</p>
+  </div>
+  <footer><button class="primary" data-close>完成</button></footer>
+</dialog>
+
+<dialog id="window-permissions-dialog" class="dlg">
+  <h3 id="window-permission-title">Agent 权限</h3>
+  <p class="hint">此权限仅控制 WinAuto 与 MCP 的代理能力，不会修改 Windows 文件权限。</p>
+  <div class="form permission-form">
+    <label for="window-permission-access">窗口权限</label>
+    <select id="window-permission-access">
+      <option value="inherited">继承（兼容旧分页）</option>
+      <option value="read">只读</option>
+      <option value="use">可使用</option>
+    </select>
+    <label class="top">授权文件夹</label>
+    <div>
+      <div id="window-permission-folders" class="permission-folder-list"></div>
+      <div class="row permission-folder-add">
+        <input id="window-permission-path" type="text" placeholder="绝对路径，例如 C:\\Projects\\demo">
+        <button id="window-permission-add" type="button">添加</button>
+      </div>
+    </div>
+  </div>
+  <footer><button data-close>取消</button><button id="window-permission-save" class="primary" type="button">保存</button></footer>
+</dialog>
+
+<!-- 窗口设置：勾选要钉到组件上的窗口（web/stick.js） -->
+<dialog id="stick-dialog" class="dlg">
+  <h3>钉住窗口</h3>
+  <div class="dlg-body">
+    <p class="hint">勾选要钉成分页的窗口。钉住后它会和组件一起沉在桌面上、跟着分页一起滚动，不再单独出现在任务栏。</p>
+    <div id="stick-list" class="checks"></div>
+  </div>
+  <footer><button type="button" id="stick-refresh">刷新</button><span class="spacer"></span><button data-close>取消</button><button class="primary" id="stick-ok">钉住窗口</button></footer>
+</dialog>
+
+<dialog id="prompt-dialog" class="dlg">
+  <h3 id="prompt-title"></h3>
+  <label class="field"><span id="prompt-label"></span><input id="prompt-input"></label>
+  <footer><button data-close>取消</button><button class="primary" id="prompt-ok">确定</button></footer>
+</dialog>
+
+<dialog id="confirm-dialog" class="dlg">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-text" class="pre"></p>
+  <footer><button data-close id="confirm-cancel">取消</button><button class="primary" id="confirm-ok">确定</button></footer>
+</dialog>
+</body>
+</html>

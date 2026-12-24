@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-webview-adapter-action"
+description = "Enables the webview_adapter_action command without any pre-configured scope."
+commands.allow = ["webview_adapter_action"]
+
+[[permission]]
+identifier = "deny-webview-adapter-action"
+description = "Denies the webview_adapter_action command without any pre-configured scope."
+commands.deny = ["webview_adapter_action"]

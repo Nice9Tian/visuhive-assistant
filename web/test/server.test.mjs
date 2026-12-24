@@ -1,0 +1,1263 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import net from 'node:net';
+import { test } from 'node:test';
+import { CHUNK_PLAIN_BYTES, sealBlobChunk } from '../../mcp/blob-crypto.mjs';
+import { createAiDeskServer } from '../server/bff.mjs';
+import { startAiDeskWorld } from './helpers.mjs';
+
+async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
+  const res = await fetch(`${origin}${pathname}`, {
+    method,
+    headers,
+    body,
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    headers: res.headers,
+    text,
+    json: text ? JSON.parse(text) : null,
+  };
+}
+
+test('healthz 无需 Cookie 返回 200 ok', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const res = await apiJson(world.bffOrigin, '/api/ai-desk/healthz');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { ok: true });
+    assert.equal(world.stats.sessionExchangeCalls, 0);
+  } finally {
+    await world.close();
+  }
+});
+
+test('无 Cookie 或非法格式 vh_session 统一回 401 not-logged-in', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    for (const cookie of [undefined, 'other=123', 'vh_session=short', 'vh_session=bad!chars$12345678901234']) {
+      const headers = cookie ? { cookie } : {};
+      const r1 = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers });
+      assert.equal(r1.status, 401);
+      assert.equal(r1.json.ok, false);
+      assert.equal(r1.json.code, 'not-logged-in');
+
+      const r2 = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', { headers });
+      assert.equal(r2.status, 401);
+      assert.equal(r2.json.code, 'not-logged-in');
+    }
+    assert.equal(world.stats.sessionExchangeCalls, 0);
+  } finally {
+    await world.close();
+  }
+});
+
+test('bootstrap 空 Vault（无 notebook.json）安全返回空清单不报错', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  try {
+    const res = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie: `vh_session=${world.sessionToken}` },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.deepEqual(res.json.account, world.account);
+    assert.equal(typeof res.json.csrfToken, 'string');
+    assert.ok(res.json.csrfToken.length >= 32);
+    assert.equal(res.json.head, 0);
+    assert.equal(res.json.updateTime, null);
+    assert.deepEqual(res.json.groups, []);
+    assert.deepEqual(res.json.items, []);
+  } finally {
+    await world.close();
+  }
+});
+
+test('bootstrap 解密全部 write/read/secret 条目，过滤已删条目与非文件分组，且绝不泄露密钥', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const res = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: {
+        cookie: `vh_session=${world.sessionToken}`,
+        origin: 'https://visuhive.com',
+        'x-real-ip': '203.0.113.1',
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.head, world.vault.head);
+    assert.equal(res.json.updateTime, '2026-12-14 08:30:00');
+
+    // 分组过滤了 schedule 和 deleted_groups 中的 grp_gone
+    assert.deepEqual(
+      res.json.groups.map((g) => g.id),
+      ['sheet', 'doc', 'grp_work'],
+    );
+
+    // 保留全部非删除条目（含 read 与 secret），过滤 doc_deleted
+    const ids = res.json.items.map((i) => i.id);
+    assert.deepEqual(ids, ['plan', 'table', 'notebook.md', 'doc_readonly', 'doc_secret', 'sheet_unwritten']);
+    assert.equal(res.json.items.find((i) => i.id === 'doc_readonly').access, 'read');
+    assert.equal(res.json.items.find((i) => i.id === 'doc_secret').access, 'secret');
+    assert.equal(res.json.items.find((i) => i.id === 'plan').version, 1);
+    assert.equal(res.json.items.find((i) => i.id === 'sheet_unwritten').version, 0);
+
+    // 安全铁律：响应与日志绝不含 dataKey、accessToken、sessionToken、internalSecret
+    const keyB64 = world.dataKey.key.toString('base64url');
+    const serializedHeaders = JSON.stringify(Object.fromEntries(res.headers.entries()));
+    const combinedOutput = `${res.text}\n${serializedHeaders}\n${world.logs.join('\n')}`;
+    assert.ok(!combinedOutput.includes(keyB64), '响应/头/日志泄露了 dataKey');
+    assert.ok(!combinedOutput.includes(world.sessionToken), '响应/头/日志泄露了 sessionToken');
+    assert.ok(!combinedOutput.includes(world.internalSecret), '响应/头/日志泄露了 internalSecret');
+    for (const tok of world.accessTokens.keys()) {
+      assert.ok(!combinedOutput.includes(tok), '响应/头/日志泄露了 accessToken');
+    }
+
+    // BFF 调 account 内部接口时未转发浏览器 Cookie / Origin / X-Real-IP
+    assert.deepEqual(world.stats.leakedForbiddenHeaders, []);
+  } finally {
+    await world.close();
+  }
+});
+
+test('manifest?ifHead 命中时不重拉解密，条目变更后返回 changed: true', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const head1 = boot.json.head;
+    const callsBefore = world.stats.vaultCalls.length;
+
+    const unchanged = await apiJson(world.bffOrigin, `/api/ai-desk/manifest?ifHead=${head1}`, {
+      headers: { cookie },
+    });
+    assert.equal(unchanged.status, 200);
+    assert.deepEqual(unchanged.json, { ok: true, changed: false, head: head1 });
+
+    // 确认仅查了 LIST，没有下载 notebook.json
+    const newCalls = world.stats.vaultCalls.slice(callsBefore);
+    assert.deepEqual(newCalls, [`LIST ifHead=${head1}`]);
+
+    // 模拟另一端更新了某张表，推进了 Vault head
+    world.vault.seed('table', { cols: ['分类', '物品'], rows: [['水果', '香蕉']] });
+    const changed = await apiJson(world.bffOrigin, `/api/ai-desk/manifest?ifHead=${head1}`, {
+      headers: { cookie },
+    });
+    assert.equal(changed.status, 200);
+    assert.equal(changed.json.changed, true);
+    assert.equal(changed.json.head, world.vault.head);
+    assert.equal(changed.json.items.find((i) => i.id === 'table').version, 2);
+  } finally {
+    await world.close();
+  }
+});
+
+test('GET items/:id 解密表格、文档、保密项，空条目兜底，不存在或已删返回 404', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+
+    const planRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', { headers: { cookie } });
+    assert.equal(planRes.status, 200);
+    assert.equal(planRes.json.item.kind, 'plan');
+    assert.deepEqual(planRes.json.item.payload.cols, ['状态', '任务', '时间', '备注']);
+    assert.equal(planRes.json.item.payload.rows.length, 2);
+
+    const docRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md', { headers: { cookie } });
+    assert.equal(docRes.status, 200);
+    assert.equal(docRes.json.item.kind, 'doc');
+    assert.ok(docRes.json.item.payload.text.includes('$E=mc^2$'));
+
+    // 保密条目对人类本人照常可读
+    const secretRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', { headers: { cookie } });
+    assert.equal(secretRes.status, 200);
+    assert.equal(secretRes.json.item.access, 'secret');
+    assert.ok(secretRes.json.item.payload.text.includes('私人备忘'));
+
+    // 清单存在但 Vault 尚未落盘的条目安全兜底
+    const emptyRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/sheet_unwritten', { headers: { cookie } });
+    assert.equal(emptyRes.status, 200);
+    assert.equal(emptyRes.json.item.version, 0);
+    assert.deepEqual(emptyRes.json.item.payload, { cols: [], rows: [] });
+
+    // 已删或不存在条目返回 404
+    const deletedRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_deleted', { headers: { cookie } });
+    assert.equal(deletedRes.status, 404);
+    assert.equal(deletedRes.json.code, 'not-found');
+
+    const missingRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/no_such_item', { headers: { cookie } });
+    assert.equal(missingRes.status, 404);
+  } finally {
+    await world.close();
+  }
+});
+
+test('PUT items/:id 严格执行写保护四件套、参数校验、密文回写、保留额外键、不改 notebook.json 与 409 冲突', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const goodOrigin = world.bffOrigin;
+    const manifestVersionBefore = world.vault.getMeta('notebook.json').version;
+    const manifestBefore = world.vault.readDecrypted('notebook.json');
+
+    // 1. 跨源 Origin 被拒 403
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: 'https://evil.example',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({ baseVersion: 1, payload: { cols: ['状态', '任务', '时间', '备注'], rows: [] } }),
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.json.code, 'bad-origin');
+
+    // 2. Sec-Fetch-Site: cross-site 被拒 403
+    const badFetchSite = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({ baseVersion: 1, payload: { cols: ['状态', '任务', '时间', '备注'], rows: [] } }),
+    });
+    assert.equal(badFetchSite.status, 403);
+    assert.equal(badFetchSite.json.code, 'bad-fetch-site');
+
+    // 3. 缺少或错误 x-csrf-token 被拒 403
+    const badCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': 'wrong-csrf-token',
+      },
+      body: JSON.stringify({ baseVersion: 1, payload: { cols: ['状态', '任务', '时间', '备注'], rows: [] } }),
+    });
+    assert.equal(badCsrf.status, 403);
+    assert.equal(badCsrf.json.code, 'bad-csrf');
+
+    // 4. 非 application/json 被拒 415
+    const badCt = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'text/plain',
+        'x-csrf-token': csrf,
+      },
+      body: '{}',
+    });
+    assert.equal(badCt.status, 415);
+
+    // 5. 超过 4 MiB 请求体被拒 413
+    const hugeBody = JSON.stringify({ baseVersion: 1, payload: { text: 'x'.repeat(4 * 1024 * 1024 + 100) } });
+    const tooLarge = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: hugeBody,
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.equal(tooLarge.json.code, 'payload-too-large');
+
+    // 6. 非法 plan 表头被拒 400 bad-plan-columns
+    const badPlan = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({
+        baseVersion: 1,
+        payload: { cols: ['状态', '名称', '时间', '备注'], rows: [['待办', 'A', '10:00', '']] },
+      }),
+    });
+    assert.equal(badPlan.status, 400);
+    assert.equal(badPlan.json.code, 'bad-plan-columns');
+
+    // 7. 正常写入计划表：Vault 密文可被 mcp/crypto.mjs 解密，保留额外键 colWidths，version + 1，且未修改 notebook.json
+    const nextPayload = {
+      cols: ['状态', '任务', '时间', '备注'],
+      rows: [
+        ['待办', '准备第一阶段上线清单', '10:00', '对齐契约'],
+        ['完成', '验证 Vault 密文互通', '09:15', '已通过'],
+        ['进行中', '联调手机网页', '15:30, 线上', '测试逗号转义'],
+      ],
+    };
+    const okPut = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({ baseVersion: 1, payload: nextPayload }),
+    });
+    assert.equal(okPut.status, 200);
+    assert.equal(okPut.json.ok, true);
+    assert.equal(okPut.json.item.version, 2);
+    assert.equal(okPut.json.item.writer.name, 'AI Desk Web');
+    assert.deepEqual(okPut.json.item.payload, nextPayload);
+
+    // 验证真实 Vault 密文解密结果 + 保留原 colWidths
+    const decryptedPlan = world.vault.readDecrypted('plan');
+    assert.deepEqual(decryptedPlan.cols, nextPayload.cols);
+    assert.deepEqual(decryptedPlan.rows, nextPayload.rows);
+    assert.deepEqual(decryptedPlan.colWidths, [90, 220, 120, 200]);
+
+    // 确认 notebook.json 版本与 update_time 未被修改
+    assert.equal(world.vault.getMeta('notebook.json').version, manifestVersionBefore);
+    assert.deepEqual(world.vault.readDecrypted('notebook.json'), manifestBefore);
+
+    // 8. 用过期的 baseVersion=1 再次写入，触发 409 conflict
+    const conflict = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PUT',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({ baseVersion: 1, payload: nextPayload }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.ok, false);
+    assert.equal(conflict.json.code, 'conflict');
+    assert.equal(conflict.json.currentVersion, 2);
+  } finally {
+    await world.close();
+  }
+});
+
+test('会话缓存命中减少换钥次数；网站退出登录后 Vault 401 立刻清缓存并拦截为 401', async () => {
+  let fakeNow = 1_760_000_000_000;
+  const world = await startAiDeskWorld({ now: () => fakeNow });
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+
+    // 第一次请求触发换钥
+    const r1 = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    assert.equal(r1.status, 200);
+    assert.equal(world.stats.sessionExchangeCalls, 1);
+
+    // 短期缓存内第二次请求复用缓存，不再调用 account 换钥
+    fakeNow += 10_000;
+    const r2 = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', { headers: { cookie } });
+    assert.equal(r2.status, 200);
+    assert.equal(world.stats.sessionExchangeCalls, 1);
+
+    // 模拟用户在网站点击退出登录：父会话与子登录被吊销
+    world.revokeSession();
+
+    // 下一次请求：缓存中的 accessToken 撞 Vault 401 -> 立刻清缓存并重查 account -> 返回 401 not-logged-in
+    const r3 = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', { headers: { cookie } });
+    assert.equal(r3.status, 401);
+    assert.equal(r3.json.code, 'not-logged-in');
+    assert.equal(world.stats.sessionExchangeCalls, 2);
+    assert.equal(world.bff.sessionCache.size, 0);
+  } finally {
+    await world.close();
+  }
+});
+
+test('mcp-blobs：MCP 密钥鉴权分块上传、替换清理、按块下载、413 超块拦截与记事本导出（拒绝 secret）', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const authHeader = { authorization: `Bearer ${world.mcpKey}` };
+
+    // 1. 无效或缺失 Bearer 密钥 -> 401
+    const noAuth = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'a.txt', size: 10 }),
+    });
+    assert.equal(noAuth.status, 401);
+
+    const badAuth = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer mcpk_invalid_key_0000000' },
+      body: JSON.stringify({ fileName: 'a.txt', size: 10 }),
+    });
+    assert.equal(badAuth.status, 401);
+
+    // 2. 分块上传一个带 preview 的 PPTX（> 4 MiB，共 2 块）
+    const plainPptx = randomBytes(CHUNK_PLAIN_BYTES + 4096);
+    const shaPptx = createHash('sha256').update(plainPptx).digest('hex');
+    const previewPdf = Buffer.from('%PDF-1.4\n%slides preview\n%%EOF\n');
+
+    const init = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'roadmap.pptx',
+        title: '路线图',
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        size: plainPptx.length,
+        sha256: shaPptx,
+        group: '规划',
+        previewSize: previewPdf.length,
+      }),
+    });
+    assert.equal(init.status, 200);
+    assert.equal(init.json.chunkCount, 2);
+    assert.equal(init.json.chunkPlainBytes, CHUNK_PLAIN_BYTES);
+    assert.ok(init.json.previewUploadId);
+    assert.ok(init.json.previewBlobId);
+
+    // 超出 4 MiB 单块上限立即拒绝 413
+    const overChunkRes = await fetch(
+      `${world.bffOrigin}/api/ai-desk/mcp-blobs/upload-chunk/${encodeURIComponent(init.json.uploadId)}/0?blobId=${encodeURIComponent(init.json.blobId)}&isLast=0`,
+      {
+        method: 'PUT',
+        headers: { ...authHeader, 'content-type': 'application/octet-stream' },
+        body: Buffer.alloc(CHUNK_PLAIN_BYTES + 1),
+      },
+    );
+    assert.equal(overChunkRes.status, 413);
+
+    // 正常分 2 块上传主文件 + 1 块上传预览 PDF
+    for (let i = 0; i < 2; i++) {
+      const start = i * CHUNK_PLAIN_BYTES;
+      const slice = plainPptx.subarray(start, Math.min(plainPptx.length, start + CHUNK_PLAIN_BYTES));
+      const putRes = await apiJson(
+        world.bffOrigin,
+        `/api/ai-desk/mcp-blobs/upload-chunk/${encodeURIComponent(init.json.uploadId)}/${i}?blobId=${encodeURIComponent(init.json.blobId)}&isLast=${i === 1 ? 1 : 0}`,
+        {
+          method: 'PUT',
+          headers: { ...authHeader, 'content-type': 'application/octet-stream' },
+          body: slice,
+        },
+      );
+      assert.equal(putRes.status, 200);
+      assert.equal(putRes.json.chunk.nextChunk, i + 1);
+    }
+
+    const putPrev = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/mcp-blobs/upload-chunk/${encodeURIComponent(init.json.previewUploadId)}/0?blobId=${encodeURIComponent(init.json.previewBlobId)}&isLast=1`,
+      {
+        method: 'PUT',
+        headers: { ...authHeader, 'content-type': 'application/octet-stream' },
+        body: previewPdf,
+      },
+    );
+    assert.equal(putPrev.status, 200);
+
+    const complete = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-complete', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        uploadId: init.json.uploadId,
+        blobId: init.json.blobId,
+        fileName: 'roadmap.pptx',
+        title: '路线图',
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        size: plainPptx.length,
+        sha256: shaPptx,
+        group: '规划',
+        previewUploadId: init.json.previewUploadId,
+        previewBlobId: init.json.previewBlobId,
+        previewSize: previewPdf.length,
+      }),
+    });
+    assert.equal(complete.status, 200);
+    assert.equal(complete.json.ok, true);
+    assert.equal(complete.json.url, `https://visuhive.com/ai-desk/file/${complete.json.file.id}`);
+    assert.equal(complete.json.usage.blobCount, 2);
+
+    // 验证 MCP 密钥缓存生效（除一次无效 key 外，有效 key 仅调用 1 次 resolve）
+    assert.equal(world.stats.mcpResolveCalls, 2);
+
+    // 3. 按块解密下载并逐字节比对
+    const meta = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${encodeURIComponent(complete.json.file.id)}`, {
+      headers: authHeader,
+    });
+    assert.equal(meta.status, 200);
+    assert.equal(meta.json.file.sha256, shaPptx);
+
+    const c0 = Buffer.from(
+      await (await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${encodeURIComponent(complete.json.file.id)}/chunk/0`, { headers: authHeader })).arrayBuffer(),
+    );
+    const c1 = Buffer.from(
+      await (await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${encodeURIComponent(complete.json.file.id)}/chunk/1`, { headers: authHeader })).arrayBuffer(),
+    );
+    assert.ok(Buffer.concat([c0, c1]).equals(plainPptx));
+
+    // 4. replaceId 覆盖替换且不传 preview：旧主 blob 与旧 previewBlobId 均应清理
+    const v2Plain = Buffer.from('v2 pptx content');
+    const v2Sha = createHash('sha256').update(v2Plain).digest('hex');
+    const init2 = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'roadmap-v2.pptx',
+        size: v2Plain.length,
+        replaceId: complete.json.file.id,
+      }),
+    });
+    assert.equal(init2.status, 200);
+    await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/mcp-blobs/upload-chunk/${encodeURIComponent(init2.json.uploadId)}/0?blobId=${encodeURIComponent(init2.json.blobId)}&isLast=1`,
+      { method: 'PUT', headers: { ...authHeader, 'content-type': 'application/octet-stream' }, body: v2Plain },
+    );
+    const comp2 = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-complete', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        uploadId: init2.json.uploadId,
+        blobId: init2.json.blobId,
+        fileName: 'roadmap-v2.pptx',
+        size: v2Plain.length,
+        sha256: v2Sha,
+        replaceId: complete.json.file.id,
+      }),
+    });
+    assert.equal(comp2.status, 200);
+    assert.equal(world.vault.blobs.has(init.json.blobId), false, '旧主 blob 应已清理');
+    assert.equal(world.vault.blobs.has(init.json.previewBlobId), false, '旧 previewBlobId 应已清理');
+    assert.equal(world.vault.blobs.size, 1);
+
+    // 5. notebook-export：表格输出 RFC 4180 CSV、文档输出 Markdown、严格拒绝 secret
+    const csvRes = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/notebook-export/table`, { headers: authHeader });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.equal(csvText.split('\n')[0], '分类,物品,数量,备注');
+    assert.match(csvText, /"笔记本, A5"/);
+
+    const secretRes = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/notebook-export/doc_secret', {
+      headers: authHeader,
+    });
+    assert.equal(secretRes.status, 404);
+    assert.deepEqual(world.stats.leakedForbiddenHeaders, []);
+  } finally {
+    await world.close();
+  }
+});
+
+test('浏览器文件接口：多块跨边界 HTTP Range 206/416 流式解密、html/svg 防存储型 XSS 强制 attachment、PATCH 与 DELETE', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const goodOrigin = world.bffOrigin;
+
+    // 构造 3 块大 PDF（8 MiB + 100 KiB）用于跨块 Range 切片测试
+    const bigPdf = randomBytes(2 * CHUNK_PLAIN_BYTES + 102_400);
+    const pdfFile = world.vault.seedFile({
+      id: 'file_bigpdf0001',
+      title: '多块大 PDF',
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      content: bigPdf,
+      group: '文档',
+    });
+
+    // 构造危险 HTML 与 SVG 与 PPTX（含 PDF 预览）与 0 字节文件
+    const htmlFile = world.vault.seedFile({
+      id: 'file_evilhtml01',
+      title: '危险网页',
+      fileName: 'poc.html',
+      mimeType: 'text/html',
+      content: Buffer.from('<script>alert(1)</script>'),
+    });
+    const svgFile = world.vault.seedFile({
+      id: 'file_evilsvg001',
+      title: '矢量图',
+      fileName: 'icon.svg',
+      mimeType: 'image/svg+xml',
+      content: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'),
+    });
+    const pptxPreviewPdf = Buffer.from('%PDF-1.4\n%pptx-inline-preview\n%%EOF\n');
+    const pptxFile = world.vault.seedFile({
+      id: 'file_slides0001',
+      title: '演示文稿',
+      fileName: '季度汇报.pptx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      content: Buffer.from('PK\x03\x04fake-pptx-bytes'),
+      previewContent: pptxPreviewPdf,
+    });
+    const emptyFile = world.vault.seedFile({
+      id: 'file_empty00001',
+      title: '空文件',
+      fileName: 'empty.txt',
+      mimeType: 'text/plain',
+      content: Buffer.alloc(0),
+    });
+
+    // 1. GET /api/ai-desk/files 返回全部文件与配额
+    const listRes = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: { cookie } });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.files.length, 5);
+    assert.ok(listRes.json.usage.usedBytes > bigPdf.length);
+
+    // 2. 跨块 Range：跨越 chunk 0 -> chunk 1（4_194_304 边界）
+    const callsBeforeR1 = world.stats.vaultCalls.length;
+    const r1Start = CHUNK_PLAIN_BYTES - 100;
+    const r1End = CHUNK_PLAIN_BYTES + 199;
+    const r1 = await fetch(`${world.bffOrigin}/api/ai-desk/files/${pdfFile.id}/content?disposition=inline`, {
+      headers: { cookie, range: `bytes=${r1Start}-${r1End}` },
+    });
+    assert.equal(r1.status, 206);
+    assert.equal(r1.headers.get('accept-ranges'), 'bytes');
+    assert.equal(r1.headers.get('content-range'), `bytes ${r1Start}-${r1End}/${bigPdf.length}`);
+    assert.equal(r1.headers.get('content-length'), String(r1End - r1Start + 1));
+    assert.match(r1.headers.get('content-disposition'), /^inline;/);
+    assert.equal(r1.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(r1.headers.get('content-security-policy').includes('sandbox'));
+    const r1Buf = Buffer.from(await r1.arrayBuffer());
+    assert.ok(r1Buf.equals(bigPdf.subarray(r1Start, r1End + 1)), '跨 chunk 0->1 解密切片必须逐字节一致');
+    // 确认只向 Vault 请求了 chunks=0..1，没有拉 chunk 2！
+    assert.ok(
+      world.stats.vaultCalls.slice(callsBeforeR1).some((c) => c.includes(`GET blob:${pdfFile.blobId} chunks=0..1`)),
+    );
+
+    // 3. 跨块 Range：跨越 chunk 1 -> chunk 2，确认未拉 chunk 0
+    const callsBeforeR2 = world.stats.vaultCalls.length;
+    const r2Start = 2 * CHUNK_PLAIN_BYTES - 50;
+    const r2End = 2 * CHUNK_PLAIN_BYTES + 120;
+    const r2 = await fetch(`${world.bffOrigin}/api/ai-desk/files/${pdfFile.id}/content`, {
+      headers: { cookie, range: `bytes=${r2Start}-${r2End}` },
+    });
+    assert.equal(r2.status, 206);
+    assert.ok(Buffer.from(await r2.arrayBuffer()).equals(bigPdf.subarray(r2Start, r2End + 1)));
+    assert.ok(
+      world.stats.vaultCalls.slice(callsBeforeR2).some((c) => c.includes(`GET blob:${pdfFile.blobId} chunks=1..2`)),
+    );
+
+    // 4. 后缀 Range 与越界 416
+    const suffixRes = await fetch(`${world.bffOrigin}/api/ai-desk/files/${pdfFile.id}/content`, {
+      headers: { cookie, range: 'bytes=-64' },
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(suffixRes.headers.get('content-range'), `bytes ${bigPdf.length - 64}-${bigPdf.length - 1}/${bigPdf.length}`);
+    assert.ok(Buffer.from(await suffixRes.arrayBuffer()).equals(bigPdf.subarray(bigPdf.length - 64)));
+
+    const badRange = await fetch(`${world.bffOrigin}/api/ai-desk/files/${pdfFile.id}/content`, {
+      headers: { cookie, range: `bytes=${bigPdf.length + 10}-` },
+    });
+    assert.equal(badRange.status, 416);
+    assert.equal(badRange.headers.get('content-range'), `bytes */${bigPdf.length}`);
+
+    // 5. 防存储型 XSS 硬红线：HTML / SVG / PPTX 即使传 ?disposition=inline 也强制 attachment + nosniff
+    for (const dangerous of [htmlFile, svgFile, pptxFile]) {
+      const res = await fetch(
+        `${world.bffOrigin}/api/ai-desk/files/${dangerous.id}/content?disposition=inline`,
+        { headers: { cookie } },
+      );
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('content-disposition'), /^attachment;/, `${dangerous.fileName} 必须强制 attachment`);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    }
+
+    // 6. PDF 请求 ?disposition=attachment 时强制下载；PPTX 请求 ?preview=1 允许 inline 渲染 PDF 预览件
+    const pdfAtt = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/${pdfFile.id}/content?disposition=attachment`,
+      { headers: { cookie } },
+    );
+    assert.equal(pdfAtt.status, 200);
+    assert.match(pdfAtt.headers.get('content-disposition'), /^attachment;/);
+
+    const pptxPrevRes = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/${pptxFile.id}/content?disposition=inline&preview=1`,
+      { headers: { cookie } },
+    );
+    assert.equal(pptxPrevRes.status, 200);
+    assert.equal(pptxPrevRes.headers.get('content-type'), 'application/pdf');
+    assert.match(pptxPrevRes.headers.get('content-disposition'), /^inline;/);
+    assert.equal(pptxPrevRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(Buffer.from(await pptxPrevRes.arrayBuffer()).equals(pptxPreviewPdf));
+
+    // 7. 0 字节文件整文件流式返回 200（0 字节），带 Range 返回 416
+    const emptyOk = await fetch(`${world.bffOrigin}/api/ai-desk/files/${emptyFile.id}/content`, { headers: { cookie } });
+    assert.equal(emptyOk.status, 200);
+    assert.equal(emptyOk.headers.get('content-length'), '0');
+    assert.equal((await emptyOk.arrayBuffer()).byteLength, 0);
+    const emptyRange = await fetch(`${world.bffOrigin}/api/ai-desk/files/${emptyFile.id}/content`, {
+      headers: { cookie, range: 'bytes=0-0' },
+    });
+    assert.equal(emptyRange.status, 416);
+
+    // 8. PATCH 与 DELETE（含 CSRF 拦截）
+    const patchNoCsrf = await apiJson(world.bffOrigin, `/api/ai-desk/files/${pptxFile.id}`, {
+      method: 'PATCH',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': 'bad',
+      },
+      body: JSON.stringify({ title: '改名失败' }),
+    });
+    assert.equal(patchNoCsrf.status, 403);
+
+    const patchOk = await apiJson(world.bffOrigin, `/api/ai-desk/files/${pptxFile.id}`, {
+      method: 'PATCH',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-csrf-token': csrf,
+      },
+      body: JSON.stringify({ title: '最终版汇报 PPT', group: '重点', summary: '已终审' }),
+    });
+    assert.equal(patchOk.status, 200);
+    assert.equal(patchOk.json.file.title, '最终版汇报 PPT');
+    assert.equal(patchOk.json.file.group, '重点');
+    assert.equal(patchOk.json.file.summary, '已终审');
+
+    const delOk = await apiJson(world.bffOrigin, `/api/ai-desk/files/${pptxFile.id}`, {
+      method: 'DELETE',
+      headers: {
+        cookie,
+        origin: goodOrigin,
+        'sec-fetch-site': 'same-origin',
+        'x-csrf-token': csrf,
+      },
+    });
+    assert.equal(delOk.status, 200);
+    assert.equal(delOk.json.deleted, true);
+    assert.equal(world.vault.blobs.has(pptxFile.blobId), false);
+    assert.equal(world.vault.blobs.has(pptxFile.previewBlobId), false);
+  } finally {
+    await world.close();
+  }
+});
+
+test('review 修复 1：/api/account/internal/mcp/resolve 无 ok:true 且 accessExpiresAt 为 ISO 字符串时正常解析并缓存', async () => {
+  let fakeNow = 1_760_000_000_000;
+  const world = await startAiDeskWorld({ now: () => fakeNow });
+  try {
+    // 切换为 ISO-8601 字符串格式返回 accessExpiresAt（且无 ok:true）
+    world.mcpSecrets.get(world.mcpKey).isoExpiresAt = true;
+    const authHeader = { authorization: `Bearer ${world.mcpKey}` };
+
+    const init1 = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'iso.txt', size: 5 }),
+    });
+    assert.equal(init1.status, 200);
+    assert.equal(world.stats.mcpResolveCalls, 1);
+
+    // 30s 后仍在缓存窗口内（accessExpiresAt - 20s = +100s），命中缓存不再调 resolve
+    fakeNow += 30_000;
+    const init2 = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'iso2.txt', size: 5 }),
+    });
+    assert.equal(init2.status, 200);
+    assert.equal(world.stats.mcpResolveCalls, 1);
+
+    // 超过 accessExpiresAt - 20s 后缓存过期，重新 resolve
+    fakeNow += 80_000;
+    const init3 = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'iso3.txt', size: 5 }),
+    });
+    assert.equal(init3.status, 200);
+    assert.equal(world.stats.mcpResolveCalls, 2);
+  } finally {
+    await world.close();
+  }
+});
+
+test('review 修复 2：raw TCP 客户端中途断连立即触发 AbortSignal 中断上游 Vault 请求并 cancel ReadableStream', async () => {
+  const world = await startAiDeskWorld();
+  // 构造 2 块（>4 MiB）文件，第一块立即可读，第二块挂起等待下游继续拉取
+  const totalPlain = CHUNK_PLAIN_BYTES + 4096;
+  const chunk0Plain = Buffer.alloc(CHUNK_PLAIN_BYTES, 0x41);
+  const blobId = `blob_${'e'.repeat(32)}`;
+  const frame0 = sealBlobChunk(chunk0Plain, {
+    dataKey: world.dataKey.key,
+    keyId: world.dataKey.keyId,
+    accountId: world.account.id,
+    blobId,
+    chunkIndex: 0,
+    isLast: false,
+  });
+
+  world.vault.seed('files.json', {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    files: [
+      {
+        id: 'file_earlyclose1',
+        blobId,
+        title: '流式大文件',
+        fileName: 'stream.pdf',
+        mimeType: 'application/pdf',
+        size: totalPlain,
+        sha256: '0'.repeat(64),
+        previewBlobId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  });
+
+  let upstreamCanceled = false;
+  let upstreamAborted = false;
+  let resolveBoth;
+  const bothDone = new Promise((r) => { resolveBoth = r; });
+  const checkBoth = () => {
+    if (upstreamCanceled && upstreamAborted) resolveBoth();
+  };
+
+  // 自定义 fetchImpl：拦截 /api/vault/blobs/<blobId> 返回可控慢流，其余透传到真实测试上游
+  const instrumentedFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes(`/api/vault/blobs/${blobId}`)) {
+      if (init.signal) {
+        if (init.signal.aborted) {
+          upstreamAborted = true;
+          checkBoth();
+        } else {
+          init.signal.addEventListener('abort', () => {
+            upstreamAborted = true;
+            checkBoth();
+          }, { once: true });
+        }
+      }
+      let sentChunk0 = false;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (!sentChunk0) {
+            sentChunk0 = true;
+            controller.enqueue(frame0);
+            return;
+          }
+          // 模拟上游后续块缓慢到达，保持流处于打开挂起态直到客户端断连取消
+          return new Promise(() => {});
+        },
+        cancel() {
+          upstreamCanceled = true;
+          checkBoth();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-vault-blob-size-plain': String(totalPlain),
+          'x-vault-blob-size-enc': String(totalPlain + 2 * 41),
+          'x-vault-blob-chunk-count': '2',
+          'x-vault-blob-start-chunk': '0',
+          'x-vault-blob-end-chunk': '1',
+        },
+      });
+    }
+    return fetch(url, init);
+  };
+
+  const bff = createAiDeskServer({
+    accountUrl: world.accountOrigin,
+    vaultUrl: world.vaultOrigin,
+    internalSecret: world.internalSecret,
+    allowedOrigins: ['https://visuhive.com'],
+    fetchImpl: instrumentedFetch,
+  });
+  const addr = await bff.listen(0, '127.0.0.1');
+
+  try {
+    await new Promise((resolve, reject) => {
+      const socket = net.connect(addr.port, '127.0.0.1', () => {
+        socket.write(
+          `GET /api/ai-desk/files/file_earlyclose1/content HTTP/1.1\r\n`
+          + `Host: 127.0.0.1:${addr.port}\r\n`
+          + `Cookie: vh_session=${world.sessionToken}\r\n`
+          + `Connection: close\r\n\r\n`,
+        );
+      });
+      let receivedBytes = 0;
+      socket.on('data', (chunk) => {
+        receivedBytes += chunk.length;
+        // 收到响应头与首批明文字节后，立即暴力断开 TCP 连接
+        if (receivedBytes > 256) {
+          socket.destroy();
+          resolve();
+        }
+      });
+      socket.on('error', reject);
+    });
+
+    await Promise.race([
+      bothDone,
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error(`超时未取消上游流：upstreamCanceled=${upstreamCanceled}, upstreamAborted=${upstreamAborted}`)),
+        3000,
+      )),
+    ]);
+
+    assert.equal(upstreamCanceled, true, '客户端断连后应立即 cancel 上游 ReadableStream');
+    assert.equal(upstreamAborted, true, '客户端断连后应立即 abort 上游 Vault fetch signal');
+  } finally {
+    await bff.close();
+    await world.close();
+  }
+});
+
+test('review 修复 3：mimeType 严格 RFC 格式校验，拒绝含 \\r\\n/非法字符写入且读取时安全回退不 500', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const authHeader = { authorization: `Bearer ${world.mcpKey}` };
+    const cookie = `vh_session=${world.sessionToken}`;
+
+    // 1. upload-init 拒绝含 CRLF 或非法空格的 mimeType（返回 400 bad-mime-type）
+    for (const badMime of ['text/plain\r\nX-Injected: yes', 'not a mime', 'image/png\nSet-Cookie: a=1', 'bad/type/extra']) {
+      const r = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+        method: 'POST',
+        headers: { ...authHeader, 'content-type': 'application/json' },
+        body: JSON.stringify({ fileName: 'demo.bin', size: 4, mimeType: badMime }),
+      });
+      assert.equal(r.status, 400, `非法 mimeType 应返回 400: ${JSON.stringify(badMime)}`);
+      assert.equal(r.json.code, 'bad-mime-type');
+    }
+
+    // 2. upload-complete 同样拒绝非法 mimeType
+    const init = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'demo.bin', size: 4 }),
+    });
+    assert.equal(init.status, 200);
+    await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/mcp-blobs/upload-chunk/${encodeURIComponent(init.json.uploadId)}/0?blobId=${encodeURIComponent(init.json.blobId)}&isLast=1`,
+      { method: 'PUT', headers: { ...authHeader, 'content-type': 'application/octet-stream' }, body: Buffer.from('test') },
+    );
+    const badComplete = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-complete', {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        uploadId: init.json.uploadId,
+        blobId: init.json.blobId,
+        fileName: 'demo.bin',
+        size: 4,
+        sha256: createHash('sha256').update('test').digest('hex'),
+        mimeType: 'application/pdf\r\nX-Injected: evil',
+      }),
+    });
+    assert.equal(badComplete.status, 400);
+    assert.equal(badComplete.json.code, 'bad-mime-type');
+
+    // 3. 即使 files.json 中已有历史/异常含 \r\n 的 mimeType，content 接口安全回退 application/octet-stream + attachment，绝不 500
+    const badFile = world.vault.seedFile({
+      id: 'file_badmime0001',
+      title: '异常 MIME 文件',
+      fileName: 'weird.bin',
+      mimeType: 'application/pdf\r\nX-Injected: pwned',
+      content: Buffer.from('hello safe bytes'),
+    });
+
+    const contentRes = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/${badFile.id}/content?disposition=inline`,
+      { headers: { cookie } },
+    );
+    assert.equal(contentRes.status, 200);
+    assert.equal(contentRes.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(contentRes.headers.get('x-injected'), null);
+    assert.match(contentRes.headers.get('content-disposition'), /^attachment;/);
+    assert.equal(contentRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await contentRes.text(), 'hello safe bytes');
+  } finally {
+    await world.close();
+  }
+});
+
+test('独立记忆空间 API (/api/ai-desk/memories*)：CRUD、CSRF、ID 校验、409 乐观锁与记事本/文件严格隔离', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie },
+    });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+    const writeHeaders = {
+      cookie,
+      origin: world.bffOrigin,
+      'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json',
+      'x-csrf-token': csrfToken,
+    };
+
+    // 先记录记事本与文件状态，验证全程零污染
+    world.vault.seedFile({
+      id: 'file_iso0000001',
+      title: '隔离校验文件',
+      fileName: 'iso.txt',
+      mimeType: 'text/plain',
+      content: Buffer.from('unchanged'),
+    });
+    const nbBefore = structuredClone(world.vault.readDecrypted('notebook.json'));
+    const nbVerBefore = world.vault.getMeta('notebook.json').version;
+    const filesBefore = structuredClone(world.vault.readDecrypted('files.json'));
+    const filesVerBefore = world.vault.getMeta('files.json').version;
+
+    // 1. 初始空列表
+    const list0 = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      headers: { cookie },
+    });
+    assert.equal(list0.status, 200);
+    assert.deepEqual(list0.json, { ok: true, memories: [] });
+
+    // 2. CSRF 防护：缺 X-CSRF-Token 或错误 Origin 均 403
+    const noCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: world.bffOrigin,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: '未带 CSRF' }),
+    });
+    assert.equal(noCsrf.status, 403);
+    assert.equal(noCsrf.json.code, 'bad-csrf');
+
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: {
+        ...writeHeaders,
+        origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ title: '跨源写入' }),
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.json.code, 'bad-origin');
+
+    // 3. 严格 ID 校验：拦截路径穿越与读取 notebook.json / files.json / doc_*
+    for (const badId of ['notebook.json', 'files.json', 'doc_readonly', 'plan', 'mem_ab', 'mem_BAD', '..%2Fnotebook.json']) {
+      const rGet = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${badId}`, {
+        headers: { cookie },
+      });
+      assert.equal(rGet.status, 400, `GET 非法 memory id 应返回 400: ${badId}`);
+      assert.equal(rGet.json.code, 'bad-memory-id');
+
+      const rPut = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${badId}`, {
+        method: 'PUT',
+        headers: writeHeaders,
+        body: JSON.stringify({ title: 'hack', baseVersion: 1 }),
+      });
+      assert.equal(rPut.status, 400, `PUT 非法 memory id 应返回 400: ${badId}`);
+      assert.equal(rPut.json.code, 'bad-memory-id');
+
+      const rDel = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${badId}`, {
+        method: 'DELETE',
+        headers: {
+          cookie,
+          origin: world.bffOrigin,
+          'sec-fetch-site': 'same-origin',
+          'x-csrf-token': csrfToken,
+        },
+      });
+      assert.equal(rDel.status, 400, `DELETE 非法 memory id 应返回 400: ${badId}`);
+      assert.equal(rDel.json.code, 'bad-memory-id');
+    }
+
+    // 4. POST 新建两条记忆（含超限 413 校验）
+    const tooBig = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ title: '超大', content: 'x'.repeat(256 * 1024 + 1) }),
+    });
+    assert.equal(tooBig.status, 413);
+    assert.equal(tooBig.json.code, 'content-too-large');
+
+    const c1 = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({
+        title: '普通项目记忆',
+        category: 'project',
+        tags: ['VisuHive', 'visuhive', '架构'],
+        summary: '第一行\n第二行',
+        pinned: false,
+        content: '# 项目说明\n服务端托管密钥的落盘加密。',
+      }),
+    });
+    assert.equal(c1.status, 201);
+    assert.equal(c1.json.ok, true);
+    assert.equal(c1.json.version, 1);
+    assert.match(c1.json.memory.id, /^mem_[a-f0-9]{12}$/);
+    assert.deepEqual(c1.json.memory.tags, ['VisuHive', '架构']);
+    assert.equal(c1.json.memory.summary, '第一行 第二行');
+
+    const c2 = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({
+        title: '核心偏好',
+        category: 'preferences',
+        tags: ['语言'],
+        summary: '始终用简体中文',
+        pinned: true,
+        content: '- 用简体中文回复\n- $E=mc^2$',
+      }),
+    });
+    assert.equal(c2.status, 201);
+    const id1 = c1.json.memory.id;
+    const id2 = c2.json.memory.id;
+
+    // 5. GET 列表：置顶优先排序
+    const list1 = await apiJson(world.bffOrigin, '/api/ai-desk/memories', {
+      headers: { cookie },
+    });
+    assert.equal(list1.status, 200);
+    assert.deepEqual(list1.json.memories.map((m) => m.id), [id2, id1]);
+
+    // 6. GET 单条记忆
+    const g2 = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id2}`, {
+      headers: { cookie },
+    });
+    assert.equal(g2.status, 200);
+    assert.equal(g2.json.version, 1);
+    assert.equal(g2.json.memory.content, '- 用简体中文回复\n- $E=mc^2$');
+
+    // 7. PUT 正常更新 + 409 乐观锁冲突
+    const u1 = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id1}`, {
+      method: 'PUT',
+      headers: writeHeaders,
+      body: JSON.stringify({
+        baseVersion: 1,
+        title: '重要项目记忆',
+        pinned: true,
+        content: '# 项目说明\n已更新版本。',
+      }),
+    });
+    assert.equal(u1.status, 200);
+    assert.equal(u1.json.version, 2);
+    assert.equal(u1.json.memory.title, '重要项目记忆');
+    assert.equal(u1.json.memory.pinned, true);
+
+    const conflict = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id1}`, {
+      method: 'PUT',
+      headers: writeHeaders,
+      body: JSON.stringify({
+        baseVersion: 1,
+        content: '陈旧草稿',
+      }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'conflict');
+    assert.equal(conflict.json.currentVersion, 2);
+
+    // 8. DELETE 删除记忆（含 CSRF 校验）
+    const delNoCsrf = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id1}`, {
+      method: 'DELETE',
+      headers: { cookie, origin: world.bffOrigin },
+    });
+    assert.equal(delNoCsrf.status, 403);
+
+    const delOk = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id1}`, {
+      method: 'DELETE',
+      headers: {
+        cookie,
+        origin: world.bffOrigin,
+        'sec-fetch-site': 'same-origin',
+        'x-csrf-token': csrfToken,
+      },
+    });
+    assert.equal(delOk.status, 200);
+    assert.deepEqual(delOk.json, { ok: true, deleted: true, id: id1 });
+    assert.equal(world.vault.readDecrypted(id1), null);
+    assert.equal(world.vault.getMeta(id1)?.deleted, true);
+
+    const afterDelGet = await apiJson(world.bffOrigin, `/api/ai-desk/memories/${id1}`, {
+      headers: { cookie },
+    });
+    assert.equal(afterDelGet.status, 404);
+
+    // 9. 验证记事本与文件数据完全未受影响
+    assert.deepEqual(world.vault.readDecrypted('notebook.json'), nbBefore);
+    assert.equal(world.vault.getMeta('notebook.json').version, nbVerBefore);
+    assert.deepEqual(world.vault.readDecrypted('files.json'), filesBefore);
+    assert.equal(world.vault.getMeta('files.json').version, filesVerBefore);
+  } finally {
+    await world.close();
+  }
+});
+
+test('createAiDeskServer：未传 allowedOrigins 时支持 AIDESK_ALLOWED_ORIGINS 环境变量覆盖', async () => {
+  const prevAllowed = process.env.AIDESK_ALLOWED_ORIGINS;
+  const world = await startAiDeskWorld({ startBff: false });
+  let envBff;
+  try {
+    process.env.AIDESK_ALLOWED_ORIGINS = 'https://desk.selfhosted.example,https://alt.selfhosted.example';
+    envBff = createAiDeskServer({
+      accountUrl: world.accountOrigin,
+      vaultUrl: world.vaultOrigin,
+      internalSecret: world.internalSecret,
+    });
+    const addr = await envBff.listen(0, '127.0.0.1');
+    const bffOrigin = `http://127.0.0.1:${addr.port}`;
+    const cookie = `vh_session=${world.sessionToken}`;
+
+    const boot = await apiJson(bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie },
+    });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+
+    const allowedRes = await apiJson(bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'https://desk.selfhosted.example',
+        'x-csrf-token': csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'EnvAllowedMemory', content: 'ok' }),
+    });
+    assert.equal(allowedRes.status, 201);
+
+    const rejectedRes = await apiJson(bffOrigin, '/api/ai-desk/memories', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'https://visuhive.com',
+        'x-csrf-token': csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'ShouldReject', content: 'nope' }),
+    });
+    assert.equal(rejectedRes.status, 403);
+    assert.equal(rejectedRes.json.code, 'bad-origin');
+  } finally {
+    if (prevAllowed === undefined) {
+      delete process.env.AIDESK_ALLOWED_ORIGINS;
+    } else {
+      process.env.AIDESK_ALLOWED_ORIGINS = prevAllowed;
+    }
+    if (envBff) await envBff.close();
+    await world.close();
+  }
+});

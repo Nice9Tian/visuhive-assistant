@@ -1,0 +1,40 @@
+/* AI 记事本（table）自己的样式。记事本的大部分排版在宿主 web/style.css 里；这里只放属性标记和历史版本对话框，
+   只管排版，颜色、线条一律用宿主主题变量（backend/test_extension_theme.py、web/test_extension_theme.cjs 会查）。 */
+
+/* ---------------------------------------------------------------- 侧边栏：只读 / 保密的小标记 */
+
+.notebook-side .side-item-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.notebook-side .side-access { flex: none; display: inline-flex; align-items: center; color: var(--muted); opacity: .8; }
+.notebook-side .side-access[data-access="secret"] { color: var(--accent); opacity: .9; }
+.notebook-side .side-item:hover .side-access, .notebook-side .side-item.is-active .side-access { opacity: 1; }
+
+/* 「属性 ▸」子菜单：✓ 占一列，三个选项的文字对齐；右边一行小字说明对 AI 意味着什么 */
+#notebook-access-menu { min-width: 200px; }
+#notebook-access-menu button { display: flex; align-items: baseline; gap: 2px; }
+.notebook-access-check { flex: none; width: 1.3em; }
+.notebook-access-hint { margin-left: auto; padding-left: 14px; font-size: 11.5px; color: var(--muted); }
+
+/* ---------------------------------------------------------------- 历史版本对话框 */
+
+#notebook-history-dialog { width: min(780px, calc(100vw - 44px)); }
+.notebook-history-name { font-weight: 400; color: var(--muted); }
+.notebook-history-hint { margin: -6px 0 12px; font-size: 12.5px; line-height: 1.5; }
+/* 对话框本身不滚（滚了会露出没有玻璃的桌面）：列表和预览各自在固定高度里滚 */
+.notebook-history-panes {
+  display: grid; grid-template-columns: minmax(170px, 32%) minmax(0, 1fr); gap: 12px;
+  height: min(440px, calc(100vh - 250px)); min-height: 180px;
+}
+.notebook-history-list { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-right: 2px; }
+.notebook-history-list .side-item { flex: none; flex-direction: column; align-items: stretch; gap: 1px; white-space: normal; }
+.notebook-history-time { font-variant-numeric: tabular-nums; }
+.notebook-history-current { margin-left: 6px; font-size: 11px; color: var(--accent); }
+.notebook-history-who { font-size: 11.5px; opacity: .8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notebook-history-preview { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-left: 12px; border-left: 1px solid var(--divider); }
+.notebook-history-preview .md { min-height: 0; padding: 0 2px 8px; }
+.notebook-history-preview .notebook-history-raw { margin: 0; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.notebook-history-empty { margin: 0; padding: 8px 4px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+
+@media (max-width: 560px) {
+  .notebook-history-panes { grid-template-columns: 1fr; grid-template-rows: 130px minmax(0, 1fr); }
+  .notebook-history-preview { padding: 10px 0 0; border-left: 0; border-top: 1px solid var(--divider); }
+}

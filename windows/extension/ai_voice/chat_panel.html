@@ -1,0 +1,32 @@
+<!-- AI_chat 分页：完整的对话。AI 记事本底下还有一个输入框，两边是同一个（当前）对话（chat.js）。
+     「对话历史」拉出左边的侧边栏：所有对话按时间排，点一个接着聊；双击改名、右键删除 -->
+<section class="table-panel ai-chat" data-widget-label="AI_chat">
+  <div class="table-head">
+    <h2>AI_chat <span id="ai-chat-title" class="muted"></span><span id="ai-chat-status" class="muted"></span></h2>
+    <button type="button" id="ai-chat-history" class="small" title="对话历史" aria-pressed="false">对话历史</button>
+    <button type="button" id="ai-chat-new" class="small" title="开一个新对话">新对话</button>
+    <button type="button" id="ai-chat-clear" class="small" title="清空当前对话的内容">清空</button>
+    <button class="widget-fold" data-widget-fold type="button" title="收起">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M6 15l6-6 6 6"/></svg>
+    </button>
+  </div>
+  <div class="chat-body">
+    <nav class="chat-side" id="ai-chat-side" hidden aria-label="对话历史" data-resizable-side></nav>
+    <div class="table-wrap chat-wrap">
+      <div class="table-scroll chat-log" id="ai-chat-log">
+        <p class="chat-empty">和 AI 聊天：它能读写 AI 记事本、念出来提醒你、到点叫醒自己做计划任务。可以附上文件、图片，或者直接粘贴截图。</p>
+      </div>
+    </div>
+  </div>
+  <div class="chat-composer" data-chat-composer data-file-drop></div>
+</section>
+
+<menu id="ai-chat-menu" class="context-menu" hidden>
+  <li><button data-action="rename">重命名</button></li>
+  <li class="sep" role="separator"></li>
+  <li><button data-action="delete" class="danger">删除对话</button></li>
+</menu>
+
+<menu id="ai-chat-reply-menu" class="context-menu" hidden>
+  <li><button data-action="reply">Reply</button></li>
+</menu>

@@ -1,0 +1,26 @@
+.music-mini { display:none; min-width:0; padding:8px 2px 2px; gap:12px; color:var(--text, #e8edf4); }
+.folded.has-music-mini .music-mini:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; }
+.music-mini[hidden] { display:none !important; }
+.has-music-mini { container:music-mini / inline-size; }
+.music-track { display:flex; align-items:center; gap:10px; min-width:0; }
+.music-cover { flex:none; width:44px; height:44px; position:relative; border-radius:8px; overflow:hidden; background:var(--surface-hover); display:grid; place-items:center; color:var(--muted,#a8b6c7); }
+.music-cover img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+.music-cover img[hidden] { display:none; }
+.music-meta { min-width:0; }
+.music-title, .music-artist { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; line-height:1.45; }
+.music-title { font-size:14px; font-weight:600; }
+.music-artist, .music-status { font-size:12px; color:var(--muted,#a8b6c7); }
+.music-transport { display:flex; align-items:center; gap:4px; }
+.music-mini button { display:grid; place-items:center; width:34px; height:34px; min-height:0; padding:0; border-radius:50%; border:0; background:transparent; color:inherit; cursor:pointer; }
+.music-mini button:focus-visible, .music-mini input:focus-visible { outline:2px solid var(--accent,#9ac8ff); outline-offset:2px; }
+.music-mini button[data-action="toggle"] { color:var(--accent,#9ac8ff); width:40px; height:40px; }
+.music-mini svg { width:19px; height:19px; fill:currentColor; }
+.music-volume { grid-column:1/-1; display:flex; align-items:center; gap:8px; min-width:0; }
+.music-volume input { width:100%; min-width:0; accent-color:var(--accent,#9ac8ff); }
+.music-volume output { width:40px; flex:none; font-size:12px; text-align:right; font-variant-numeric:tabular-nums; }
+.music-status { grid-column:1/-1; }
+.music-status:empty { display:none; }
+@container music-mini (max-width:380px) {
+  .folded.has-music-mini .music-mini:not([hidden]) { grid-template-columns:minmax(0,1fr); }
+  .music-transport { justify-content:center; }
+}

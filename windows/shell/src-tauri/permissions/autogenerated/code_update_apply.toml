@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-code-update-apply"
+description = "Enables the code_update_apply command without any pre-configured scope."
+commands.allow = ["code_update_apply"]
+
+[[permission]]
+identifier = "deny-code-update-apply"
+description = "Denies the code_update_apply command without any pre-configured scope."
+commands.deny = ["code_update_apply"]

@@ -1,0 +1,16 @@
+openai
+edge-tts
+imageio-ffmpeg
+google-genai
+gspread
+google-auth
+pygame
+numpy
+pywin32; sys_platform == "win32"
+psutil
+Pillow
+PyAutoIt; sys_platform == "win32"
+PyAutoGUI
+keyboard
+screeninfo
+configobj

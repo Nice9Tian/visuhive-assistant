@@ -1,0 +1,76 @@
+<dialog id="broadcast-dialog" class="dlg">
+  <h3>定时播报设置</h3>
+  <p id="broadcast-status" class="status"></p>
+  <div class="form">
+    <label>播报间隔</label>
+    <div class="row"><input name="hours" class="num" inputmode="numeric"> 时 <input name="minutes" class="num" inputmode="numeric"> 分</div>
+  </div>
+  <footer>
+    <button id="broadcast-start" class="primary">启动</button>
+    <button id="broadcast-stop">停止</button>
+    <button data-close>关闭</button>
+  </footer>
+</dialog>
+
+<!-- 配置：选 AI 走哪条路线（API / Claude CLI / Codex CLI / Antigravity CLI）。讲述、工作总结、AI 对话都走这里选的路线 -->
+<dialog id="api-dialog" class="dlg wide">
+  <h3>AI 配置</h3>
+  <div class="form">
+    <label>路线</label>
+    <div class="row">
+      <div class="segmented" id="api-route" role="tablist">
+        <button type="button" data-route="api">API</button>
+        <button type="button" data-route="claude">Claude CLI</button>
+        <button type="button" data-route="codex">Codex CLI</button>
+        <button type="button" data-route="agy">Antigravity</button>
+      </div>
+    </div>
+  </div>
+  <!-- CLI 路线：用 CLI 自己登录的账号，只需要选模型 -->
+  <div class="form route-section" data-route-section="cli" hidden>
+    <label>状态</label>
+    <div class="row"><span id="cli-status" class="cli-status">检查中…</span></div>
+    <label>模型</label>
+    <div class="row">
+      <input name="cliModel" spellcheck="false" autocomplete="off">
+      <button type="button" id="cli-fetch-models" hidden>从 CLI 读取</button>
+    </div>
+    <span></span>
+    <p class="hint api-tip" id="cli-tip"></p>
+  </div>
+  <p id="api-source" class="hint" data-route-section="api"></p>
+  <div class="form route-section" data-route-section="api">
+    <label>厂商</label>
+    <div class="row">
+      <div class="select-wrap"><select name="vendor">
+        <option value="openai">OpenAI 兼容</option>
+        <option value="anthropic">Anthropic</option>
+        <option value="gemini">Gemini</option>
+      </select></div>
+    </div>
+    <label>API 地址</label>
+    <div class="row"><input name="baseUrl" spellcheck="false" autocomplete="off"></div>
+    <label>模型</label>
+    <div class="row">
+      <input name="model" spellcheck="false" autocomplete="off">
+      <button type="button" id="api-fetch-models">从接口读取</button>
+    </div>
+    <span></span>
+    <p class="hint api-tip">用 | 分开写几个模型，记事本输入框旁边就能切；不选就用第一个。</p>
+    <label>最大输出</label>
+    <div class="row"><input name="maxTokens" class="wide-num" inputmode="numeric"> tokens</div>
+    <label>API Key</label>
+    <div class="row">
+      <span id="api-key-saved" hidden></span>
+      <button type="button" id="api-key-change" hidden>更换</button>
+      <button type="button" id="api-key-clear" class="danger" hidden>清理密钥</button>
+      <input name="apiKey" type="password" placeholder="粘贴 API Key" autocomplete="off" hidden>
+    </div>
+  </div>
+  <p id="api-result" class="status"></p>
+  <p class="hint" data-route-section="api">Key 用 Windows 加密后存在本机（%APPDATA%\WinAuto\keys\api.key），只有你这个 Windows 账户能解开。</p>
+  <footer>
+    <button id="api-save" class="primary">保存</button>
+    <button data-close>关闭</button>
+  </footer>
+</dialog>

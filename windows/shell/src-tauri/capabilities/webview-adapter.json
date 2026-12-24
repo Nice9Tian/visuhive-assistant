@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "webview-adapter",
+  "description": "通用 WebView 子页：只能经网页适配器通道上报自己的状态或回应宿主发起的动作；是否接受由壳按已登记适配器的精确 host、文档代次和字段白名单校验，pageId 由宿主按原生 label 反查",
+  "webviews": [
+    "webview-*"
+  ],
+  "local": false,
+  "remote": {
+    "urls": [
+      "http://*/*",
+      "https://*/*"
+    ]
+  },
+  "permissions": [
+    "allow-webview-adapter-report"
+  ]
+}

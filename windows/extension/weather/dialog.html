@@ -1,0 +1,14 @@
+<dialog class="dlg weather-dialog" id="weather-dialog" aria-labelledby="weather-dialog-title">
+  <div class="weather-dialog-head"><h2 id="weather-dialog-title">天气地点</h2><button type="button" data-close aria-label="关闭天气设置">×</button></div>
+  <p>选择城市后显示当地时间的天气。不会自动获取你的位置。</p>
+  <form class="weather-search-form">
+    <label for="weather-query">城市名称</label>
+    <div class="weather-search-row"><input id="weather-query" name="query" type="search" placeholder="例如：东京、上海、Paris, France" minlength="2" maxlength="100" required autocomplete="off"><button type="submit">搜索</button></div>
+  </form>
+  <p class="weather-search-status" role="status" aria-live="polite"></p>
+  <div class="weather-results" aria-label="城市搜索结果"></div>
+  <div class="weather-about">
+    <p>天气：<a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> 的天气模型数据；地点：GeoNames。每 10 分钟更新，断网时保留并标记上次数据。</p>
+    <p>穿衣建议由本组件根据体感温度、当日高低温、风雨生成，可按怕冷或怕热程度调整。信息组织参考 <a href="https://weathernews.jp/clothes/kanto/tokyo/13101/" target="_blank" rel="noopener noreferrer">Weathernews 服装预报</a>，并非其官方指数。</p>
+  </div>
+</dialog>

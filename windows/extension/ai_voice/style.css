@@ -1,0 +1,39 @@
+/* AI 语音（extension/ai_voice）：正在播报时 AI 记事本标题栏里的喇叭（ui.js 插进去），点一下打断 */
+
+.table-head .tts-speaker {
+  position: relative; flex: none; width: 30px; height: 30px; min-height: 0; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--text);
+  opacity: 0; transform: scale(.6); transition: opacity .25s ease, transform .25s ease;
+}
+.table-head .segmented + .tts-speaker, .table-head .tts-speaker + .widget-fold { margin-left: 0; }
+.table-head .tts-speaker.is-on { opacity: 1; transform: scale(1); }
+/* 淡出和声音渐弱同样 0.6 秒 */
+.table-head .tts-speaker.is-leaving { opacity: 0; transform: scale(.6); transition-duration: .6s; }
+.table-head .tts-speaker.is-stopping { opacity: .35; transform: scale(.85); transition-duration: .6s; pointer-events: none; }
+
+/* 极光：底层铺一条青、蓝、紫、粉的渐变，斜着流动；外圈跟着换色发光 */
+.table-head .tts-speaker::before {
+  background: linear-gradient(115deg, var(--speak-1), var(--speak-2), var(--speak-3), var(--speak-4), var(--speak-1), var(--speak-2));
+  background-size: 300% 300%; background-attachment: scroll;
+  animation: tts-aurora 3.2s linear infinite;
+  box-shadow: inset 0 0 6px color-mix(in srgb, var(--text) 35%, transparent);
+}
+.table-head .tts-speaker::after { content: none; }
+.table-head .tts-speaker { box-shadow: 0 0 10px color-mix(in srgb, var(--speak-2) 55%, transparent), var(--edge); animation: tts-glow 3.2s linear infinite; }
+.table-head .tts-speaker svg { position: relative; filter: var(--icon-halo); }
+/* 两道声波一先一后闪 */
+.tts-speaker .tts-wave { animation: tts-wave 1.2s ease-in-out infinite; }
+.tts-speaker .tts-wave-2 { animation-delay: .3s; }
+.tts-speaker.is-stopping .tts-wave { animation: none; opacity: .2; }
+
+@keyframes tts-aurora { 0% { background-position: 0% 50%; } 100% { background-position: 150% 50%; } }
+@keyframes tts-glow {
+  0%, 100% { box-shadow: 0 0 10px color-mix(in srgb, var(--speak-1) 60%, transparent), var(--edge); }
+  33% { box-shadow: 0 0 12px color-mix(in srgb, var(--speak-2) 65%, transparent), var(--edge); }
+  66% { box-shadow: 0 0 12px color-mix(in srgb, var(--speak-4) 60%, transparent), var(--edge); }
+}
+@keyframes tts-wave { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .table-head .tts-speaker, .table-head .tts-speaker::before, .tts-speaker .tts-wave { animation: none; }
+}

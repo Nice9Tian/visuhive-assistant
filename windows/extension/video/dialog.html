@@ -1,0 +1,23 @@
+<dialog id="video-dialog" class="dlg wide">
+  <h3>Video Toolkits — 无损分段切割</h3>
+  <div class="form">
+    <label>视频文件</label>
+    <div class="row"><input id="video-file" readonly placeholder="点右侧「导入视频…」选择文件"><button id="video-import">导入视频…</button></div>
+    <label>视频时长</label>
+    <span id="video-duration">—</span>
+    <label>分段时长</label>
+    <div class="row"><input id="video-segment" class="num wide-num"><span class="muted">分钟（可输入小数，如 2.5）</span></div>
+    <label>重叠时间</label>
+    <div class="row"><input id="video-overlap" class="num wide-num"><span class="muted">分钟（下一段从上个切点回退这么多开始，0 = 不重叠）</span></div>
+    <label>输出目录</label>
+    <div class="row"><input id="video-out" placeholder="默认在视频旁边新建「文件名_segments」文件夹"><button id="video-browse">浏览…</button></div>
+  </div>
+  <p id="video-plan" class="status muted"></p>
+  <textarea id="video-log" rows="8" readonly placeholder="切割进度会显示在这里"></textarea>
+  <footer>
+    <button id="video-start" class="primary">开始切割</button>
+    <button id="video-stop">停止</button>
+    <button id="video-open">打开输出目录</button>
+    <button id="video-close">关闭</button>
+  </footer>
+</dialog>

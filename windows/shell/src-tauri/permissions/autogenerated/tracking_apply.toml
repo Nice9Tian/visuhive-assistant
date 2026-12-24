@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tracking-apply"
+description = "Enables the tracking_apply command without any pre-configured scope."
+commands.allow = ["tracking_apply"]
+
+[[permission]]
+identifier = "deny-tracking-apply"
+description = "Denies the tracking_apply command without any pre-configured scope."
+commands.deny = ["tracking_apply"]

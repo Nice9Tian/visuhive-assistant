@@ -1,0 +1,81 @@
+html, body.detached-window {
+  min-height: 100%;
+  background: #29282d;
+}
+
+body.detached-window {
+  overflow: auto;
+}
+
+#detached-content {
+  min-height: 100vh;
+  padding: 18px;
+}
+
+#detached-content > dialog.dlg {
+  width: min(600px, calc(100vw - 36px));
+  max-height: calc(100vh - 36px);
+  overflow: auto;
+  background: #343338;
+}
+
+/* 带 .dlg-body 的对话框只滚内层（web/style.css「子窗口」），和主窗口里一致 */
+#detached-content > dialog.dlg:has(> .dlg-body) {
+  overflow: hidden;
+}
+
+.detached-error {
+  margin: 24px;
+  color: var(--error);
+  white-space: pre-wrap;
+}
+
+/* 无边框透明独立子窗口（如设置窗口 web/settings.html）：
+   窗口外围与圆角外完全透明并挖空穿透，只保留 dialog.dlg 自身的玻璃圆角卡片和外阴影，
+   顶部标题栏事件转发为原生窗口拖动（web/subwindow_chrome.js） */
+html:has(body.frameless-window),
+body.frameless-window {
+  background: transparent;
+  overflow: hidden;
+}
+
+body.frameless-window #detached-content {
+  min-height: 100vh;
+  padding: 0;
+  background: transparent;
+}
+
+body.frameless-window #detached-content > dialog.dlg {
+  /* 留足外阴影（14px 14px 30px）向四周平滑衰减的透明边距，尤其是右侧和底部；
+     这些透明边距由 set_hit_regions 挖空穿透，不挡底层窗口点击 */
+  width: min(600px, calc(100vw - 124px));
+  max-height: calc(100vh - 112px);
+  margin: 36px 76px auto 48px;
+  background: transparent;
+}
+
+body.settings-window #detached-content > dialog.dlg {
+  width: min(512px, calc(100vw - 124px));
+}
+
+body.frameless-window .dlg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  cursor: move;
+}
+
+body.frameless-window .dlg-head h3 {
+  margin: 0;
+}
+
+body.frameless-window .dlg-close {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 18px;
+  line-height: 1;
+}

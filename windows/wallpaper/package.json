@@ -1,0 +1,17 @@
+{
+  "name": "winauto-wallpaper",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "动态壁纸的共享渲染器源码；打包成 web/wallpaper/renderer.js（web/ 没有构建步骤，打包产物要提交）",
+  "scripts": {
+    "build": "esbuild src/worker.js --bundle --minify --format=esm --outfile=../web/wallpaper/renderer.js --log-level=warning"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "0.20.0",
+    "three": "0.186.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

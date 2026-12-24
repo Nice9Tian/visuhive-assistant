@@ -1,0 +1,5 @@
+node_modules/
+python312/
+src-tauri/target/
+src-tauri/target-alt/
+src-tauri/gen/

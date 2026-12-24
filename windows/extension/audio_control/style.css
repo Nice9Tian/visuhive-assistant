@@ -1,0 +1,51 @@
+/* 分页本身不滚：自由布局里分页高度由宿主给定（.free-layout .widget 的 height + overflow: hidden），
+   标题栏（宿主按钮在这一栏）和状态栏固定，中间的 .audio-body 自己滚；玻璃画在分页的 ::before 上，不跟着走。
+   排版前宿主按内容量初始大小时没有固定高度，.audio-body 按内容撑开，min-height 保持 360。 */
+.audio-panel { min-height: 360px; display: flex; flex-direction: column; gap: 13px; }
+.audio-panel > :not(.audio-body) { flex: none; }
+/* 负外边距 + 等量内边距伸进分页内边距（同宿主 .dlg-body）：左侧留出按钮外阴影、focus 光圈的地方，
+   右侧常驻 8px 滚动条槽贴着分页右内沿，内容左右边缘和标题栏对齐；内容放得下时不出现滚动条 */
+.audio-body {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 13px;
+  overflow: hidden auto; overscroll-behavior: contain; scrollbar-gutter: stable;
+  margin: -4px -16px -4px; padding: 4px 8px 4px 16px;
+}
+.audio-body > * { flex: none; }
+.audio-head { display: flex; align-items: center; gap: 8px; padding-right: 28px; }
+.audio-head > div { flex: 1; min-width: 0; }
+.audio-head h2, .audio-head p { margin: 0; }
+.audio-head p { color: var(--muted); font-size: 12px; }
+.audio-current { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+/* 分组只画一条淡线，不铺底色：宿主按钮的高光层是叠加（plus-lighter）在下面颜色上的，
+   铺了白底的小框里按钮会整体发灰、亮边变明显，和别处的按钮不一样 */
+.audio-current > div, .audio-bluetooth, .audio-preset { padding: 11px; border-radius: 11px; box-shadow: var(--edge); }
+.audio-current span, .audio-bluetooth span, .audio-preset span { display: block; color: var(--muted); font-size: 12px; }
+.audio-current strong, .audio-bluetooth strong, .audio-preset strong { display: block; margin-top: 3px; overflow-wrap: anywhere; }
+.audio-bluetooth { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.audio-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.audio-broadcast { margin: 0; padding: 9px 11px; border-left: 2px solid var(--accent); color: var(--muted); font-size: 12px; line-height: 1.5; }
+.audio-presets { display: grid; gap: 8px; }
+.audio-preset { display: flex; gap: 10px; align-items: center; }
+.audio-preset > div:first-child { flex: 1; min-width: 0; }
+.audio-preset > div:last-child { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+.audio-preset button { min-height: 27px; padding: 3px 9px; font-size: 12px; }
+.audio-status { min-height: 1.4em; margin: auto 0 0; color: var(--muted); font-size: 12px; }
+/* 当前生效的组合：强调色的淡线加左边条，仍不铺底色（理由同上） */
+.audio-preset.is-current { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent), inset 3px 0 0 var(--accent); }
+.audio-preset .audio-preset-tag { display: inline-block; margin: 0 0 0 6px; padding: 0 6px; border-radius: 6px; vertical-align: 1px;
+  color: var(--accent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); font-size: 11px; line-height: 17px; }
+/* 卡片上的切换进度：正在连接用次要文字色，失败用主题的错误色 */
+.audio-preset .audio-preset-note { margin-top: 3px; color: var(--muted); }
+.audio-preset .audio-preset-note[data-state="failed"] { color: var(--error); }
+/* 组合对话框的玻璃、宽度、标题、按钮区都用宿主 dialog.dlg，这里只排表单 */
+.audio-preset-dialog form { display: grid; gap: 12px; }
+.audio-preset-dialog form > h3 { margin: 0; }
+.audio-preset-dialog form > .hint { margin: 0; }
+.audio-preset-dialog form > footer { margin-top: 6px; }
+.audio-preset-dialog label { display: grid; gap: 5px; color: var(--muted); }
+.audio-preset-dialog input, .audio-preset-dialog select { width: 100%; }
+@container (max-width: 380px) {
+  .audio-current { grid-template-columns: 1fr; }
+  .audio-preset { align-items: flex-start; flex-direction: column; }
+  .audio-preset > div:last-child { justify-content: flex-start; }
+}

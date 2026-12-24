@@ -1,0 +1,48 @@
+/* 钉在桌面时宿主去掉玻璃表面（bare），只剩时钟自己的阴影；没钉住时宿主套上玻璃框。 */
+body .clock-panel { position: relative; min-width: 120px; height: 260px; padding: 12px 14px; color: var(--text, #ecebee); container-type: size; }
+.clock-panel .clock-face { height: 100%; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+/* 字号由 ui.js 按控件实际大小算出来写进 --clock-size，让数字撑满控件 */
+.clock-digital { display: flex; align-items: baseline; gap: .12em; white-space: nowrap; text-shadow: var(--text-halo);
+                 font-variant-numeric: tabular-nums; font-size: var(--clock-size, 64px); line-height: 1; }
+/* 时区图标（Fluent Emoji 彩色图片，icons/）：画在秒数底下，和数字差不多高，秒数压在上面。
+   秒数那一格加宽到图标的宽度，图标贴着基线往上长，不另占一块地方 */
+.clock-tail { position: relative; display: inline-block; }
+/* 有图标时这一格就是图标（已裁到实体）：高度 = 数字的实际高度（--clock-cap，ui.js 用字体量出来），底边落在基线；
+   line-height: 0 去掉行高留出的空白，格子的底边就是基线，秒数贴着它压在图标上 */
+.clock-tail.has-icon { line-height: 0; }
+.clock-icon { display: inline-flex; align-items: flex-end; height: var(--clock-cap, .7em); vertical-align: baseline; filter: var(--icon-halo); }
+.clock-icon[hidden] { display: none; }
+.clock-icon img { display: block; height: 100%; width: auto; }
+.clock-tail.has-icon .clock-seconds { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); line-height: 1; color: var(--text); }
+/* 小时钟：图标放在秒数右边，不叠（ui.js 的 fit 按数字大小切换 clock-icon-beside） */
+.clock-icon-beside .clock-tail.has-icon { display: inline-flex; align-items: baseline; gap: .1em; line-height: normal; }
+.clock-icon-beside .clock-tail.has-icon .clock-seconds { position: static; transform: none; order: 0; color: var(--muted, #c9c7cc); }
+.clock-icon-beside .clock-tail.has-icon .clock-icon { order: 1; }
+.clock-time { font: 300 1em/1 "Segoe UI", sans-serif; letter-spacing: -.055em; }
+.clock-seconds { font-size: .3em; color: var(--muted, #c9c7cc); }
+.clock-date { flex: none; margin: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; letter-spacing: .12em; text-shadow: var(--text-halo); }
+.clock-analog { flex: 1; min-height: 0; width: 100%; filter: var(--icon-halo); overflow: visible; }
+.clock-hour, .clock-minute { fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 4; }
+.clock-minute { stroke-width: 2.5; }
+.clock-second { fill: none; stroke: var(--accent, #e7a86a); stroke-width: 1.3; }
+.clock-pivot { fill: var(--accent, #e7a86a); }
+.clock-controls { position: absolute; top: 8px; right: 10px; display: flex; gap: 3px; z-index: 5; opacity: 0; pointer-events: none; transition: opacity 140ms; }
+.clock-panel:hover .clock-controls, .clock-panel:focus-within .clock-controls { opacity: 1; pointer-events: auto; }
+.clock-controls button { width: 30px; min-height: 30px; height: 30px; padding: 5px; display: grid; place-items: center; border-radius: 8px; }
+.clock-remove { font-size: 22px; line-height: 1; }
+.clock-panel button:focus-visible { outline: 2px solid var(--accent, #e7a86a); outline-offset: 2px; }
+.clock-settings { position: absolute; z-index: 6; top: 43px; right: 10px; max-width: calc(100% - 20px); display: flex; gap: 4px; padding: 5px; border-radius: 12px; }
+.clock-settings button { font-size: 14px; white-space: nowrap; padding: 6px 8px; border-radius: 8px; }
+.clock-settings button[aria-pressed="true"] { color: var(--accent, #e7a86a); }
+/* 矮分页：日期藏起来；不是本机时间的时钟留着时区，免得认不出是哪里的时间 */
+@container (height < 120px) { .clock-date:not(.has-zone), .clock-day { display: none; } .clock-date { font-size: 12px; } }
+@media (hover: none) { .clock-controls { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: reduce) { .clock-controls { transition: none; } }
+/* 编辑子窗口：每行一个时钟——名称、时区、样式、删除 */
+.clock-editor-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+.clock-editor-row { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(130px, 1.3fr) minmax(112px, .9fr) max-content max-content; gap: 8px; align-items: center; }
+.clock-editor-row > * { min-width: 0; }
+.clock-editor-icon { display: inline-flex; align-items: center; gap: 4px; color: var(--text); cursor: pointer; }
+.clock-editor-icon-preview { display: inline-flex; width: 22px; height: 22px; }
+.clock-editor-icon-preview img { width: 100%; height: 100%; }
+@media (max-width: 460px) { .clock-editor-row { grid-template-columns: 1fr 1fr; } }

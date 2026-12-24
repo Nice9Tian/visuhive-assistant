@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "webview-semantic",
+  "description": "通用 WebView 子页：只允许回应宿主已发起的一次性、限额语义快照",
+  "webviews": [
+    "webview-*"
+  ],
+  "local": false,
+  "remote": {
+    "urls": [
+      "http://*/*",
+      "https://*/*"
+    ]
+  },
+  "permissions": [
+    "allow-webview-semantic-report"
+  ]
+}

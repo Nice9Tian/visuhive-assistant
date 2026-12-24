@@ -1,0 +1,396 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_MEMORY_CATEGORY,
+  FILES_MANIFEST_KEY,
+  MANIFEST_KEY,
+  MAX_MEMORY_CONTENT_BYTES,
+  MEMORY_ID_RE,
+  MEMORY_MANIFEST_KEY,
+  PLAN_COLUMNS,
+  PLAN_STATUSES,
+  buildAiDeskFilePath,
+  buildAiDeskFileUrl,
+  buildAiDeskItemPath,
+  buildAiDeskItemUrl,
+  buildAiDeskMemoryPath,
+  buildAiDeskMemoryUrl,
+  getAiVisibleManifestItems,
+  getFileGroups,
+  getValidFileManifestItems,
+  getValidManifestItems,
+  getValidMemoryManifestItems,
+  hasValidPlanColumns,
+  isDocPayload,
+  isNotebookKind,
+  isPlanStatus,
+  isTablePayload,
+  isValidMemoryId,
+  normalizeAccess,
+  normalizeDocPayload,
+  normalizeMemoryCategory,
+  normalizeMemoryItemPayload,
+  normalizeMemorySummary,
+  normalizeMemoryTags,
+  normalizeTablePayload,
+  parseAiDeskLocation,
+  parseAiDeskRoute,
+  resolveItemGroupTitle,
+  sortMemoryManifestItems,
+  type MemoryItemPayload,
+  type MemoryManifest,
+  type MemoryManifestItem,
+  type NotebookManifest,
+} from '../src/protocol/index.ts';
+
+test('协议常量与权限/类型归一化与 mcp/notebook-tools.mjs 一致', () => {
+  assert.equal(MANIFEST_KEY, 'notebook.json');
+  assert.deepEqual(PLAN_COLUMNS, ['状态', '任务', '时间', '备注']);
+  assert.deepEqual(PLAN_STATUSES, ['待办', '进行中', '完成', '取消']);
+
+  assert.equal(normalizeAccess(undefined), 'write');
+  assert.equal(normalizeAccess(null), 'write');
+  assert.equal(normalizeAccess(''), 'write');
+  assert.equal(normalizeAccess('write'), 'write');
+  assert.equal(normalizeAccess('read'), 'read');
+  assert.equal(normalizeAccess('secret'), 'secret');
+  assert.equal(normalizeAccess('unknown_mode'), 'read');
+
+  assert.equal(isNotebookKind('sheet'), true);
+  assert.equal(isNotebookKind('plan'), true);
+  assert.equal(isNotebookKind('doc'), true);
+  assert.equal(isNotebookKind('other'), false);
+
+  assert.equal(isPlanStatus('进行中'), true);
+  assert.equal(isPlanStatus('乱填'), false);
+  assert.equal(hasValidPlanColumns(['状态', '任务', '时间', '备注']), true);
+  assert.equal(hasValidPlanColumns(['状态', '任务', '时间']), false);
+  assert.equal(hasValidPlanColumns(['状态', '标题', '时间', '备注']), false);
+});
+
+test('Payload 校验与归一化', () => {
+  assert.equal(isTablePayload({ cols: ['A'], rows: [['1']] }), true);
+  assert.equal(isTablePayload({ cols: ['A'], rows: [[1]] }), false);
+  assert.equal(isDocPayload({ text: '# hi' }), true);
+  assert.equal(isDocPayload({ text: 123 }), false);
+
+  assert.deepEqual(normalizeTablePayload({ cols: ['A', 2], rows: [[1, null]] }), {
+    cols: ['A', '2'],
+    rows: [['1', '']],
+  });
+  assert.deepEqual(normalizeDocPayload({ text: 'hello' }), { text: 'hello' });
+  assert.deepEqual(normalizeDocPayload(null), { text: '' });
+});
+
+test('清单条目与分组过滤：人类可见含 secret，AI 可见排除 secret，deleted 均排除', () => {
+  const manifest: NotebookManifest = {
+    update_time: '2026-12-14 00:00:00',
+    items: [
+      { id: 'plan', kind: 'plan', title: '计划表', group: 'sheet' },
+      { id: 'doc_ro', kind: 'doc', title: '规章', group: 'grp_work', access: 'read' },
+      { id: 'doc_sec', kind: 'doc', title: '密码本', group: 'doc', access: 'secret' },
+      { id: 'doc_del', kind: 'doc', title: '已删文档', group: 'doc', access: 'write' },
+    ],
+    groups: [
+      { id: 'sheet', title: '我的表格', builtin: true },
+      { id: 'doc', title: 'MD', builtin: true },
+      { id: 'grp_work', title: '工作', builtin: false },
+      { id: 'grp_gone', title: '旧组', builtin: false },
+      { id: 'schedule', title: '更多', builtin: true },
+    ],
+    deleted: ['doc_del'],
+    deleted_groups: ['grp_gone'],
+  };
+
+  const humanItems = getValidManifestItems(manifest);
+  assert.deepEqual(humanItems.map((i) => i.id), ['plan', 'doc_ro', 'doc_sec']);
+  assert.equal(humanItems[0]?.access, 'write');
+  assert.equal(humanItems[2]?.access, 'secret');
+
+  const aiItems = getAiVisibleManifestItems(manifest);
+  assert.deepEqual(aiItems.map((i) => i.id), ['plan', 'doc_ro']);
+
+  const groups = getFileGroups(manifest);
+  assert.deepEqual(groups, [
+    { id: 'sheet', title: '我的表格', builtin: true },
+    { id: 'doc', title: 'MD', builtin: true },
+    { id: 'grp_work', title: '工作', builtin: false },
+  ]);
+  assert.equal(resolveItemGroupTitle(manifest, { kind: 'plan', group: 'sheet' }), '我的表格');
+  assert.equal(resolveItemGroupTitle(manifest, { kind: 'doc', group: 'grp_work' }), '工作');
+  assert.equal(resolveItemGroupTitle(manifest, { kind: 'doc', group: 'missing' }), 'MD');
+});
+
+test('深链路径构造与路由解析（兼容 /ai-desk/item/<id> 与 /ai-desk/?item=<id>）', () => {
+  assert.equal(buildAiDeskItemPath('plan'), '/ai-desk/item/plan');
+  assert.equal(buildAiDeskItemPath('学习 计划/2026#Q1'), '/ai-desk/item/%E5%AD%A6%E4%B9%A0%20%E8%AE%A1%E5%88%92%2F2026%23Q1');
+  assert.equal(buildAiDeskItemUrl('plan'), 'https://visuhive.com/ai-desk/item/plan');
+  assert.equal(buildAiDeskItemUrl('plan', 'https://dev.visuhive.com/ai-desk/'), 'https://dev.visuhive.com/ai-desk/item/plan');
+
+  // 规范单条目路径
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/item/plan'), {
+    view: 'item',
+    itemId: 'plan',
+    canonicalPath: '/ai-desk/item/plan',
+    needsNormalize: false,
+  });
+
+  // 带特殊字符与末尾斜杠的单条目路径
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/item/%E5%AD%A6%E4%B9%A0%20%E8%AE%A1%E5%88%92%2F2026/'), {
+    view: 'item',
+    itemId: '学习 计划/2026',
+    canonicalPath: '/ai-desk/item/%E5%AD%A6%E4%B9%A0%20%E8%AE%A1%E5%88%92%2F2026',
+    needsNormalize: true,
+  });
+
+  // 兼容查询参数 ?item=<id>，标记 needsNormalize=true 以便 replaceState
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/', '?item=doc_d9bbdc'), {
+    view: 'item',
+    itemId: 'doc_d9bbdc',
+    canonicalPath: '/ai-desk/item/doc_d9bbdc',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk', '?item=%E4%B8%AD%E6%96%87%20id'), {
+    view: 'item',
+    itemId: '中文 id',
+    canonicalPath: '/ai-desk/item/%E4%B8%AD%E6%96%87%20id',
+    needsNormalize: true,
+  });
+
+  // 列表首页与非法编码回退
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/'), {
+    view: 'list',
+    itemId: null,
+    canonicalPath: '/ai-desk/',
+    needsNormalize: false,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk'), {
+    view: 'list',
+    itemId: null,
+    canonicalPath: '/ai-desk/',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/item/%E0%A4%A'), {
+    view: 'list',
+    itemId: null,
+    canonicalPath: '/ai-desk/',
+    needsNormalize: true,
+  });
+});
+
+test('文件清单常量与 /ai-desk/file/<id>、?file=<id> 深链路由解析', () => {
+  assert.equal(FILES_MANIFEST_KEY, 'files.json');
+  assert.equal(buildAiDeskFilePath('file_0123456789abcdef'), '/ai-desk/file/file_0123456789abcdef');
+  assert.equal(buildAiDeskFilePath('报告 2026/Q1'), '/ai-desk/file/%E6%8A%A5%E5%91%8A%202026%2FQ1');
+  assert.equal(buildAiDeskFileUrl('file_abc123'), 'https://visuhive.com/ai-desk/file/file_abc123');
+  assert.equal(buildAiDeskFileUrl('file_abc123', 'https://dev.visuhive.com'), 'https://dev.visuhive.com/ai-desk/file/file_abc123');
+  assert.equal(buildAiDeskFileUrl('file_abc123', 'https://dev.visuhive.com/ai-desk/'), 'https://dev.visuhive.com/ai-desk/file/file_abc123');
+
+  assert.deepEqual(parseAiDeskLocation('/ai-desk/file/file_0123456789abcdef'), {
+    view: 'file',
+    itemId: null,
+    fileId: 'file_0123456789abcdef',
+    canonicalPath: '/ai-desk/file/file_0123456789abcdef',
+    needsNormalize: false,
+  });
+
+  assert.deepEqual(parseAiDeskLocation('/ai-desk/file/file_abc/'), {
+    view: 'file',
+    itemId: null,
+    fileId: 'file_abc',
+    canonicalPath: '/ai-desk/file/file_abc',
+    needsNormalize: true,
+  });
+
+  assert.deepEqual(parseAiDeskLocation('/ai-desk/', '?file=file_abc123'), {
+    view: 'file',
+    itemId: null,
+    fileId: 'file_abc123',
+    canonicalPath: '/ai-desk/file/file_abc123',
+    needsNormalize: true,
+  });
+
+  assert.deepEqual(parseAiDeskLocation('/ai-desk', '?file=%E4%B8%AD%E6%96%87'), {
+    view: 'file',
+    itemId: null,
+    fileId: '中文',
+    canonicalPath: '/ai-desk/file/%E4%B8%AD%E6%96%87',
+    needsNormalize: true,
+  });
+
+  assert.deepEqual(parseAiDeskLocation('/ai-desk/file/%E0%A4%A'), {
+    view: 'list',
+    itemId: null,
+    canonicalPath: '/ai-desk/',
+    needsNormalize: true,
+  });
+
+  const normalized = getValidFileManifestItems({
+    files: [
+      {
+        id: 'file_001',
+        blobId: 'blob_' + 'a'.repeat(32),
+        title: '汇报 PPT',
+        fileName: 'slides.pptx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        size: 12345,
+        sha256: 'deadbeef',
+        group: '项目',
+        summary: '季度汇报',
+        previewBlobId: 'blob_' + 'b'.repeat(32),
+        createdAt: '2026-12-14T10:00:00.000Z',
+        updatedAt: '2026-12-14T11:00:00.000Z',
+      },
+      // 非法条目会被忽略
+      { id: '', blobId: 'blob_x', title: 'bad', fileName: 'a', mimeType: 'text/plain', size: 1, sha256: '', createdAt: '', updatedAt: '' },
+    ],
+  });
+  assert.equal(normalized.length, 1);
+  assert.equal(normalized[0]?.id, 'file_001');
+  assert.equal(normalized[0]?.previewBlobId, 'blob_' + 'b'.repeat(32));
+});
+
+test('记忆空间常量、校验、归一化、排序与 /ai-desk/memory 路由解析', () => {
+  assert.equal(MEMORY_MANIFEST_KEY, 'memory.json');
+  assert.equal(DEFAULT_MEMORY_CATEGORY, 'general');
+  assert.equal(MAX_MEMORY_CONTENT_BYTES, 256 * 1024);
+
+  assert.equal(MEMORY_ID_RE.test('mem_a1b2c3d4e5f6'), true);
+  assert.equal(isValidMemoryId('mem_ab12_-xy'), true);
+  assert.equal(isValidMemoryId('mem_abc'), false); // 过短
+  assert.equal(isValidMemoryId('doc_123456'), false);
+  assert.equal(isValidMemoryId('notebook.json'), false);
+  assert.equal(isValidMemoryId('mem_../etc'), false);
+  assert.equal(isValidMemoryId('mem_UPPER'), false);
+
+  assert.equal(normalizeMemoryCategory(undefined), 'general');
+  assert.equal(normalizeMemoryCategory('   '), 'general');
+  assert.equal(normalizeMemoryCategory(' preferences '), 'preferences');
+  assert.equal(normalizeMemoryCategory('proj\nect'), 'proj ect');
+
+  assert.deepEqual(normalizeMemoryTags([' React ', 'ts', 'react', '', '  ', 'TS', 'AI']), ['React', 'ts', 'AI']);
+  assert.deepEqual(normalizeMemoryTags('偏好，工作流, 偏好 ,  '), ['偏好', '工作流']);
+  assert.deepEqual(normalizeMemoryTags(null), []);
+
+  assert.equal(normalizeMemorySummary('  第一行\n第二行  '), '第一行 第二行');
+  assert.equal(normalizeMemorySummary(undefined), '');
+
+  const manifest: MemoryManifest = {
+    version: 1,
+    updatedAt: '2026-12-15T00:00:00.000Z',
+    entries: [
+      {
+        id: 'mem_000000000001',
+        title: '普通较新记忆',
+        category: 'project',
+        tags: ['VisuHive', 'visuhive', '架构'],
+        summary: '独立记忆设计\n草稿',
+        pinned: false,
+        createdAt: '2026-12-14T10:00:00.000Z',
+        updatedAt: '2026-12-15T03:00:00.000Z',
+      },
+      {
+        id: 'mem_000000000002',
+        title: '置顶较旧记忆',
+        category: '',
+        tags: ['偏好'],
+        summary: '始终用中文回复',
+        pinned: true,
+        createdAt: '2026-12-10T08:00:00.000Z',
+        updatedAt: '2026-12-12T08:00:00.000Z',
+      },
+      {
+        id: 'mem_000000000003',
+        title: '置顶最新记忆',
+        category: 'profile',
+        tags: ['身份'],
+        summary: '核心画像',
+        pinned: true,
+        createdAt: '2026-12-11T08:00:00.000Z',
+        updatedAt: '2026-12-15T01:00:00.000Z',
+      },
+      {
+        id: 'notebook.json',
+        title: '非法 key',
+        category: 'general',
+        tags: [],
+        summary: '',
+        pinned: false,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ],
+  };
+
+  const valid: MemoryManifestItem[] = getValidMemoryManifestItems(manifest);
+  assert.equal(valid.length, 3);
+  assert.equal(valid[0]?.summary, '独立记忆设计 草稿');
+  assert.deepEqual(valid[0]?.tags, ['VisuHive', '架构']);
+  assert.equal(valid[1]?.category, 'general');
+
+  const sorted = sortMemoryManifestItems(valid);
+  assert.deepEqual(
+    sorted.map((m) => m.id),
+    ['mem_000000000003', 'mem_000000000002', 'mem_000000000001'],
+  );
+
+  const payload: MemoryItemPayload = normalizeMemoryItemPayload(
+    { content: '# 详细说明\n- 偏好简洁回答' },
+    valid[1],
+  );
+  assert.equal(payload.id, 'mem_000000000002');
+  assert.equal(payload.pinned, true);
+  assert.equal(payload.content, '# 详细说明\n- 偏好简洁回答');
+
+  // 路径与深链
+  assert.equal(buildAiDeskMemoryPath(), '/ai-desk/memory');
+  assert.equal(buildAiDeskMemoryPath('mem_abcdef123456'), '/ai-desk/memory/mem_abcdef123456');
+  assert.equal(buildAiDeskMemoryUrl('mem_abcdef123456'), 'https://visuhive.com/ai-desk/memory/mem_abcdef123456');
+  assert.equal(
+    buildAiDeskMemoryUrl('mem_abcdef123456', 'https://dev.visuhive.com/ai-desk/'),
+    'https://dev.visuhive.com/ai-desk/memory/mem_abcdef123456',
+  );
+
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/memory'), {
+    view: 'list',
+    itemId: null,
+    section: 'memory',
+    canonicalPath: '/ai-desk/memory',
+    needsNormalize: false,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/memory/'), {
+    view: 'list',
+    itemId: null,
+    section: 'memory',
+    canonicalPath: '/ai-desk/memory',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/memory/mem_abcdef123456'), {
+    view: 'memory',
+    itemId: null,
+    memoryId: 'mem_abcdef123456',
+    canonicalPath: '/ai-desk/memory/mem_abcdef123456',
+    needsNormalize: false,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/memory/mem_abcdef123456/'), {
+    view: 'memory',
+    itemId: null,
+    memoryId: 'mem_abcdef123456',
+    canonicalPath: '/ai-desk/memory/mem_abcdef123456',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/', '?memory=mem_abcdef123456'), {
+    view: 'memory',
+    itemId: null,
+    memoryId: 'mem_abcdef123456',
+    canonicalPath: '/ai-desk/memory/mem_abcdef123456',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/memory/%E0%A4%A'), {
+    view: 'list',
+    itemId: null,
+    section: 'memory',
+    canonicalPath: '/ai-desk/memory',
+    needsNormalize: true,
+  });
+});

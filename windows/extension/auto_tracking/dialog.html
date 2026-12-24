@@ -1,0 +1,12 @@
+<dialog id="tracking-dialog" class="dlg wide">
+  <h3>自动追踪设置</h3>
+  <p class="hint">只追踪明确勾选的程序窗口。临时框和位置不会保存，退出 WinAuto 后窗口会恢复。</p>
+  <label class="check tracking-auto-add"><input id="tracking-auto-add" type="checkbox"><span>自动添加新出现的可追踪窗口</span></label>
+  <div id="tracking-candidates" class="tracking-candidates"></div>
+  <footer><button data-close>取消</button><button id="tracking-refresh" type="button">刷新</button><button id="tracking-save" class="primary" type="button">保存设置</button></footer>
+</dialog>
+
+<menu id="tracking-menu" class="context-menu" data-host-overlay hidden>
+  <li><button type="button" data-action="untrack">停止追踪</button></li>
+  <li><button type="button" class="danger" data-action="block">加入“不再追踪”</button></li>
+</menu>

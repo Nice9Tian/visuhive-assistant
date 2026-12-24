@@ -1,0 +1,57 @@
+*.xml
+*.iml
+*.pyc
+*.mp3
+*.wav
+*.tmp
+.idea/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.bin
+*.db
+mcp.json
+key.txt
+credentials.json
+language_backup.json
+content.txt
+CodexCLI.inf
+*.csv
+
+# 构建产物
+build/
+windows/build/
+windows/shell/python312/
+# 用户数据的模板要跟踪（上面的 *.csv 会把它挡掉）
+!*.default.csv
+
+# 扩展文件夹里的 json 一律当密钥处理（credentials.json 之类），不进仓库
+windows/extension/**/*.json
+
+# 本地测试用的临时环境和日志
+work/
+windows/chats/
+@AutomationLog.txt
+
+# 动态壁纸渲染器的依赖（打包产物 windows/web/wallpaper/renderer.js 要提交）
+windows/wallpaper/node_modules/
+windows/devserver/node_modules/
+
+# 个人端 MCP 本地联调依赖（线上由部署脚本提供 visuhive-mcp）
+mcp/node_modules/
+
+# 跨端公共层与公网 Web 版构建与依赖产物
+assistant/node_modules/
+assistant/dist/
+web/node_modules/
+web/dist/
+web/app/node_modules/
+web/app/dist/
+web/server/node_modules/
+
+# 验收证据（截图、测试报告）只留本地，不入库
+artifacts/

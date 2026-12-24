@@ -1,0 +1,47 @@
+/* Independent layers leave the host surface, hit regions and geometry intact. */
+.glow-layer { position: absolute; inset: 0; z-index: 2; pointer-events: none; border-radius: inherit; overflow: hidden; contain: paint; }
+.glow-edge { position: absolute; inset: 0; border-radius: inherit; opacity: 0; }
+.glow-edge::before { content: ''; position: absolute; inset: 0; border-radius: inherit; border: 1px solid transparent; }
+.glow-read { background: linear-gradient(105deg, transparent 25%, color-mix(in srgb, var(--activity-read) 4%, transparent) 42%, color-mix(in srgb, var(--activity-read) 16%, transparent) 50%, color-mix(in srgb, var(--activity-read) 4%, transparent) 58%, transparent 75%); background-size: 260% 100%; }
+.glow-read::before { border-color: color-mix(in srgb, var(--activity-read) 50%, transparent); box-shadow: inset 0 0 10px color-mix(in srgb, var(--activity-read) 12%, transparent); }
+.glow-write { background: radial-gradient(ellipse at 50% 100%, color-mix(in srgb, var(--activity-write) 12%, transparent), transparent 65%); }
+.glow-write::before { border-color: color-mix(in srgb, var(--activity-write) 60%, transparent); box-shadow: inset 0 -2px 12px color-mix(in srgb, var(--activity-write) 21%, transparent); }
+.glow-use::before { border-color: color-mix(in srgb, var(--activity-use) 44%, transparent); }
+.glow-layer[data-read="true"] .glow-read { opacity: 1; animation: glow-scan 2.8s linear infinite; }
+.glow-layer[data-write="true"] .glow-write { opacity: 1; animation: glow-breathe 1.7s ease-in-out infinite; }
+.glow-layer[data-use="true"] .glow-use { opacity: 1; }
+.glow-badge { position: absolute; right: 10px; bottom: 7px; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 20px); padding: 2px 7px 2px 3px; border-radius: 20px; background: var(--popover-glass); color: var(--text); font: 11px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif; text-shadow: none; box-shadow: var(--shadow-soft); }
+.glow-avatar { width: 17px; height: 17px; display: grid; place-items: center; flex: none; border-radius: 50%; background: color-mix(in srgb, var(--activity-read) 19%, transparent); color: var(--activity-read); font-size: 9px; font-weight: 600; }
+.glow-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.glow-layer[data-uncertain="true"] .glow-edge { animation: none; background: none; opacity: .4; }
+.glow-layer[data-uncertain="true"] .glow-avatar { background: color-mix(in srgb, var(--warn) 19%, transparent); color: var(--warn); }
+.widget.folded .glow-badge { bottom: 3px; right: 8px; opacity: .9; }
+.glow-layer[data-visible="false"] { display: none; }
+@keyframes glow-scan { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@keyframes glow-breathe { 0%,100% { opacity: .4; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .glow-layer .glow-edge { animation: none !important; } .glow-read { background: none; } .glow-write { background: none; } }
+.glow-dialog { width: min(560px, calc(100vw - 28px)); max-height: calc(100vh - 28px); overflow: auto; padding: 24px; }
+.glow-dialog-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.glow-dialog-head h2 { font-size: 22px; color: var(--text); margin: 0; }
+.glow-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 14px; color: var(--muted); }
+.glow-legend-read { color: var(--activity-read); }
+.glow-legend-write { color: var(--activity-write); }
+.glow-choice { display: flex; align-items: flex-start; gap: 8px; font-size: 14px; margin: 8px 0; overflow-wrap: anywhere; }
+.glow-choice input { margin-top: 4px; flex: none; accent-color: var(--accent); }
+.glow-settings-lists { display: grid; gap: 14px; margin-top: 14px; }
+.glow-settings-lists fieldset { border: 1px solid var(--divider); border-radius: 10px; padding: 8px 14px; max-height: 210px; overflow: auto; overscroll-behavior: contain; }
+.glow-settings-lists legend { font-size: 15px; padding: 0 5px; }
+.glow-note { font-size: 13px; color: var(--muted); }
+.glow-setting-status { font-size: 14px; color: var(--muted); }
+.glow-dialog button:focus-visible, .glow-dialog input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.glow-resource { position: absolute; inset: 0; z-index: 2; border-radius: inherit; pointer-events: none; overflow: hidden; contain: paint; }
+.glow-resource[hidden], .glow-resource-label[hidden] { display: none; }
+.glow-resource::before, .glow-resource::after { content: ''; position: absolute; inset: 0; border: 1px solid transparent; border-radius: inherit; }
+.glow-resource[data-busy="true"]::before { border-color: var(--activity-busy); opacity: calc(.3 + var(--resource-load) * .65); box-shadow: inset 0 0 12px color-mix(in srgb, var(--activity-busy) 17%, transparent); animation: resource-work 2.5s ease-in-out infinite; }
+.glow-resource[data-playing="true"]::after { border-color: var(--activity-audio); box-shadow: inset 0 -3px 9px color-mix(in srgb, var(--activity-audio) 19%, transparent); animation: resource-sound 1.1s ease-in-out infinite; }
+.glow-resource-memory { position: absolute; top: 0; left: 12px; right: 12px; height: 2px; background: var(--activity-memory); opacity: calc(var(--resource-memory) * .65); }
+.glow-resource-label { position: absolute; color: var(--text, #edf5f8); background: var(--popover-glass); border-radius: 8px; padding: 1px 5px; font: 10px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.glow-resource[data-uncertain="true"] .glow-resource-label { color: var(--warn); }
+@keyframes resource-work { 50% { filter: brightness(1.35); } }
+@keyframes resource-sound { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .glow-resource::before, .glow-resource::after { animation: none !important; } }

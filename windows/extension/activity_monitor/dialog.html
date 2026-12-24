@@ -1,0 +1,63 @@
+<dialog id="activity-monitor-dialog" class="dlg wide activity-monitor-dialog" aria-labelledby="activity-monitor-title">
+  <h3 id="activity-monitor-title">活动监控</h3>
+  <div class="dlg-body">
+    <section class="am-card am-status-card" aria-label="当前状态">
+      <div class="am-status-row">
+        <span class="am-badge" data-am-mode>正常模式</span>
+        <span class="am-metric" data-am-streak>连续活跃：0 分钟</span>
+        <span class="am-metric" data-am-today>今日活跃：0 分钟</span>
+      </div>
+      <p class="am-current-app" data-am-current-app>当前前景：暂无记录</p>
+      <p class="am-assistant-meta" data-am-assistant-meta></p>
+    </section>
+
+    <section class="am-card am-controls" aria-label="开关与设置">
+      <div class="am-toggle-list">
+        <label class="am-check">
+          <input type="checkbox" data-am-collection>
+          <span>采集前台窗口活动（游戏模式与离席时自动暂停细分记录）</span>
+        </label>
+        <label class="am-check">
+          <input type="checkbox" data-am-assistant>
+          <span>启用「时间与活动助手」自动检查与温和提醒</span>
+        </label>
+      </div>
+      <div class="am-quick-row">
+        <button type="button" data-am-check-now>立即检查一次</button>
+        <button type="button" data-am-open-chat>打开助手对话</button>
+        <button type="button" data-am-snooze="30">暂缓 30 分钟</button>
+        <button type="button" data-am-snooze="60">暂缓 60 分钟</button>
+      </div>
+    </section>
+
+    <section class="am-card" aria-label="最近 60 分钟应用排行">
+      <div class="am-section-head">
+        <h4>最近 60 分钟应用</h4>
+        <span class="am-muted" data-am-top-total></span>
+      </div>
+      <ul class="am-list" data-am-top-list></ul>
+    </section>
+
+    <section class="am-card" aria-label="今日游戏模式时段">
+      <div class="am-section-head">
+        <h4>今日游戏模式时段</h4>
+        <span class="am-muted" data-am-game-total></span>
+      </div>
+      <ul class="am-list" data-am-game-list></ul>
+    </section>
+
+    <section class="am-card" aria-label="时间助手工作板">
+      <div class="am-section-head">
+        <h4>助手工作板（Board）</h4>
+        <span class="am-muted" data-am-board-time></span>
+      </div>
+      <pre class="am-board-preview" data-am-board>（当前工作板为空）</pre>
+    </section>
+  </div>
+  <p class="am-feedback" data-am-feedback role="status" aria-live="polite"></p>
+  <footer>
+    <button type="button" data-am-refresh>刷新</button>
+    <span class="spacer"></span>
+    <button type="button" data-close autofocus>关闭</button>
+  </footer>
+</dialog>

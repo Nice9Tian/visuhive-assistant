@@ -1,0 +1,13 @@
+{
+  "name": "winauto-shell",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "prepare-python": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-python.ps1",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4"
+  }
+}

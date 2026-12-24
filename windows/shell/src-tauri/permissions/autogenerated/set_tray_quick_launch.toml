@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-tray-quick-launch"
+description = "Enables the set_tray_quick_launch command without any pre-configured scope."
+commands.allow = ["set_tray_quick_launch"]
+
+[[permission]]
+identifier = "deny-set-tray-quick-launch"
+description = "Denies the set_tray_quick_launch command without any pre-configured scope."
+commands.deny = ["set_tray_quick_launch"]

@@ -1,0 +1,20 @@
+.tracking-controls { display: flex; align-items: center; gap: 0; }
+.tracking-controls > button:first-child { border-radius: 12px 0 0 12px; }
+.tracking-controls > button:last-child { min-width: 32px; padding-inline: 8px; border-radius: 0 12px 12px 0; }
+.tracking-controls button.is-active { color: var(--accent); }
+.tracking-candidates { display: grid; gap: 8px; max-height: 52vh; overflow: auto; margin-top: 14px; }
+.tracking-candidate { display: grid; grid-template-columns: 20px minmax(0,1fr) auto; gap: 9px; align-items: center;
+  padding: 7px 9px; border-radius: 10px; box-shadow: var(--edge); }
+.tracking-candidate-main { min-width: 0; }
+.tracking-candidate-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tracking-candidate-meta { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tracking-candidate.is-blocked { opacity: .55; }
+.tracking-frame { position: absolute; z-index: 18; box-sizing: border-box; border: 2px solid color-mix(in srgb, var(--warn) 82%, transparent);
+  border-radius: 10px; background: color-mix(in srgb, var(--warn) 11%, transparent); box-shadow: 0 0 16px color-mix(in srgb, var(--warn) 24%, transparent); pointer-events: none; }
+.tracking-head { position: absolute; left: -2px; right: -2px; bottom: 100%; height: 30px; display: flex; align-items: center; gap: 6px;
+  padding: 0 5px 0 10px; border: 2px solid color-mix(in srgb, var(--warn) 82%, transparent); border-bottom: 0; border-radius: 10px 10px 0 0;
+  background: color-mix(in srgb, var(--warn) 20%, var(--popover)); pointer-events: auto; }
+.tracking-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.tracking-head button { width: 24px; height: 24px; min-height: 0; padding: 0; border-radius: 50%; box-shadow: none !important; }
+.tracking-frame.is-folded { height: 0 !important; border-bottom: 0; }
+.tracking-frame.is-folded .tracking-head { border-bottom: 2px solid color-mix(in srgb, var(--warn) 82%, transparent); border-radius: 10px; }

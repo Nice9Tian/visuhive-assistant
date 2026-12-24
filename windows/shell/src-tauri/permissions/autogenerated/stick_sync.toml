@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stick-sync"
+description = "Enables the stick_sync command without any pre-configured scope."
+commands.allow = ["stick_sync"]
+
+[[permission]]
+identifier = "deny-stick-sync"
+description = "Denies the stick_sync command without any pre-configured scope."
+commands.deny = ["stick_sync"]
