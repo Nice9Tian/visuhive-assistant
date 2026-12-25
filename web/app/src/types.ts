@@ -29,6 +29,8 @@ export interface ManifestItemSummary {
   group: string;
   groupTitle: string;
   access: NotebookAccess;
+  archived?: boolean;
+  archivedAt?: string | null;
   version: number;
   updatedAt: number | string | null;
   writer: WriterInfo | string | null;
@@ -63,6 +65,24 @@ export interface ItemResponse {
   ok: true;
   head: number;
   item: LoadedItem;
+}
+
+export interface PatchItemMetaResponse {
+  ok: true;
+  head: number;
+  updateTime: string | null;
+  groups: NotebookGroup[];
+  items: ManifestItemSummary[];
+  item: ManifestItemSummary;
+}
+
+export interface CreateGroupResponse {
+  ok: true;
+  head: number;
+  updateTime: string | null;
+  groups: NotebookGroup[];
+  items: ManifestItemSummary[];
+  group: NotebookGroup;
 }
 
 export interface FilesResponse {

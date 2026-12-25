@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   PLAN_COLUMNS,
   type DocPayload,
+  type NotebookGroup,
   type NotebookKind,
   type TablePayload,
 } from '@visuhive/assistant';
@@ -12,12 +13,14 @@ import { TableViewer } from './TableViewer.tsx';
 
 interface ItemViewProps {
   item: LoadedItem | null;
+  groups: NotebookGroup[];
   requestedItemId: string | null;
   loading: boolean;
   loadError: string | null;
   isEditing: boolean;
   draftText: string;
   saving: boolean;
+  metaBusy: boolean;
   editError: string | null;
   conflictInfo: { currentVersion?: number; message: string } | null;
   statusMessage: string | null;
@@ -28,6 +31,10 @@ interface ItemViewProps {
   onSaveAndView: () => void;
   onChangeDraft: (text: string) => void;
   onDiscardAndReloadLatest: () => void;
+  onPatchItemMeta: (
+    id: string,
+    patch: { archived?: boolean; group?: string; title?: string },
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 const KIND_LABELS: Record<NotebookKind, string> = {
@@ -48,12 +55,14 @@ function getEditorHelperText(kind: NotebookKind): string {
 
 export function ItemView({
   item,
+  groups,
   requestedItemId,
   loading,
   loadError,
   isEditing,
   draftText,
   saving,
+  metaBusy,
   editError,
   conflictInfo,
   statusMessage,
@@ -64,8 +73,49 @@ export function ItemView({
   onSaveAndView,
   onChangeDraft,
   onDiscardAndReloadLatest,
+  onPatchItemMeta,
 }: ItemViewProps) {
   const [copiedDraft, setCopiedDraft] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editGroup, setEditGroup] = useState('');
+  const [metaError, setMetaError] = useState<string | null>(null);
+
+  const openManage = () => {
+    if (!item) return;
+    setEditTitle(item.title || item.id);
+    setEditGroup(item.group);
+    setMetaError(null);
+    setManageOpen(true);
+  };
+
+  const handleSaveMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!item) return;
+    const cleanTitle = editTitle.trim();
+    if (!cleanTitle) {
+      setMetaError('标题不能为空。');
+      return;
+    }
+    const patch: { title?: string; group?: string } = {};
+    if (cleanTitle !== item.title) patch.title = cleanTitle;
+    if (editGroup && editGroup !== item.group) patch.group = editGroup;
+    if (patch.title === undefined && patch.group === undefined) {
+      setManageOpen(false);
+      return;
+    }
+    setMetaError(null);
+    const res = await onPatchItemMeta(item.id, patch);
+    if (res.ok) setManageOpen(false);
+    else setMetaError(res.error);
+  };
+
+  const handleToggleArchive = async () => {
+    if (!item) return;
+    setMetaError(null);
+    const res = await onPatchItemMeta(item.id, { archived: !item.archived });
+    if (!res.ok) setMetaError(res.error);
+  };
 
   const handleCopyDraft = async () => {
     try {
@@ -243,6 +293,7 @@ export function ItemView({
                 <span className={`kind-badge kind-badge--${item.kind}`}>
                   {KIND_LABELS[item.kind]}
                 </span>
+                {item.archived && <span className="archive-tag">已归档</span>}
                 <span className="meta-chip">{item.groupTitle}</span>
                 {item.access === 'read' && (
                   <span className="access-tag access-tag--read">AI 只读</span>
@@ -252,12 +303,96 @@ export function ItemView({
                 )}
                 {writerStr && <span className="meta-text">最后修改：{writerStr}</span>}
                 {timeStr && <span className="meta-text">{timeStr}</span>}
+                <div className="item-meta-actions">
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--xs"
+                    onClick={openManage}
+                    disabled={metaBusy}
+                  >
+                    重命名 / 分组
+                  </button>
+                  {item.id !== 'plan' && item.kind !== 'plan' && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--xs"
+                      onClick={() => void handleToggleArchive()}
+                      disabled={metaBusy}
+                    >
+                      {item.archived ? '恢复' : '归档'}
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {metaError && !manageOpen && (
+                <div className="alert-banner alert-banner--error" role="alert">
+                  <span>{metaError}</span>
+                </div>
+              )}
 
               {item.kind === 'doc' ? (
                 <MarkdownViewer payload={item.payload as DocPayload} />
               ) : (
                 <TableViewer kind={item.kind} payload={item.payload as TablePayload} />
+              )}
+
+              {manageOpen && (
+                <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="item-meta-dialog-title">
+                  <form className="modal-card" onSubmit={(e) => void handleSaveMeta(e)}>
+                    <h2 id="item-meta-dialog-title" className="modal-card__title">重命名与移动分组</h2>
+                    <label className="modal-field">
+                      <span className="modal-field__label">标题</span>
+                      <input
+                        id="item-meta-title-input"
+                        type="text"
+                        className="modal-input"
+                        value={editTitle}
+                        onChange={(e) => {
+                          setEditTitle(e.target.value);
+                          setMetaError(null);
+                        }}
+                        maxLength={40}
+                      />
+                    </label>
+                    <label className="modal-field">
+                      <span className="modal-field__label">所属分组</span>
+                      <select
+                        id="item-meta-group-select"
+                        className="modal-input"
+                        value={editGroup}
+                        onChange={(e) => {
+                          setEditGroup(e.target.value);
+                          setMetaError(null);
+                        }}
+                      >
+                        {groups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.title}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {metaError && (
+                      <div className="alert-banner alert-banner--error" role="alert">
+                        <span>{metaError}</span>
+                      </div>
+                    )}
+                    <div className="modal-card__actions">
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--compact"
+                        onClick={() => setManageOpen(false)}
+                        disabled={metaBusy}
+                      >
+                        取消
+                      </button>
+                      <button type="submit" className="btn btn--primary btn--compact" disabled={metaBusy}>
+                        {metaBusy ? '保存中…' : '保存'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
               )}
             </div>
           )

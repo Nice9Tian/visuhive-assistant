@@ -33,7 +33,7 @@ import re
 import shutil
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import events
@@ -70,6 +70,26 @@ def _with_access(entry: dict, access) -> dict:
     access = normalize_access(access)
     if access != "write":
         entry["access"] = access
+    return entry
+
+
+def is_plan_item(item) -> bool:
+    """内置核心单例计划表（id == 'plan' 或 kind == 'plan'）禁止归档。"""
+    return bool(item) and (str(item.get("id") or "") == "plan" or item.get("kind") == "plan")
+
+
+def is_archived(item) -> bool:
+    """判断清单项是否处于归档状态（内置计划表始终视为未归档）。"""
+    return bool(item) and item.get("archived") is True and not is_plan_item(item)
+
+
+def _with_archived(entry: dict, archived, archived_at=None) -> dict:
+    """清单项只在已归档（且非 plan）时写入 archived / archived_at，未归档时不写冗余键。"""
+    if archived is True and not is_plan_item(entry):
+        entry["archived"] = True
+        stamp = str(archived_at or "").strip()
+        if stamp:
+            entry["archived_at"] = stamp
     return entry
 DEFAULT_ITEMS = [{"id": "table", "kind": "sheet", "title": "表格"},
                  {"id": "plan", "kind": "plan", "title": "计划表格"},
@@ -123,16 +143,25 @@ def keep_backup(path):
 
 
 def current_update_time():
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def parse_update_time(value):
+    """解析清单/表格更新时间，兼容带 Z、带 ±HH:MM 偏移量及历史无时区本地字符串，统一返回 UTC aware datetime。"""
     if not value:
         return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(str(value).strip())
+        dt = datetime.fromisoformat(text)
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.astimezone(timezone.utc)
 
 
 def is_newer_time(left, right):
@@ -683,12 +712,12 @@ class Notebook:
                 grp = str(i.get("group") or "").strip()
                 if grp not in valid_groups:
                     grp = default_group_for_kind(kind)
-                normalized_items.append(_with_access({
+                normalized_items.append(_with_archived(_with_access({
                     "id": str(i["id"]),
                     "kind": kind,
                     "title": str(i.get("title") or i["id"])[:40],
                     "group": grp,
-                }, i.get("access")))
+                }, i.get("access")), i.get("archived"), i.get("archived_at")))
             self.items = normalized_items
             self.deleted = deleted
 
@@ -881,6 +910,42 @@ class Notebook:
                 raise UserError(f"没有这一项：{iid}")
             item.pop("access", None)
             _with_access(item, access)
+            result = dict(item)
+        self.save()
+        cloud.mark_dirty(MANIFEST)
+        return result
+
+    def archive_item(self, iid):
+        """归档一项文档或普通表格（保留原分组与底层文件/历史版本，不写入 deleted；内置 plan 禁止归档）。"""
+        iid = str(iid or "").strip()
+        with self.lock:
+            item = next((i for i in self.items if i["id"] == iid), None)
+            if item is None:
+                raise UserError(f"没有这一项：{iid}")
+            if is_plan_item(item):
+                raise UserError("内置计划表格（plan）不能归档")
+            if is_archived(item):
+                return dict(item)
+            item["archived"] = True
+            item["archived_at"] = current_update_time()
+            result = dict(item)
+        self.save()
+        cloud.mark_dirty(MANIFEST)
+        return result
+
+    def unarchive_item(self, iid):
+        """取消归档并无损恢复至原分组（若原自定义分组已被删除，回退到对应类型默认分组）。"""
+        iid = str(iid or "").strip()
+        with self.lock:
+            item = next((i for i in self.items if i["id"] == iid), None)
+            if item is None:
+                raise UserError(f"没有这一项：{iid}")
+            if item.get("group") not in self._file_group_ids():
+                item["group"] = default_group_for_kind(item["kind"])
+            if not is_archived(item):
+                return dict(item)
+            item.pop("archived", None)
+            item.pop("archived_at", None)
             result = dict(item)
         self.save()
         cloud.mark_dirty(MANIFEST)
@@ -1106,9 +1171,13 @@ def merge_manifests(local: dict, remote: dict) -> dict:
         group = str(pick.get("group") or (other or {}).get("group") or "").strip()
         if group not in valid_groups:
             group = default_group_for_kind(pick["kind"])
-        # 属性和名字一样取较新的一边
-        items.append(_with_access({"id": iid, "kind": pick["kind"], "title": str(pick.get("title") or iid)[:40], "group": group},
-                                  pick.get("access")))
+        # 属性、归档状态和名字一样取较新的一边（未归档时不写冗余 archived=False）
+        items.append(_with_archived(
+            _with_access({"id": iid, "kind": pick["kind"], "title": str(pick.get("title") or iid)[:40], "group": group},
+                         pick.get("access")),
+            pick.get("archived"),
+            pick.get("archived_at"),
+        ))
     return {"update_time": current_update_time(), "items": items, "groups": groups,
             "deleted": deleted, "deleted_groups": deleted_groups}
 
@@ -1132,9 +1201,14 @@ def item_title(iid):
 SECRET_VIEW_TITLE = "一项保密内容"
 
 
-def ai_visible_items():
-    """大模型看得到的清单项：去掉保密的。"""
-    return [i for i in notebook.public()["items"] if normalize_access(i.get("access")) != "secret"]
+def ai_visible_items(include_archived=False, archived_only=False):
+    """大模型看得到的清单项：始终去掉保密的；默认排除已归档项，可按需包含或仅列归档项。"""
+    visible = [i for i in notebook.public()["items"] if normalize_access(i.get("access")) != "secret"]
+    if archived_only:
+        return [i for i in visible if is_archived(i)]
+    if include_archived:
+        return visible
+    return [i for i in visible if not is_archived(i)]
 
 
 def _ai_item(iid, kinds, noun, write=False):
@@ -1158,8 +1232,8 @@ def ai_doc(iid, write=False) -> Doc:
 
 
 def ai_table():
-    """给讲述用的默认「表格」：标了保密就不交给大模型（当作没有表格数据）。"""
-    if table is None or notebook.access(table.name) == "secret":
+    """给讲述用的默认「表格」：标了保密或已归档就不交给大模型（当作没有表格数据）。"""
+    if table is None or notebook.access(table.name) == "secret" or is_archived(notebook.item(table.name)):
         return None
     return table
 
@@ -1193,9 +1267,9 @@ def notebook_views():
 
 
 def _view(view_id, ai=False):
-    """ai=True：大模型在找分页，保密的项当作没有。"""
+    """ai=True：大模型在找分页，保密的项当作没有（允许按明确 id 访问非保密已归档项）。"""
     view_id = str(view_id or "").strip()
-    items = ai_visible_items() if ai else notebook.public()["items"]
+    items = ai_visible_items(include_archived=True) if ai else notebook.public()["items"]
     item = next((item for item in items if item["id"] == view_id), None)
     item = item or SPECIAL_VIEWS.get(view_id)
     if item is None:
@@ -1426,6 +1500,16 @@ def notebook_set_access(id="", access="write"):
     return notebook.set_access(str(id), access)
 
 
+def notebook_archive(id=""):
+    """侧边栏右键「归档」：将普通表格或文档移入归档箱（保留原分组，plan 不可归档）。"""
+    return notebook.archive_item(str(id))
+
+
+def notebook_unarchive(id=""):
+    """侧边栏右键「取消归档（恢复至原分组）」。"""
+    return notebook.unarchive_item(str(id))
+
+
 def table_get(sheet="table"):
     return _sheet(sheet).snapshot()
 
@@ -1546,21 +1630,26 @@ def sheet_markdown(sheet, numbered=True):
     return "\n".join(lines)
 
 
-def items_summary():
-    """一行一项：id、类型、名字、所在分组。给 AI 的系统提示和 notebook_list 用：保密的不列，只读的标出来。"""
+def items_summary(include_archived=False, archived_only=False):
+    """一行一项：id、类型、名字、所在分组。给 AI 的系统提示和 notebook_list 用：保密的不列，默认排除已归档项，只读的标出来。"""
     public = notebook.public()
     group_titles = {g["id"]: g["title"] for g in public["groups"]}
+    archived_count = len(ai_visible_items(archived_only=True))
     lines = []
-    for i in ai_visible_items():
+    for i in ai_visible_items(include_archived=include_archived, archived_only=archived_only):
         extra = f"，第一列状态可选：{'、'.join(PLAN_STATUSES)}" if i["kind"] == "plan" else ""
         readonly = "，只读：能读不能改" if normalize_access(i.get("access")) == "read" else ""
+        arch_tag = "，[已归档]" if is_archived(i) else ""
         group = group_titles.get(i.get("group"), i.get("group") or "")
-        lines.append(f"- {i['id']}（{KINDS[i['kind']]}，分组「{group}」{readonly}）：{i['title']}{extra}")
-    more = group_titles.get("schedule", BUILTIN_GROUP_TITLES["schedule"])
-    lines.append(f"- schedule（Agent 管理页，在「{more}」里）：Agent 的计划")
-    lines.append(f"- agent-memory（Agent 管理页，在「{more}」里）：Agent 记忆")
-    lines.append(f"- authorized-folders（Agent 管理页，在「{more}」里）：授权文件夹")
-    return "\n".join(lines) or "（记事本是空的）"
+        lines.append(f"- {i['id']}（{KINDS[i['kind']]}，分组「{group}」{arch_tag}{readonly}）：{i['title']}{extra}")
+    if not archived_only:
+        more = group_titles.get("schedule", BUILTIN_GROUP_TITLES["schedule"])
+        lines.append(f"- schedule（Agent 管理页，在「{more}」里）：Agent 的计划")
+        lines.append(f"- agent-memory（Agent 管理页，在「{more}」里）：Agent 记忆")
+        lines.append(f"- authorized-folders（Agent 管理页，在「{more}」里）：授权文件夹")
+        if not include_archived and archived_count > 0:
+            lines.append(f"- （另有 {archived_count} 项在归档箱中，传 include_archived=true 或 archived_only=true 可查看）")
+    return "\n".join(lines) or ("（归档箱是空的）" if archived_only else "（记事本是空的）")
 
 
 def group_ref(ref):
@@ -1641,10 +1730,13 @@ def _register_tools():
                 "items": [_with_access({"id": i["id"], "kind": i["kind"], "title": i["title"]}, i.get("access"))
                           for i in ai_visible_items()]}
 
-    @mcp.tool("notebook_list", "列出 AI 记事本里有哪些表、文档和 Agent 管理分页（id、类型、名字）", access="read", targets=["panel:table"],
+    @mcp.tool("notebook_list", "列出 AI 记事本里有哪些表、文档和 Agent 管理分页（id、类型、名字）；默认排除已归档项",
+              {"include_archived": {"type": "boolean", "description": "可选：是否包含已归档条目（默认 false）"},
+               "archived_only": {"type": "boolean", "description": "可选：是否仅列出归档箱中的条目（默认 false）"}},
+              access="read", targets=["panel:table"],
               component="Notebook", method="list", describe="列出记事本里的表和文档")
-    def notebook_list():
-        return items_summary()
+    def notebook_list(include_archived=False, archived_only=False):
+        return items_summary(include_archived=bool(include_archived), archived_only=bool(archived_only))
 
     @mcp.tool("notebook_show", "切换用户当前看到的 AI 记事本分页，可选滚动到指定行（文档第 N 行或表格第 N 行置顶显示）；先用 notebook_list 获取可用 id。",
               {"id": {"type": "string", "description": "表、文档或 Agent 管理分页的 id"},
@@ -1746,6 +1838,22 @@ def _register_tools():
         _ai_item(id, tuple(KINDS), "一项", write=True)
         item = notebook.move_item(id, group_ref(group))
         return f"已把「{item['title']}」移到分组「{notebook.group_title(item['group'])}」"
+
+    @mcp.tool("notebook_archive", "将一张普通表格或一篇文档移入归档箱（保留原分组与历史版本；计划表格 plan 禁止归档）",
+              {"id": {"type": "string", "description": "表或文档的 id（notebook_list 能看到）"}},
+              ["id"], access="write", targets=["panel:table"])
+    def tool_notebook_archive(id):
+        _ai_item(id, tuple(KINDS), "一项", write=True)
+        item = notebook.archive_item(id)
+        return f"已归档「{item['title']}」（id={item['id']}，原分组「{notebook.group_title(item['group'])}」）"
+
+    @mcp.tool("notebook_unarchive", "将归档箱里的表或文档取消归档，恢复到原分组",
+              {"id": {"type": "string", "description": "已归档条目的 id（notebook_list(archived_only=true) 能看到）"}},
+              ["id"], access="write", targets=["panel:table"])
+    def tool_notebook_unarchive(id):
+        _ai_item(id, tuple(KINDS), "一项", write=True)
+        item = notebook.unarchive_item(id)
+        return f"已取消归档「{item['title']}」（id={item['id']}，恢复至分组「{notebook.group_title(item['group'])}」）"
 
     @mcp.tool("table_read", "读出一张表（Markdown 表格，带行号）", {"sheet": sheet_param}, ["sheet"], access="read", targets=["panel:table"],
               component="Notebook", method="read_table", describe="读出表「{sheet}」")

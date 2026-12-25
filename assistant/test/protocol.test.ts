@@ -9,6 +9,7 @@ import {
   MEMORY_MANIFEST_KEY,
   PLAN_COLUMNS,
   PLAN_STATUSES,
+  advanceManifestUpdateTime,
   buildAiDeskFilePath,
   buildAiDeskFileUrl,
   buildAiDeskItemPath,
@@ -22,7 +23,9 @@ import {
   getValidMemoryManifestItems,
   hasValidPlanColumns,
   isDocPayload,
+  isItemArchived,
   isNotebookKind,
+  isPlanItem,
   isPlanStatus,
   isTablePayload,
   isValidMemoryId,
@@ -35,6 +38,7 @@ import {
   normalizeTablePayload,
   parseAiDeskLocation,
   parseAiDeskRoute,
+  parseUpdateTimeMs,
   resolveItemGroupTitle,
   sortMemoryManifestItems,
   type MemoryItemPayload,
@@ -393,4 +397,63 @@ test('记忆空间常量、校验、归一化、排序与 /ai-desk/memory 路由
     canonicalPath: '/ai-desk/memory',
     needsNormalize: true,
   });
+});
+
+test('归档字段归一化（archived / archived_at）、plan 防归档与 update_time 单调推进', () => {
+  const manifest: NotebookManifest = {
+    update_time: '2026-12-26T01:00:00Z',
+    items: [
+      { id: 'plan', kind: 'plan', title: '计划表', group: 'sheet', archived: true, archived_at: '2026-12-26T01:00:00Z' },
+      { id: 'doc_old', kind: 'doc', title: '旧文档', group: 'grp_work', archived: true, archived_at: '2026-12-25T10:00:00Z' },
+      { id: 'doc_active', kind: 'doc', title: '活跃文档', group: 'doc', archived: false },
+    ],
+    groups: [
+      { id: 'sheet', title: '表格', builtin: true },
+      { id: 'doc', title: 'MD', builtin: true },
+      { id: 'grp_work', title: '工作', builtin: false },
+    ],
+  };
+
+  const valid = getValidManifestItems(manifest);
+  const byId = new Map(valid.map((i) => [i.id, i]));
+  const planItem = byId.get('plan');
+  const oldDoc = byId.get('doc_old');
+  const activeDoc = byId.get('doc_active');
+  assert.ok(planItem);
+  assert.ok(oldDoc);
+  assert.ok(activeDoc);
+
+  assert.equal(isPlanItem(planItem), true);
+  assert.equal(isItemArchived(planItem), false);
+  assert.equal(planItem.archived, undefined);
+  assert.equal(planItem.archived_at, undefined);
+
+  assert.equal(isItemArchived(oldDoc), true);
+  assert.equal(oldDoc.archived, true);
+  assert.equal(oldDoc.archived_at, '2026-12-25T10:00:00Z');
+  assert.equal(oldDoc.group, 'grp_work');
+
+  assert.equal(isItemArchived(activeDoc), false);
+  assert.equal('archived' in activeDoc, false);
+
+  // update_time 解析与严格单调推进
+  assert.ok(Number.isFinite(parseUpdateTimeMs('2026-12-26 08:30:00')));
+  assert.ok(Number.isFinite(parseUpdateTimeMs('2026-12-26T08:30:00.123Z')));
+  assert.ok(Number.isFinite(parseUpdateTimeMs('2026-12-26T16:30:00+08:00')));
+  assert.equal(Number.isNaN(parseUpdateTimeMs('')), true);
+
+  const nowMs = Date.parse('2026-12-26T01:00:00.000Z');
+  assert.equal(
+    advanceManifestUpdateTime('2026-12-26T00:00:00.000Z', nowMs),
+    '2026-12-26T01:00:00.000Z',
+  );
+  // 若原时间 >= nowMs，严格推进 +1000ms
+  assert.equal(
+    advanceManifestUpdateTime('2026-12-26T01:00:00.000Z', nowMs),
+    '2026-12-26T01:00:01.000Z',
+  );
+  assert.equal(
+    advanceManifestUpdateTime('2099-01-01T00:00:00.000Z', nowMs),
+    '2099-01-01T00:00:01.000Z',
+  );
 });

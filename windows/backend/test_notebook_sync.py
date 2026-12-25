@@ -188,6 +188,77 @@ class MergeManifestTests(unittest.TestCase):
         self.assertEqual(merged["items"][0]["group"], "sheet")
         self.assertNotIn("group_x", [g["id"] for g in merged["groups"]])
 
+    def test_parse_update_time_handles_naive_and_utc_z_without_type_error(self):
+        table = extensions.module("table")
+        # 历史无时区本地字符串 vs 带 Z / 带 .123Z / 带 ±HH:MM 偏移量比较绝不抛 TypeError
+        dt_naive = table.parse_update_time("2026-12-26T00:00:00")
+        dt_z = table.parse_update_time("2026-12-26T00:00:01.123Z")
+        dt_offset = table.parse_update_time("2026-12-26T09:00:02+09:00")
+        self.assertIsNotNone(dt_naive)
+        self.assertIsNotNone(dt_z)
+        self.assertIsNotNone(dt_offset)
+        self.assertIsNotNone(dt_naive.tzinfo)
+        self.assertIsNotNone(dt_z.tzinfo)
+        self.assertIsNotNone(dt_offset.tzinfo)
+        self.assertTrue(table.is_newer_time("2026-12-26T09:00:02+09:00", "2026-12-26T00:00:01.123Z"))
+        self.assertFalse(table.is_newer_time("2026-12-26T09:00:00+09:00", "2026-12-26T00:00:01Z"))
+        # 比较 naive 与 Z 同样安全无异常
+        _ = table.is_newer_time("2026-12-26T01:00:00", "2026-12-26T01:00:00.000Z")
+        # current_update_time() 必须带时区偏移
+        now_stamp = table.current_update_time()
+        self.assertRegex(now_stamp, r"(Z|[+-]\d{2}:\d{2})$")
+
+    def test_merge_manifests_syncs_archived_bidirectionally_across_timezones(self):
+        # 场景 1：远端（带 Z UTC，较新）将文档归档，本机（无时区旧格式，较旧）未归档 -> 合并结果保留归档与原分组，不进 deleted
+        local_old = {
+            "update_time": "2026-01-01T00:00:00",
+            "items": [{"id": "doc_1", "kind": "doc", "title": "周报", "group": "group_w"}],
+            "groups": [{"id": "group_w", "title": "工作", "builtin": False}],
+            "deleted": [],
+        }
+        remote_archived = {
+            "update_time": "2026-12-26T01:30:00.500Z",
+            "items": [{
+                "id": "doc_1",
+                "kind": "doc",
+                "title": "周报",
+                "group": "group_w",
+                "archived": True,
+                "archived_at": "2026-12-26T01:30:00.500Z",
+            }],
+            "groups": [{"id": "group_w", "title": "工作", "builtin": False}],
+            "deleted": [],
+        }
+        merged1 = self.merge(local_old, remote_archived)
+        self.assertEqual(merged1["deleted"], [])
+        item1 = merged1["items"][0]
+        self.assertEqual(item1["archived"], True)
+        self.assertEqual(item1["archived_at"], "2026-12-26T01:30:00.500Z")
+        self.assertEqual(item1["group"], "group_w")
+
+        # 场景 2：本机（较新）取消归档，远端（较旧）仍为归档 -> 合并结果移除 archived/archived_at 且不写冗余 False
+        local_restored = {
+            "update_time": "2026-12-26T02:00:00+00:00",
+            "items": [{"id": "doc_1", "kind": "doc", "title": "周报", "group": "group_w"}],
+            "groups": [{"id": "group_w", "title": "工作", "builtin": False}],
+            "deleted": [],
+        }
+        merged2 = self.merge(local_restored, remote_archived)
+        item2 = merged2["items"][0]
+        self.assertNotIn("archived", item2)
+        self.assertNotIn("archived_at", item2)
+        self.assertEqual(item2["group"], "group_w")
+
+        # 场景 3：plan 即使清单里混入 archived=True，合并后也不允许归档
+        bad_plan = {
+            "update_time": "2026-12-26T03:00:00Z",
+            "items": [{"id": "plan", "kind": "plan", "title": "计划表格", "group": "sheet", "archived": True}],
+            "groups": [],
+        }
+        merged3 = self.merge(local_old, bad_plan)
+        plan_item = next(i for i in merged3["items"] if i["id"] == "plan")
+        self.assertNotIn("archived", plan_item)
+
 
 if __name__ == "__main__":
     unittest.main()

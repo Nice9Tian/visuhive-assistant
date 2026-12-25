@@ -330,3 +330,175 @@ test('visuhive_batch_write：特殊字符 id 与 AIDESK_PUBLIC_BASE 自定义深
     else process.env.AIDESK_PUBLIC_BASE = prevBase;
   }
 });
+
+test('visuhive_batch_write 元数据 5 新 op：group_create + doc_create / item_move_group / item_rename / item_archive / item_unarchive 同批联动与 update_time 单调推进', async () => {
+  // 设一个未来时间验证严格单调推进（+1000ms）
+  const initM = w.vault.read('notebook.json');
+  initM.update_time = '2099-05-01T10:00:00.000Z';
+  w.vault.seed('notebook.json', initM);
+
+  const r = await w.call('visuhive_batch_write', {
+    operations: [
+      { op: 'group_create', title: '历史归档专题' },
+      { op: 'doc_create', title: '专题总览', content: '# 专题总览', group: '历史归档专题', ref_id: 'topic_doc' },
+      { op: 'item_move_group', id: 'doc_d9bbdc', group: '历史归档专题' },
+      { op: 'item_rename', id: 'doc_d9bbdc', new_title: '自动化工具-已归档整理' },
+      { op: 'item_archive', id: 'doc_d9bbdc' },
+    ],
+  });
+
+  assert.equal(r.isError, false, r.text);
+  assert.equal(r.structuredContent.total, 5);
+  const newGroupId = r.structuredContent.results[0].data.id;
+  const newDocId = r.structuredContent.results[1].data.id;
+  assert.match(newGroupId, /^group_[0-9a-f]{6}$/);
+  assert.equal(r.structuredContent.results[2].data.url, 'https://visuhive.com/ai-desk/item/doc_d9bbdc');
+  assert.equal(r.structuredContent.results[3].data.url, 'https://visuhive.com/ai-desk/item/doc_d9bbdc');
+  assert.equal(r.structuredContent.results[4].data.url, 'https://visuhive.com/ai-desk/item/doc_d9bbdc');
+
+  const m = w.vault.read('notebook.json');
+  assert.equal(m.update_time, '2099-05-01T10:00:01.000Z', '原 update_time >= Date.now() 时必须严格推进 +1000ms');
+  assert.ok(m.groups.some((g) => g.id === newGroupId && g.title === '历史归档专题'));
+  const created = m.items.find((i) => i.id === newDocId);
+  assert.equal(created.group, newGroupId);
+
+  const archived = m.items.find((i) => i.id === 'doc_d9bbdc');
+  assert.equal(archived.title, '自动化工具-已归档整理');
+  assert.equal(archived.group, newGroupId, '归档必须保留原分组');
+  assert.equal(archived.archived, true);
+  assert.ok(typeof archived.archived_at === 'string' && archived.archived_at.length > 0);
+  assert.ok(!(m.deleted || []).includes('doc_d9bbdc'), '归档绝不能写入 deleted');
+  assert.ok(w.vault.read('doc_d9bbdc').text.includes('公式渲染'), '底层文档密文必须 100% 保留');
+
+  // 幂等归档 + 取消归档恢复原分组
+  const r2 = await w.call('visuhive_batch_write', {
+    operations: [
+      { op: 'item_archive', id: 'doc_d9bbdc' },
+      { op: 'item_unarchive', id: 'doc_d9bbdc' },
+    ],
+  });
+  assert.equal(r2.isError, false, r2.text);
+  assert.equal(r2.structuredContent.results[0].data.already_archived, true);
+  const m2 = w.vault.read('notebook.json');
+  const restored = m2.items.find((i) => i.id === 'doc_d9bbdc');
+  assert.equal('archived' in restored, false);
+  assert.equal('archived_at' in restored, false);
+  assert.equal(restored.group, newGroupId);
+
+  // 原自定义分组被删除后，取消归档自动回退到 doc / sheet 默认组
+  m2.items.find((i) => i.id === 'doc_d9bbdc').archived = true;
+  m2.items.find((i) => i.id === 'doc_d9bbdc').archived_at = '2026-12-25T00:00:00.000Z';
+  m2.groups = m2.groups.filter((g) => g.id !== newGroupId);
+  m2.deleted_groups = [...(m2.deleted_groups || []), newGroupId];
+  w.vault.seed('notebook.json', m2);
+
+  const r3 = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'item_unarchive', id: 'doc_d9bbdc' }],
+  });
+  assert.equal(r3.isError, false, r3.text);
+  const m3 = w.vault.read('notebook.json');
+  assert.equal(m3.items.find((i) => i.id === 'doc_d9bbdc').group, 'doc');
+});
+
+test('visuhive_batch_write 元数据操作硬拦截：plan 防归档、read/secret 权限硬拒、非文件分组/非法标题与 Phase 1 零落盘', async () => {
+  const putsBefore = puts().length;
+  const manifestBefore = w.vault.read('notebook.json');
+
+  // 1. plan 禁止归档（哪怕前面有合法操作也整批 0 落盘）
+  const rPlan = await w.call('visuhive_batch_write', {
+    operations: [
+      { op: 'group_create', title: '不该落地分组' },
+      { op: 'item_archive', id: 'plan' },
+    ],
+  });
+  assert.equal(rPlan.isError, true);
+  assert.match(rPlan.text, /plan.*禁止归档|计划表格.*禁止归档/);
+  assert.equal(puts().length, putsBefore);
+  assert.deepEqual(w.vault.read('notebook.json'), manifestBefore);
+
+  // 2. read 条目所有写元数据 op 一律拒绝
+  for (const op of [
+    { op: 'item_archive', id: 'doc_ro0001' },
+    { op: 'item_unarchive', id: 'doc_ro0001' },
+    { op: 'item_move_group', id: 'doc_ro0001', group: 'doc' },
+    { op: 'item_rename', id: 'doc_ro0001', new_title: '偷改只读' },
+  ]) {
+    const r = await w.call('visuhive_batch_write', { operations: [op] });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /只读/);
+  }
+
+  // 3. secret 条目按不存在拒绝
+  for (const op of [
+    { op: 'item_archive', id: 'doc_se0001' },
+    { op: 'item_move_group', id: 'doc_se0001', group: 'doc' },
+    { op: 'item_rename', id: 'doc_se0001', new_title: '偷改保密' },
+  ]) {
+    const r = await w.call('visuhive_batch_write', { operations: [op] });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /没有这一项/);
+  }
+
+  // 4. 禁止移入非文件分组 schedule / hub / agent，禁止空标题与 >40 字标题，禁止重复/非法内置分组
+  const rBadGroup = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'item_move_group', id: 'notebook.md', group: 'schedule' }],
+  });
+  assert.equal(rBadGroup.isError, true);
+  assert.match(rBadGroup.text, /非文件分组/);
+
+  const rEmptyTitle = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'item_rename', id: 'notebook.md', new_title: '   ' }],
+  });
+  assert.equal(rEmptyTitle.isError, true);
+
+  const rLongTitle = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'item_rename', id: 'notebook.md', new_title: '甲'.repeat(41) }],
+  });
+  assert.equal(rLongTitle.isError, true);
+  assert.match(rLongTitle.text, /40/);
+
+  const rDupGroup = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'group_create', title: '工作' }],
+  });
+  assert.equal(rDupGroup.isError, true);
+  assert.match(rDupGroup.text, /已存在/);
+
+  const rBuiltinGroupId = await w.call('visuhive_batch_write', {
+    operations: [{ op: 'group_create', title: '伪装', id: 'schedule' }],
+  });
+  assert.equal(rBuiltinGroupId.isError, true);
+  assert.match(rBuiltinGroupId.text, /内置保留/);
+
+  assert.equal(puts().length, putsBefore);
+  assert.deepEqual(w.vault.read('notebook.json'), manifestBefore);
+});
+
+test('visuhive_batch_write 元数据操作撞 409 Conflict：自动重读最新清单重演并推进 update_time', async () => {
+  let once = true;
+  w.vault.beforePut = (key) => {
+    if (key === 'notebook.json' && once) {
+      once = false;
+      const m = w.vault.read('notebook.json');
+      m.update_time = '2099-08-08T00:00:00.000Z';
+      m.items.push({ id: 'doc_peer99', kind: 'doc', title: '别处并发新建', group: 'doc' });
+      w.vault.seed('notebook.json', m);
+    }
+  };
+
+  const r = await w.call('visuhive_batch_write', {
+    operations: [
+      { op: 'group_create', title: '并发专题' },
+      { op: 'item_move_group', id: 'notebook.md', group: '并发专题' },
+      { op: 'item_archive', id: 'notebook.md' },
+    ],
+  });
+
+  assert.equal(r.isError, false, r.text);
+  const latest = w.vault.read('notebook.json');
+  assert.equal(latest.update_time, '2099-08-08T00:00:01.000Z');
+  assert.ok(latest.items.some((i) => i.id === 'doc_peer99'), '并发改动不能丢失');
+  const groupId = r.structuredContent.results[0].data.id;
+  const doc = latest.items.find((i) => i.id === 'notebook.md');
+  assert.equal(doc.group, groupId);
+  assert.equal(doc.archived, true);
+});

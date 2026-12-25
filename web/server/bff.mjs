@@ -12,7 +12,9 @@ import {
   MANIFEST_KEY,
   MAX_MEMORY_CONTENT_BYTES,
   MEMORY_MANIFEST_KEY,
+  NON_FILE_GROUP_IDS,
   PLAN_COLUMNS,
+  advanceManifestUpdateTime,
   buildAiDeskFileUrl,
   getAiVisibleManifestItems,
   getFileGroups,
@@ -20,6 +22,8 @@ import {
   getValidManifestItems,
   getValidMemoryManifestItems,
   hasValidPlanColumns,
+  isItemArchived,
+  isPlanItem,
   isValidMemoryId,
   normalizeDocPayload,
   normalizeMemoryCategory,
@@ -631,6 +635,10 @@ function generateNewMemoryId(existingIds) {
   return `mem_${randomBytes(8).toString('hex')}`;
 }
 
+const NOTEBOOK_MAX_TITLE_LEN = 40;
+const NOTEBOOK_GROUP_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const NOTEBOOK_RESERVED_GROUP_IDS = new Set(['sheet', 'doc', ...NON_FILE_GROUP_IDS]);
+
 function buildManifestItemsAndGroups(manifest, vaultListingItems) {
   const metaMap = new Map();
   for (const m of vaultListingItems || []) {
@@ -649,6 +657,7 @@ function buildManifestItemsAndGroups(manifest, vaultListingItems) {
       : (item.kind === 'doc' ? 'doc' : 'sheet');
     const groupTitle = resolveItemGroupTitle(manifest, item);
     const meta = metaMap.get(item.id);
+    const archived = isItemArchived(item);
     return {
       id: item.id,
       title: item.title || item.id,
@@ -656,6 +665,8 @@ function buildManifestItemsAndGroups(manifest, vaultListingItems) {
       group: resolvedGroup,
       groupTitle,
       access: item.access || 'write',
+      archived,
+      archivedAt: archived ? (item.archived_at ?? null) : null,
       version: meta && !meta.deleted ? Number(meta.version || 0) : 0,
       updatedAt: meta && !meta.deleted ? (meta.updatedAt ?? null) : null,
       writer: meta && !meta.deleted ? (meta.writer ?? null) : null,
@@ -1527,6 +1538,8 @@ export function createAiDeskServer(options = {}) {
           group: itemMeta.group,
           groupTitle: itemMeta.groupTitle,
           access: itemMeta.access,
+          archived: itemMeta.archived,
+          archivedAt: itemMeta.archivedAt,
           version: rawItem.version,
           updatedAt: rawItem.updatedAt ?? listingMeta?.updatedAt ?? null,
           writer: rawItem.writer ?? listingMeta?.writer ?? null,
@@ -1615,6 +1628,8 @@ export function createAiDeskServer(options = {}) {
           group: itemMeta.group,
           groupTitle: itemMeta.groupTitle,
           access: itemMeta.access,
+          archived: itemMeta.archived,
+          archivedAt: itemMeta.archivedAt,
           version: putRes.version,
           updatedAt: putRes.updatedAt ?? Date.now(),
           writer: putRes.writer ?? { kind: 'notebook', name: 'AI Desk Web' },
@@ -1624,6 +1639,284 @@ export function createAiDeskServer(options = {}) {
     });
 
     sendJson(res, 200, result);
+  }
+
+  async function updateNotebookManifestWithRetry(auth, mutator, { baseVersion, maxAttempts = 4 } = {}) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const snap = await readManifestSafe(auth);
+      if (!snap.exists || !snap.manifest) {
+        throw new HttpError(404, 'no-manifest', '记事本清单尚未同步。');
+      }
+      if (baseVersion !== undefined && snap.version !== baseVersion) {
+        throw new VaultConflictError(snap.version, '记事本清单刚在其他设备更新，请刷新后重试。');
+      }
+      const working = structuredClone(snap.manifest);
+      if (!Array.isArray(working.items)) working.items = [];
+      const outcome = mutator(working);
+      let head = snap.version;
+      let savedManifest = snap.manifest;
+
+      if (outcome.changed) {
+        working.update_time = advanceManifestUpdateTime(snap.manifest.update_time, now());
+        const sealed = vault.sealPayload(working, cryptCtx(auth, MANIFEST_KEY));
+        try {
+          const putRes = await vault.put(auth.accessToken, MANIFEST_KEY, snap.version, sealed);
+          head = putRes.head ?? putRes.version;
+          savedManifest = working;
+        } catch (err) {
+          if (err instanceof VaultConflictError && baseVersion === undefined && attempt < maxAttempts - 1) {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const listing = await vault.list(auth.accessToken);
+      const { groups, items } = buildManifestItemsAndGroups(savedManifest, listing.items);
+      const finalHead = listing.head > 0 ? listing.head : head;
+      return {
+        head: finalHead,
+        updateTime: savedManifest.update_time ?? null,
+        groups,
+        items,
+        result: outcome.result,
+      };
+    }
+    throw new HttpError(409, 'conflict', '记事本清单并发更新冲突，请刷新后重试。');
+  }
+
+  function scheduleGroupTitleOf(manifest) {
+    const raw = Array.isArray(manifest?.groups) ? manifest.groups : [];
+    const hit = raw.find((g) => isPlainObject(g) && String(g.id ?? '').trim() === 'schedule');
+    const title = String(hit?.title ?? '').trim().slice(0, NOTEBOOK_MAX_TITLE_LEN);
+    if (!title || title === 'Agent管理') return '更多';
+    return title;
+  }
+
+  async function handlePatchItemMeta(req, res, rawItemId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const itemId = decodeItemIdParam(rawItemId);
+    const body = await readJsonBodyWithLimit(req, 256 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    let baseVersion;
+    if (body.baseVersion !== undefined) {
+      if (!Number.isSafeInteger(body.baseVersion) || body.baseVersion < 0) {
+        throw new HttpError(400, 'bad-version', 'baseVersion 必须是非负整数。');
+      }
+      baseVersion = body.baseVersion;
+    }
+
+    const hasArchived = body.archived !== undefined;
+    const hasGroup = body.group !== undefined;
+    const hasTitle = body.title !== undefined;
+    if (!hasArchived && !hasGroup && !hasTitle) {
+      throw new HttpError(400, 'bad-body', '至少需要提供 archived、group 或 title 之一。');
+    }
+
+    if (hasArchived && typeof body.archived !== 'boolean') {
+      throw new HttpError(400, 'bad-archived', 'archived 必须是布尔值。');
+    }
+
+    let cleanTitle;
+    if (hasTitle) {
+      if (typeof body.title !== 'string' || !body.title.trim()) {
+        throw new HttpError(400, 'bad-title', '标题不能为空。');
+      }
+      cleanTitle = body.title.trim();
+      if (cleanTitle.length > NOTEBOOK_MAX_TITLE_LEN) {
+        throw new HttpError(400, 'bad-title', `标题长度不能超过 ${NOTEBOOK_MAX_TITLE_LEN} 个字符。`);
+      }
+    }
+
+    let groupRef;
+    if (hasGroup) {
+      if (typeof body.group !== 'string' || !body.group.trim()) {
+        throw new HttpError(400, 'bad-group', '分组不能为空。');
+      }
+      groupRef = body.group.trim();
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const updated = await updateNotebookManifestWithRetry(
+        auth,
+        (working) => {
+          const deletedSet = new Set((working.deleted ?? []).map(String));
+          const rawItem = working.items.find(
+            (i) => isPlainObject(i) && String(i.id ?? '') === itemId && !deletedSet.has(itemId),
+          );
+          if (!rawItem) {
+            throw new HttpError(404, 'not-found', '找不到这一项内容。');
+          }
+
+          let changed = false;
+
+          if (hasTitle && rawItem.title !== cleanTitle) {
+            rawItem.title = cleanTitle;
+            changed = true;
+          }
+
+          if (hasGroup) {
+            const nonFileSet = new Set(NON_FILE_GROUP_IDS);
+            const scheduleTitle = scheduleGroupTitleOf(working);
+            if (nonFileSet.has(groupRef) || groupRef === scheduleTitle || groupRef === 'Agent管理') {
+              throw new HttpError(400, 'bad-group', `不能将条目移动到非文件分组「${groupRef}」。`);
+            }
+            const fileGroups = getFileGroups(working);
+            const hit = fileGroups.find((g) => g.id === groupRef) || fileGroups.find((g) => g.title === groupRef);
+            if (!hit) {
+              throw new HttpError(400, 'bad-group', `分组「${groupRef}」不存在。`);
+            }
+            if (rawItem.group !== hit.id) {
+              rawItem.group = hit.id;
+              changed = true;
+            }
+          }
+
+          if (hasArchived) {
+            if (body.archived) {
+              if (isPlanItem(rawItem)) {
+                throw new HttpError(400, 'plan-cannot-archive', '内置计划表（plan）禁止归档。');
+              }
+              if (!isItemArchived(rawItem)) {
+                rawItem.archived = true;
+                rawItem.archived_at = new Date(now()).toISOString();
+                changed = true;
+              }
+            } else {
+              const validGroupIds = new Set(getFileGroups(working).map((g) => g.id));
+              const fallback = rawItem.kind === 'doc' ? 'doc' : 'sheet';
+              const curGroup = typeof rawItem.group === 'string' ? rawItem.group.trim() : '';
+              const nextGroup = validGroupIds.has(curGroup) ? curGroup : fallback;
+              if (rawItem.archived === true || rawItem.archived_at !== undefined || rawItem.group !== nextGroup) {
+                delete rawItem.archived;
+                delete rawItem.archived_at;
+                rawItem.group = nextGroup;
+                changed = true;
+              }
+            }
+          }
+
+          return { changed, result: { id: itemId } };
+        },
+        { baseVersion },
+      );
+
+      const item = updated.items.find((i) => i.id === itemId);
+      return {
+        ok: true,
+        head: updated.head,
+        updateTime: updated.updateTime,
+        groups: updated.groups,
+        items: updated.items,
+        item,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleCreateGroup(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 64 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    let baseVersion;
+    if (body.baseVersion !== undefined) {
+      if (!Number.isSafeInteger(body.baseVersion) || body.baseVersion < 0) {
+        throw new HttpError(400, 'bad-version', 'baseVersion 必须是非负整数。');
+      }
+      baseVersion = body.baseVersion;
+    }
+
+    const rawTitle = body.title !== undefined && body.title !== null ? body.title : body.group;
+    if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
+      throw new HttpError(400, 'bad-title', '分组名称不能为空。');
+    }
+    const cleanTitle = rawTitle.trim();
+    if (cleanTitle.length > NOTEBOOK_MAX_TITLE_LEN) {
+      throw new HttpError(400, 'bad-title', `分组名称不能超过 ${NOTEBOOK_MAX_TITLE_LEN} 个字符。`);
+    }
+
+    let requestedId = null;
+    if (body.id !== undefined && body.id !== null && body.id !== '') {
+      if (typeof body.id !== 'string' || !body.id.trim()) {
+        throw new HttpError(400, 'bad-group-id', '分组 id 必须是非空字符串。');
+      }
+      requestedId = body.id.trim();
+      if (NOTEBOOK_RESERVED_GROUP_IDS.has(requestedId)) {
+        throw new HttpError(400, 'bad-group-id', `分组 id「${requestedId}」为内置保留标识。`);
+      }
+      if (!NOTEBOOK_GROUP_ID_RE.test(requestedId)) {
+        throw new HttpError(400, 'bad-group-id', '分组 id 仅支持 1-40 位字母、数字、下划线或短横线。');
+      }
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const updated = await updateNotebookManifestWithRetry(
+        auth,
+        (working) => {
+          const fileGroups = getFileGroups(working);
+          const scheduleTitle = scheduleGroupTitleOf(working);
+          if (fileGroups.some((g) => g.title === cleanTitle) || cleanTitle === scheduleTitle) {
+            throw new HttpError(409, 'group-exists', `分组「${cleanTitle}」已存在。`);
+          }
+
+          const usedIds = new Set([
+            ...fileGroups.map((g) => g.id),
+            ...NOTEBOOK_RESERVED_GROUP_IDS,
+          ]);
+          const deletedIds = new Set((working.deleted_groups ?? []).map(String));
+
+          let gid;
+          if (requestedId) {
+            if (usedIds.has(requestedId)) {
+              throw new HttpError(409, 'group-exists', `分组 id「${requestedId}」已存在。`);
+            }
+            gid = requestedId;
+          } else {
+            do {
+              gid = `group_${randomBytes(3).toString('hex')}`;
+            } while (usedIds.has(gid) || deletedIds.has(gid));
+          }
+
+          if (!Array.isArray(working.groups)) {
+            working.groups = [
+              ...fileGroups,
+              { id: 'schedule', title: scheduleTitle, builtin: true },
+            ];
+          }
+          const created = { id: gid, title: cleanTitle, builtin: false };
+          const scheduleIdx = working.groups.findIndex(
+            (g) => isPlainObject(g) && String(g.id ?? '').trim() === 'schedule',
+          );
+          if (scheduleIdx >= 0) working.groups.splice(scheduleIdx, 0, created);
+          else working.groups.push(created);
+
+          if (Array.isArray(working.deleted_groups)) {
+            working.deleted_groups = working.deleted_groups.filter((d) => String(d) !== gid);
+          }
+
+          return { changed: true, result: created };
+        },
+        { baseVersion },
+      );
+
+      return {
+        ok: true,
+        head: updated.head,
+        updateTime: updated.updateTime,
+        groups: updated.groups,
+        items: updated.items,
+        group: updated.result,
+      };
+    });
+
+    sendJson(res, 201, result);
   }
 
   // ---------------- MCP 密钥鉴权二进制分块接口（/api/ai-desk/mcp-blobs/*） ----------------
@@ -2521,6 +2814,18 @@ export function createAiDeskServer(options = {}) {
         return await handleManifest(req, res, urlObj);
       }
 
+      if (pathname === '/api/ai-desk/groups') {
+        if (req.method === 'POST') {
+          return await handleCreateGroup(req, res);
+        }
+        return sendJson(
+          res,
+          405,
+          { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' },
+          { allow: 'POST' },
+        );
+      }
+
       const itemMatch = /^\/api\/ai-desk\/items\/([^/]+)$/.exec(pathname);
       if (itemMatch) {
         if (req.method === 'GET') {
@@ -2529,11 +2834,14 @@ export function createAiDeskServer(options = {}) {
         if (req.method === 'PUT') {
           return await handlePutItem(req, res, itemMatch[1]);
         }
+        if (req.method === 'PATCH') {
+          return await handlePatchItemMeta(req, res, itemMatch[1]);
+        }
         return sendJson(
           res,
           405,
-          { ok: false, code: 'method-not-allowed', message: '仅支持 GET 或 PUT。' },
-          { allow: 'GET, PUT' },
+          { ok: false, code: 'method-not-allowed', message: '仅支持 GET、PUT 或 PATCH。' },
+          { allow: 'GET, PUT, PATCH' },
         );
       }
 

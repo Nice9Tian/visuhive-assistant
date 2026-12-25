@@ -17,6 +17,7 @@ import {
   ApiError,
   NotLoggedInError,
   createMemory,
+  createNotebookGroup,
   deleteFile,
   deleteMemory,
   fetchBootstrap,
@@ -26,6 +27,7 @@ import {
   fetchMemories,
   fetchMemory,
   patchFile,
+  patchItemMeta,
   saveItem,
   updateMemory,
 } from './api.ts';
@@ -147,6 +149,7 @@ export function App() {
   const [loadedItem, setLoadedItem] = useState<LoadedItem | null>(null);
   const [itemLoading, setItemLoading] = useState(initialRouteRef.current.view === 'item');
   const [itemLoadError, setItemLoadError] = useState<string | null>(null);
+  const [itemMetaBusy, setItemMetaBusy] = useState(false);
 
   const [memories, setMemories] = useState<MemoryManifestItem[]>([]);
   const [memoriesLoaded, setMemoriesLoaded] = useState(false);
@@ -957,6 +960,63 @@ export function App() {
     }
   }, [csrfToken, flashStatus, navigateToList, resetEditState]);
 
+  const handlePatchItemMeta = useCallback(async (
+    id: string,
+    patch: { archived?: boolean; group?: string; title?: string },
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    setItemMetaBusy(true);
+    try {
+      const res = await patchItemMeta(id, { ...patch, csrfToken });
+      setHead((prev) => Math.max(prev, res.head));
+      setGroups(res.groups);
+      setItems(res.items);
+      if (res.item) {
+        setLoadedItem((prev) =>
+          prev && prev.id === id
+            ? {
+                ...prev,
+                title: res.item.title,
+                group: res.item.group,
+                groupTitle: res.item.groupTitle,
+                archived: res.item.archived,
+                archivedAt: res.item.archivedAt,
+              }
+            : prev,
+        );
+      }
+      if (patch.archived === true) flashStatus('已移入归档箱');
+      else if (patch.archived === false) flashStatus('已恢复至原分组');
+      else if (patch.group !== undefined && patch.title === undefined) flashStatus('已移动分组');
+      else if (patch.title !== undefined && patch.group === undefined) flashStatus('已重命名');
+      else flashStatus('已更新');
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return { ok: false, error: '请先登录。' };
+      return { ok: false, error: err instanceof ApiError ? err.message : '操作失败，请重试。' };
+    } finally {
+      setItemMetaBusy(false);
+    }
+  }, [csrfToken, flashStatus]);
+
+  const handleCreateGroup = useCallback(async (
+    title: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    setItemMetaBusy(true);
+    try {
+      const res = await createNotebookGroup({ title, csrfToken });
+      setHead((prev) => Math.max(prev, res.head));
+      setGroups(res.groups);
+      setItems(res.items);
+      flashStatus(`已新建分组「${res.group.title}」`);
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return { ok: false, error: '请先登录。' };
+      return { ok: false, error: err instanceof ApiError ? err.message : '新建分组失败，请重试。' };
+    } finally {
+      setItemMetaBusy(false);
+    }
+  }, [csrfToken, flashStatus]);
+
   const handleConfirmLeave = useCallback(() => {
     const action = pendingLeaveAction;
     setPendingLeaveAction(null);
@@ -977,6 +1037,7 @@ export function App() {
             loading={listLoading}
             refreshing={listRefreshing}
             error={listError}
+            itemMetaBusy={itemMetaBusy}
             files={files}
             filesUsage={filesUsage}
             selectedFileId={selectedFileId}
@@ -990,6 +1051,8 @@ export function App() {
             onSelectListSection={handleSelectListSection}
             onRefresh={() => void handleManualRefresh()}
             onOpenItem={handleOpenItem}
+            onPatchItemMeta={handlePatchItemMeta}
+            onCreateGroup={handleCreateGroup}
             onOpenFile={handleOpenFile}
             onOpenMemory={handleOpenMemory}
             onCreateMemory={handleStartCreateMemory}
@@ -1037,12 +1100,14 @@ export function App() {
         ) : (
           <ItemView
             item={loadedItem}
+            groups={groups}
             requestedItemId={selectedItemId}
             loading={itemLoading}
             loadError={itemLoadError}
             isEditing={isEditing}
             draftText={draftText}
             saving={saving}
+            metaBusy={itemMetaBusy}
             editError={editError}
             conflictInfo={conflictInfo}
             statusMessage={statusMessage}
@@ -1055,6 +1120,7 @@ export function App() {
             onSaveAndView={() => void handleSaveAndView()}
             onChangeDraft={handleChangeDraft}
             onDiscardAndReloadLatest={handleDiscardAndReloadLatest}
+            onPatchItemMeta={handlePatchItemMeta}
           />
         )}
       </main>

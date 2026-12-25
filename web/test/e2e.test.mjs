@@ -531,3 +531,73 @@ test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、�
     await world.close();
   }
 });
+
+test('E2E-8: 手机视口记事本新建分组、移动分组、重命名、归档隐藏与归档箱展开搜索一键恢复', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    await page.locator('.group-list').waitFor({ state: 'visible' });
+
+    // 1. 新建自定义分组「研究专题」
+    await page.getByRole('button', { name: '新建分组' }).click();
+    await page.locator('#new-group-title-input').fill('研究专题');
+    await page.getByRole('button', { name: '创建', exact: true }).click();
+    await page.getByRole('heading', { name: '研究专题' }).waitFor({ state: 'visible' });
+
+    // 2. 通过条目「管理」弹窗重命名、移动到「研究专题」并归档「团队规范」
+    await page.locator('[data-manage-item="doc_readonly"]').click();
+    await page.locator('#manage-item-title-input').fill('旧版团队规范');
+    const newGroupValue = await page.locator('#manage-item-group-select option', { hasText: '研究专题' }).getAttribute('value');
+    assert.ok(newGroupValue);
+    await page.locator('#manage-item-group-select').selectOption(newGroupValue);
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await page.getByText('旧版团队规范').waitFor({ state: 'visible' });
+
+    // 归档「旧版团队规范」
+    await page.locator('[data-manage-item="doc_readonly"]').click();
+    await page.getByRole('button', { name: '移入归档箱' }).click();
+
+    // 等待归档箱角标更新为 1，验证常规列表与默认搜索隐藏已归档条目
+    const archiveToggle = page.locator('.archive-box__toggle');
+    await page.locator('.archive-box__badge', { hasText: '1' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.group-list').getByText('旧版团队规范').count(), 0);
+    const searchInput = page.getByRole('searchbox', { name: '搜索表格或文档' });
+    await searchInput.fill('旧版团队规范');
+    await page.getByText(/没有找到匹配/).waitFor({ state: 'visible' });
+    await searchInput.fill('');
+    assert.match(await archiveToggle.innerText(), /归档箱\s*1/);
+
+    // 3. 展开归档箱 -> 搜索 -> 看到原分组「研究专题」 -> 一键恢复
+    await archiveToggle.click();
+    const archiveSearch = page.getByRole('searchbox', { name: '搜索归档箱' });
+    await archiveSearch.fill('旧版团队规范');
+    await page.locator('.archive-box').getByText('原分组：研究专题').waitFor({ state: 'visible' });
+
+    await page.locator('.archive-box').getByRole('button', { name: '恢复' }).click();
+
+    // 恢复后回到「研究专题」分组，归档箱角标归 0
+    await page.locator(`.group-section[data-group-id="${newGroupValue}"]`).getByText('旧版团队规范').waitFor({ state: 'visible' });
+    assert.match(await archiveToggle.innerText(), /归档箱\s*0/);
+
+    // 4. 验证 plan 详情页不提供归档按钮，普通文档详情页提供归档/恢复按钮
+    await page.getByRole('button', { name: /计划表/ }).first().click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/plan');
+    await page.locator('.item-meta-strip').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.item-meta-actions').getByRole('button', { name: '归档' }).count(), 0);
+
+    // 390px 视口无水平溢出
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    assert.equal(overflow, false, '390x844 视口不应出现水平溢出');
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

@@ -44,6 +44,8 @@ export interface NotebookManifestItem {
   title: string;
   group?: string;
   access?: NotebookAccess;
+  archived?: boolean;
+  archived_at?: string;
 }
 
 export interface NotebookManifest {
@@ -169,6 +171,41 @@ export function normalizeAccess(raw: unknown): NotebookAccess {
   return 'read';
 }
 
+/** 内置核心单例计划表（id === "plan" 或 kind === "plan"）禁止归档。 */
+export function isPlanItem(
+  item: Pick<NotebookManifestItem, 'id' | 'kind'> | null | undefined,
+): boolean {
+  return Boolean(item && (item.id === 'plan' || item.kind === 'plan'));
+}
+
+/** 判断清单条目是否处于归档状态（内置计划表始终视为未归档）。 */
+export function isItemArchived(
+  item: Pick<NotebookManifestItem, 'id' | 'kind' | 'archived'> | null | undefined,
+): boolean {
+  return Boolean(item && item.archived === true && !isPlanItem(item));
+}
+
+/**
+ * 解析清单 update_time 为毫秒时间戳（兼容带 Z、带 ±HH:MM 偏移量及旧桌面端无时区本地时间字符串）。
+ */
+export function parseUpdateTimeMs(value: unknown): number {
+  if (typeof value !== 'string') return NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return NaN;
+  const normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T');
+  return Date.parse(normalized);
+}
+
+/**
+ * 生成严格单调推进的清单 update_time（ISO-8601 UTC 字符串）。
+ * 若原 update_time 解析出的时间 >= nowMs，则取原时间 + 1000ms，确保多端合并时本次元数据修改必胜。
+ */
+export function advanceManifestUpdateTime(prevUpdateTime: unknown, nowMs = Date.now()): string {
+  const prevMs = parseUpdateTimeMs(prevUpdateTime);
+  const nextMs = Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1000 : nowMs;
+  return new Date(nextMs).toISOString();
+}
+
 export function isPlanStatus(value: unknown): value is PlanStatus {
   return typeof value === 'string' && (PLAN_STATUSES as readonly string[]).includes(value);
 }
@@ -214,13 +251,20 @@ export function getValidManifestItems(manifest: NotebookManifest | null | undefi
     if (!isPlainObject(raw)) continue;
     const id = typeof raw.id === 'string' ? raw.id : String(raw.id ?? '');
     if (!id || !isNotebookKind(raw.kind) || deleted.has(id)) continue;
-    result.push({
+    const entry: NotebookManifestItem = {
       id,
       kind: raw.kind,
       title: typeof raw.title === 'string' ? raw.title : id,
       group: typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim() : undefined,
       access: normalizeAccess(raw.access),
-    });
+    };
+    if (raw.archived === true && !isPlanItem({ id, kind: raw.kind })) {
+      entry.archived = true;
+      if (typeof raw.archived_at === 'string' && raw.archived_at.trim()) {
+        entry.archived_at = raw.archived_at.trim();
+      }
+    }
+    result.push(entry);
   }
   return result;
 }

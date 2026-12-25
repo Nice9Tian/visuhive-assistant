@@ -1,6 +1,7 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
 import type {
   BootstrapResponse,
+  CreateGroupResponse,
   DeleteFileResponse,
   DeleteMemoryResponse,
   FilesResponse,
@@ -9,6 +10,7 @@ import type {
   MemoriesResponse,
   MemoryDetailResponse,
   PatchFileResponse,
+  PatchItemMetaResponse,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -101,6 +103,38 @@ export function saveItem(
       baseVersion: params.baseVersion,
       payload: params.payload,
     }),
+  });
+}
+
+export function patchItemMeta(
+  id: string,
+  params: { archived?: boolean; group?: string; title?: string; csrfToken: string },
+): Promise<PatchItemMetaResponse> {
+  const body: Record<string, unknown> = {};
+  if (params.archived !== undefined) body.archived = params.archived;
+  if (params.group !== undefined) body.group = params.group;
+  if (params.title !== undefined) body.title = params.title;
+  return requestJson<PatchItemMetaResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function createNotebookGroup(params: {
+  title: string;
+  csrfToken: string;
+}): Promise<CreateGroupResponse> {
+  return requestJson<CreateGroupResponse>('/api/ai-desk/groups', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({ title: params.title }),
   });
 }
 

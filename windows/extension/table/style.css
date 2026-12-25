@@ -7,6 +7,8 @@
 .notebook-side .side-access { flex: none; display: inline-flex; align-items: center; color: var(--muted); opacity: .8; }
 .notebook-side .side-access[data-access="secret"] { color: var(--accent); opacity: .9; }
 .notebook-side .side-item:hover .side-access, .notebook-side .side-item.is-active .side-access { opacity: 1; }
+.notebook-side .side-archive-count { margin-left: 4px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.notebook-side .side-group[data-group="archive"] { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--divider); }
 
 /* 「属性 ▸」子菜单：✓ 占一列，三个选项的文字对齐；右边一行小字说明对 AI 意味着什么 */
 #notebook-access-menu { min-width: 200px; }
