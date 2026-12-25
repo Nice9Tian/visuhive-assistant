@@ -13,8 +13,9 @@
 |---|---|
 | `index.mjs` | 导出 `createAssistantPlugin(options)`，按请求构造 `ctx.vault` 并注册插件（`namespace: 'assistant'`） |
 | `crypto.mjs` | 与桌面 Python `windows/extension/visuhive_account/vh_crypto.py` 逐字节兼容的 AES-256-GCM + zlib 加解密（AAD: `winauto-vault/v1|<accountId>|<key>`） |
-| `vault.mjs` | VisuHive 保险箱客户端（`createVaultClient` / `vaultSession` / `VaultError` / `Conflict` / `Unreadable`；401 自动调用 `ctx.auth.reauth()` 重试一次） |
-| `notebook-tools.mjs` | 3 个只读工具（`mode: 'read'`）与两阶段原子批量写入处理器 `notebookBatchHandler`（11 种 `op`） |
+| `vault.mjs` | VisuHive 保险箱客户端（`createVaultClient` / `vaultSession` / `VaultError` / `Conflict` / `Unreadable`；含 `versions` / `version` 历史版本读写与 401 自动 `reauth()` 重试） |
+| `history.mjs` | 零外部依赖、零跨目录导入的客户端加密增量历史账本（`vh-hist-v1` Checkpoint/Delta、`hist_<id>` 读写与 409 合并重试、Markdown Unified Diff / 表格单元格 Diff 与自动变更摘要） |
+| `notebook-tools.mjs` | 5 个只读工具（`mode: 'read'`）与两阶段原子批量写入处理器 `notebookBatchHandler`（12 种 `op`） |
 | `test/` | `node:test` 单元测试与挂载进 `createMcpGateway` 的端到端 HTTP JSON-RPC 测试 |
 
 ## 暴露的工具与批量写操作
@@ -23,24 +24,27 @@
 1. `visuhive_notebook_list(include_archived?, archived_only?)`：默认列出未归档且非保密条目的 `id`、类型、名字、分组与读写权限；支持按需查看或仅列归档箱。
 2. `visuhive_notebook_read(id, start_line?, end_line?)`：读取文档或表格（支持按 `id` 或唯一标题查找；允许直接读取非保密已归档项并在头部标注 `[已归档]`；传 `start_line` / `end_line` 可按文本行或数据行切片）。
 3. `visuhive_notebook_search(query, include_archived?, archived_only?)`：大小写不敏感检索非保密文档与表格（默认仅检索活跃项，最多 50 条命中）。
+4. `visuhive_notebook_history(id, limit?)`：合并 `hist_<id>` 客户端加密增量账本与 Vault 历史记录，列出统一整数版本号、时间、写入来源与变更摘要（超过 Vault 50 版后仍保留完整早期历史）。
+5. `visuhive_notebook_diff(id, from_version, to_version?, context_lines?)`：跨任意两个历史版本（省略 `to_version` 对比 `HEAD`）输出 Markdown Unified Diff 或表格表头/行列单元格 Diff。
 
 ### 统一批量写入（通过公共网关 `visuhive_batch_write` 的 `operations` 提交）
 旧的 5 个单步写工具已下线，全部记事本写入统一收口至两阶段 `visuhive_batch_write`：
 - **Phase 1（`prepare`）**：读取 `notebook.json` 与相关条目快照并在内存沙箱顺序校验与预演，任一项失败（如找不到项、只读、保密、`plan` 防归档、`old_text` 不唯一、列越界、计划状态非法）整批拒绝且 `vault.write` 调用次数严格为 **0**。
 - **Phase 2（`commit`）**：同一条目 `id` 的多次修改归并为单次 `vault.write`；首笔遇到 409 自动整批重试一次，中途遇到 409 对已写既有条目执行补偿回滚，`notebook.json` 撞 409 自动重读最新清单重演（修改清单元数据时严格单调推进 `update_time`）。
 
-支持 11 种 `op`：
-- `doc_create`（`title`, `content`, `group?`, `ref_id?`）— 支持同批 `ref_id` 被后续操作直接引用，也支持引用同批 `group_create` 新建的分组
-- `doc_write`（`id`, `content`）
-- `doc_append`（`id`, `text`）
-- `doc_patch`（`id`, `old_text`, `new_text`, `heading?`）— 唯一匹配校验，支持按 Markdown 标题限定章节区间
-- `table_update_row`（`id`, `cells`, `row?`, `where?`）— 支持 1-based 列号或表头列名，`plan` 表校验第一列状态
-- `table_append_rows`（`id`, `rows`）— 批量追加二维数组行并补齐空列
+支持 12 种 `op`（正文与表格修改均支持可选 `summary` 加密变更摘要，落盘后自动维护 `hist_<id>`）：
+- `doc_create`（`title`, `content`, `group?`, `ref_id?`, `summary?`）— 支持同批 `ref_id` 被后续操作直接引用，也支持引用同批 `group_create` 新建的分组
+- `doc_write`（`id`, `content`, `summary?`）
+- `doc_append`（`id`, `text`, `summary?`）
+- `doc_patch`（`id`, `old_text`, `new_text`, `heading?`, `summary?`）— 唯一匹配校验，支持按 Markdown 标题限定章节区间
+- `table_update_row`（`id`, `cells`, `row?`, `where?`, `summary?`）— 支持 1-based 列号或表头列名，`plan` 表校验第一列状态
+- `table_append_rows`（`id`, `rows`, `summary?`）— 批量追加二维数组行并补齐空列
 - `item_archive`（`id`）— 归档文档或普通表格（保留原分组，`plan` 禁止归档，幂等）
 - `item_unarchive`（`id`）— 取消归档并恢复至原分组（原分组已删则回退默认分组，幂等）
 - `item_move_group`（`id`, `group`）— 移动到目标文件分组（支持分组 id 或标题，禁止非文件分组）
 - `item_rename`（`id`, `new_title`）— 重命名条目（非空且不超过 40 字符）
 - `group_create`（`title`, `id?`）— 新建自定义分组（支持同批原子联动）
+- `item_rollback`（`id`, `target_version`, `summary?`）— 无损回滚至任意指定整数版本作为新版本写回（支持从 `hist_<id>` 还原超过 50 版的早期版本，严格拒绝 `read`/`secret`/删除墓碑）
 
 ## 环境变量
 

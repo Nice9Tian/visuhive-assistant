@@ -5,12 +5,16 @@ import type {
   DeleteFileResponse,
   DeleteMemoryResponse,
   FilesResponse,
+  ItemDiffResponse,
+  ItemHistoryResponse,
   ItemResponse,
+  ItemVersionResponse,
   ManifestResponse,
   MemoriesResponse,
   MemoryDetailResponse,
   PatchFileResponse,
   PatchItemMetaResponse,
+  RestoreItemResponse,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -91,7 +95,7 @@ export function fetchItem(id: string): Promise<ItemResponse> {
 
 export function saveItem(
   id: string,
-  params: { baseVersion: number; payload: NotebookItemPayload; csrfToken: string },
+  params: { baseVersion: number; payload: NotebookItemPayload; summary?: string; csrfToken: string },
 ): Promise<ItemResponse> {
   return requestJson<ItemResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}`, {
     method: 'PUT',
@@ -102,6 +106,48 @@ export function saveItem(
     body: JSON.stringify({
       baseVersion: params.baseVersion,
       payload: params.payload,
+      ...(params.summary ? { summary: params.summary } : {}),
+    }),
+  });
+}
+
+export function fetchItemHistory(id: string, limit = 100): Promise<ItemHistoryResponse> {
+  const qs = `?limit=${encodeURIComponent(String(limit))}`;
+  return requestJson<ItemHistoryResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}/history${qs}`);
+}
+
+export function fetchItemVersion(id: string, version: number): Promise<ItemVersionResponse> {
+  return requestJson<ItemVersionResponse>(
+    `/api/ai-desk/items/${encodeURIComponent(id)}/versions/${encodeURIComponent(String(version))}`,
+  );
+}
+
+export function fetchItemDiff(
+  id: string,
+  params: { from: number; to?: number; context?: number },
+): Promise<ItemDiffResponse> {
+  const qs = new URLSearchParams({ from: String(params.from) });
+  if (params.to !== undefined) qs.set('to', String(params.to));
+  if (params.context !== undefined) qs.set('context', String(params.context));
+  return requestJson<ItemDiffResponse>(
+    `/api/ai-desk/items/${encodeURIComponent(id)}/diff?${qs.toString()}`,
+  );
+}
+
+export function restoreItemVersion(
+  id: string,
+  params: { targetVersion: number; baseVersion?: number; summary?: string; csrfToken: string },
+): Promise<RestoreItemResponse> {
+  return requestJson<RestoreItemResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}/restore`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      targetVersion: params.targetVersion,
+      ...(params.baseVersion !== undefined ? { baseVersion: params.baseVersion } : {}),
+      ...(params.summary ? { summary: params.summary } : {}),
     }),
   });
 }

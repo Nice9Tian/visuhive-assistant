@@ -122,10 +122,21 @@ export async function startAiDeskWorld({
     leakedForbiddenHeaders: [],
   };
 
+  const MAX_VAULT_VERSIONS = 50;
   let clock = typeof now === 'function' ? now : () => Date.now();
   let vaultHead = 0;
   // key -> { version, data, deleted, updatedAt, writer }
   const vaultItems = new Map();
+  // key -> [{ version, size, updatedAt, deleted, writer, data }] (strictly last 50)
+  const vaultItemVersions = new Map();
+  const recordVaultVersion = (key, entry) => {
+    const list = vaultItemVersions.get(key) || [];
+    list.push(entry);
+    if (list.length > MAX_VAULT_VERSIONS) {
+      list.splice(0, list.length - MAX_VAULT_VERSIONS);
+    }
+    vaultItemVersions.set(key, list);
+  };
   // blobId -> { blobId, sizePlain, sizeEnc, chunkCount, createdAt, data: Buffer }
   const vaultBlobs = new Map();
   // uploadId -> { uploadId, blobId, replaceBlobId, totalPlain, totalEnc, chunkCount, nextChunk, frames }
@@ -286,6 +297,7 @@ export async function startAiDeskWorld({
 
   const vault = {
     items: vaultItems,
+    itemVersions: vaultItemVersions,
     blobs: vaultBlobs,
     blobUploads: vaultBlobUploads,
     get head() {
@@ -307,6 +319,14 @@ export async function startAiDeskWorld({
         deleted: false,
         updatedAt,
         writer,
+      });
+      recordVaultVersion(key, {
+        version,
+        size: Buffer.byteLength(data, 'utf8'),
+        updatedAt,
+        deleted: false,
+        writer,
+        data,
       });
       return { version, head: vaultHead };
     },
@@ -634,6 +654,27 @@ export async function startAiDeskWorld({
       }
     }
 
+    const verMatch = /^\/api\/vault\/items\/([^/?]+)\/versions(?:\/(\d+))?$/.exec(pathname);
+    if (verMatch && req.method === 'GET') {
+      const key = decodeURIComponent(verMatch[1]);
+      const verStr = verMatch[2];
+      const rows = vaultItemVersions.get(key) || [];
+      if (!verStr) {
+        stats.vaultCalls.push(`GET ${key}/versions`);
+        return reply(res, 200, {
+          ok: true,
+          versions: [...rows].reverse().map(({ data: _omit, ...meta }) => meta),
+        });
+      }
+      const ver = Number(verStr);
+      stats.vaultCalls.push(`GET ${key}/versions/${ver}`);
+      const hit = rows.find((r) => r.version === ver);
+      if (!hit) {
+        return reply(res, 404, { ok: false, code: 'no-version', message: 'no-version' });
+      }
+      return reply(res, 200, { ok: true, item: { key, ...hit } });
+    }
+
     const itemMatch = /^\/api\/vault\/items\/([^/?]+)$/.exec(pathname);
     if (!itemMatch) {
       return reply(res, 404, { ok: false, code: 'not-found' });
@@ -690,6 +731,14 @@ export async function startAiDeskWorld({
         updatedAt,
         writer,
       });
+      recordVaultVersion(key, {
+        version: nextVersion,
+        size: Buffer.byteLength(String(data ?? ''), 'utf8'),
+        updatedAt,
+        deleted: false,
+        writer,
+        data,
+      });
       return reply(res, 200, {
         ok: true,
         head: vaultHead,
@@ -722,6 +771,14 @@ export async function startAiDeskWorld({
         deleted: true,
         updatedAt,
         writer,
+      });
+      recordVaultVersion(key, {
+        version: nextVersion,
+        size: 0,
+        updatedAt,
+        deleted: true,
+        writer,
+        data: null,
       });
       return reply(res, 200, {
         ok: true,

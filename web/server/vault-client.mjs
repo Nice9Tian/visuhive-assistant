@@ -173,6 +173,54 @@ export function createVaultClient({ vaultOrigin, fetchImpl = fetch, timeoutMs = 
       }
     },
 
+    /**
+     * 列出单条记录在 Vault 中保留的历史版本元数据（新的在前）。
+     */
+    async listVersions(token, key) {
+      try {
+        const res = await call('GET', `${itemPath(key)}/versions`, token);
+        const list = Array.isArray(res?.versions) ? res.versions : [];
+        return list.map((v) => ({
+          version: Number(v?.version ?? 0),
+          size: v?.size !== undefined ? Number(v.size) : undefined,
+          updatedAt: v?.updatedAt ?? null,
+          deleted: Boolean(v?.deleted),
+          writer: v?.writer ?? null,
+        }));
+      } catch (e) {
+        if (e instanceof VaultHttpError && e.status === 404) {
+          return [];
+        }
+        throw e;
+      }
+    },
+
+    /**
+     * 获取单条记录指定整数版本的加密快照；若已裁剪或不存在则返回 null。
+     */
+    async getVersion(token, key, version) {
+      const ver = Number(version);
+      if (!Number.isInteger(ver) || ver < 1) {
+        throw new VaultHttpError(400, 'bad-version', '版本号必须是正整数。');
+      }
+      try {
+        const res = await call('GET', `${itemPath(key)}/versions/${ver}`, token);
+        const item = res?.item || {};
+        return {
+          version: Number(item.version ?? ver),
+          updatedAt: item.updatedAt ?? null,
+          deleted: Boolean(item.deleted),
+          writer: item.writer ?? null,
+          data: item.data ?? null,
+        };
+      } catch (e) {
+        if (e instanceof VaultHttpError && e.status === 404 && (e.code === 'no-version' || e.code === 'no-item')) {
+          return null;
+        }
+        throw e;
+      }
+    },
+
     unsealPayload(rawData, { dataKey, keyId, accountId, itemKey }) {
       try {
         return unseal(rawData, { dataKey, keyId, accountId, itemKey });

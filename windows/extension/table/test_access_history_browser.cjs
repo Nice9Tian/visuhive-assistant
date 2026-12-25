@@ -28,13 +28,13 @@ const API = `
   const groups = [{ id: "sheet", title: "表格", builtin: true }, { id: "doc", title: "MD", builtin: true }, { id: "schedule", title: "更多", builtin: true }];
   const VERSIONS = {
     doc_rule: [
-      { version: 3, time: "2026-12-01 14:03", who: "这台电脑", deleted: false },
-      { version: 2, time: "2026-11-30 09:15", who: "在线 MCP · Gemini", deleted: false },
-      { version: 1, time: "2026-11-29 20:40", who: "WinAuto · LAPTOP", deleted: false },
+      { version: 3, time: "2026-12-01 14:03", who: "这台电脑", summary: "局部修改（+1/-0 行）", deleted: false },
+      { version: 2, time: "2026-11-30 09:15", who: "在线 MCP · Gemini", summary: "补充第二条规则", deleted: false },
+      { version: 1, time: "2026-11-29 20:40", who: "WinAuto · LAPTOP", summary: "新建文档（3 行）", deleted: false },
     ],
     table: [
-      { version: 5, time: "2026-12-01 08:00", who: "这台电脑", deleted: false },
-      { version: 4, time: "2026-11-28 18:20", who: "WinAuto · LAPTOP", deleted: false },
+      { version: 5, time: "2026-12-01 08:00", who: "这台电脑", summary: "更新第 1 行（项目: 旧 → 晨会）", deleted: false },
+      { version: 4, time: "2026-11-28 18:20", who: "WinAuto · LAPTOP", summary: "历史同步快照", deleted: false },
     ],
   };
   export async function call(name, args = {}) {
@@ -217,11 +217,13 @@ async function shot(page, name) {
     assert.match(await dialog.locator("h3").textContent(), /「规章」/);
     const rows = await dialog.locator(".notebook-history-version").evaluateAll((list) => list.map((b) => ({
       version: b.dataset.version, time: b.querySelector(".notebook-history-time").textContent,
-      who: b.querySelector(".notebook-history-who").textContent, active: b.classList.contains("is-active") })));
+      who: b.querySelector(".notebook-history-who").textContent,
+      summary: b.querySelector(".notebook-history-summary")?.textContent || "",
+      active: b.classList.contains("is-active") })));
     assert.deepEqual(rows, [
-      { version: "3", time: "2026-12-01 14:03当前", who: "这台电脑", active: true },
-      { version: "2", time: "2026-11-30 09:15", who: "在线 MCP · Gemini", active: false },
-      { version: "1", time: "2026-11-29 20:40", who: "WinAuto · LAPTOP", active: false },
+      { version: "3", time: "2026-12-01 14:03当前", who: "这台电脑", summary: "局部修改（+1/-0 行）", active: true },
+      { version: "2", time: "2026-11-30 09:15", who: "在线 MCP · Gemini", summary: "补充第二条规则", active: false },
+      { version: "1", time: "2026-11-29 20:40", who: "WinAuto · LAPTOP", summary: "新建文档（3 行）", active: false },
     ]);
     const restore = dialog.locator("[data-history-restore]");
     assert.equal(await restore.isDisabled(), true, "最新的那版就是现在的内容，不能恢复");

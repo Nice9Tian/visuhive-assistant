@@ -82,6 +82,45 @@ export function createVaultClient({ vaultOrigin, fetchImpl = fetch, timeoutMs = 
         throw e;
       }
     },
+    async versions(token, key) {
+      try {
+        const data = await call('GET', `${at(key)}/versions`, token);
+        const list = Array.isArray(data?.versions) ? data.versions : [];
+        return list.map((v) => ({
+          version: Number(v.version),
+          size: v.size !== undefined ? Number(v.size) : undefined,
+          updatedAt: v.updatedAt ?? null,
+          deleted: Boolean(v.deleted),
+          writer: v.writer ?? null,
+        }));
+      } catch (e) {
+        if (e instanceof VaultError && e.status === 404) {
+          return [];
+        }
+        throw e;
+      }
+    },
+    async version(token, key, n) {
+      const ver = Number(n);
+      if (!Number.isInteger(ver) || ver < 1) {
+        throw new VaultError(400, 'bad-version', '版本号必须是正整数。');
+      }
+      try {
+        const { item } = await call('GET', `${at(key)}/versions/${ver}`, token);
+        return {
+          version: Number(item?.version ?? ver),
+          updatedAt: item?.updatedAt ?? null,
+          deleted: Boolean(item?.deleted),
+          writer: item?.writer ?? null,
+          data: item?.data ?? null,
+        };
+      } catch (e) {
+        if (e instanceof VaultError && e.status === 404 && (e.code === 'no-version' || e.code === 'no-item')) {
+          return null;
+        }
+        throw e;
+      }
+    },
     async getBlobUsage(token) {
       const data = await call('GET', '/api/vault/blobs/usage', token);
       const u = data?.usage || {};
@@ -136,6 +175,15 @@ export function vaultSession({ client, who, reauth }) {
   return {
     get account() { return current.account; },
     get keyId() { return current.keyId; },
+    get writer() {
+      const loginId = current.loginId || current.keyId || undefined;
+      const name = current.deviceName || current.keyName || undefined;
+      return {
+        kind: 'mcp',
+        ...(loginId ? { loginId: String(loginId) } : {}),
+        ...(name ? { name: String(name) } : {}),
+      };
+    },
     /** { version, exists, payload }。exists=false 时 payload 为 null（没有或已删）。解不开抛 Unreadable。 */
     async read(key) {
       const item = await withToken((t) => client.get(t, key));
@@ -154,6 +202,35 @@ export function vaultSession({ client, who, reauth }) {
     },
     async delete(key) {
       return withToken((t) => client.delete(t, key));
+    },
+    async versions(key) {
+      return withToken((t) => client.versions(t, key));
+    },
+    async version(key, n) {
+      const item = await withToken((t) => client.version(t, key, n));
+      if (!item) return null;
+      if (item.deleted || item.data == null) {
+        return {
+          version: item.version,
+          updatedAt: item.updatedAt,
+          deleted: Boolean(item.deleted),
+          writer: item.writer,
+          payload: null,
+        };
+      }
+      try {
+        return {
+          version: item.version,
+          updatedAt: item.updatedAt,
+          deleted: false,
+          writer: item.writer,
+          payload: unseal(item.data, crypt(key)),
+        };
+      } catch (e) {
+        if (e instanceof KeyMismatch) throw new Unreadable('这一版是用另一把钥匙加密的，在线 MCP 读不了。');
+        if (e instanceof Corrupt) throw new Unreadable('这一版的内容解不开。');
+        throw e;
+      }
     },
     async getBlobUsage() {
       return withToken((t) => client.getBlobUsage(t));
