@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
+import {
+  SECRET_ACCESS_KEY,
+  findActiveSecretTicket,
+  loadSecretAccessLedger,
+  requestSecretRead,
+} from '../../mcp/secret-access.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -964,6 +972,166 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     assert.deepEqual(pageErrors, []);
   } finally {
     await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-12: 手机视口（390×844）保密条目点名读取拦截 → 顶栏授权卡片 → 批准 5 分钟倒计时放行 → 立即锁回全链路', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const otherMcpKey = `mcpk_${randomBytes(24).toString('base64url')}`;
+  world.mcpSecrets.set(otherMcpKey, {
+    keyId: 'login_mcp_other',
+    keyName: 'Other Device MCP',
+    account: world.account,
+    revoked: false,
+  });
+
+  // 若本地已链接 visuhive-mcp，则启动真实 MCP 网关直连同一个 Account + Vault；否则退化为同账本直调验证
+  const visuhiveMcpEntry = path.resolve(__dirname, '../../mcp/node_modules/visuhive-mcp/src/index.mjs');
+  let mcpServer = null;
+  let mcpReadSecret;
+
+  if (fs.existsSync(visuhiveMcpEntry)) {
+    const [{ createAccountResolver, createMcpGateway }, { createAssistantPlugin }] = await Promise.all([
+      import(pathToFileURL(visuhiveMcpEntry).href),
+      import(pathToFileURL(path.resolve(__dirname, '../../mcp/index.mjs')).href),
+    ]);
+    const resolver = createAccountResolver({
+      accountOrigin: world.accountOrigin,
+      internalSecret: world.internalSecret,
+    });
+    const plugin = createAssistantPlugin({ vaultOrigin: world.vaultOrigin });
+    const gateway = createMcpGateway({ resolver, plugins: [plugin], rateLimitPerMin: 120, log: () => {} });
+    mcpServer = http.createServer(gateway);
+    const mcpOrigin = await new Promise((resolve) => {
+      mcpServer.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${mcpServer.address().port}`));
+    });
+    let rpcId = 1;
+    mcpReadSecret = async (mcpKey, args) => {
+      const res = await fetch(`${mcpOrigin}/assistant/${mcpKey}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpcId++,
+          method: 'tools/call',
+          params: { name: 'visuhive_notebook_read', arguments: args },
+        }),
+      });
+      const body = await res.json();
+      return {
+        isError: Boolean(body.result.isError),
+        text: body.result.content.map((c) => c.text).join('\n'),
+      };
+    };
+  } else {
+    const directStore = {
+      async read(key) {
+        const meta = world.vault.getMeta(key);
+        if (!meta || meta.deleted) return { version: meta?.version ?? 0, exists: false, payload: null };
+        return { version: meta.version, exists: true, payload: world.vault.readDecrypted(key) };
+      },
+      async write(key, baseVersion, payload) {
+        const meta = world.vault.getMeta(key);
+        if ((meta?.version ?? 0) !== baseVersion) throw Object.assign(new Error('conflict'), { isConflict: true });
+        return world.vault.seed(key, payload);
+      },
+      isConflict: (err) => Boolean(err?.isConflict),
+    };
+    mcpReadSecret = async (mcpKey, args) => {
+      const sec = world.mcpSecrets.get(mcpKey);
+      const { ledger } = await loadSecretAccessLedger(directStore, Date.now());
+      const ticket = findActiveSecretTicket(ledger, args.id, sec.keyId, Date.now());
+      if (!ticket) {
+        await requestSecretRead(directStore, {
+          itemId: args.id,
+          itemTitle: '私人备忘',
+          itemKind: 'doc',
+          keyId: sec.keyId,
+          keyName: sec.keyName,
+        });
+        return { isError: true, text: '该条目受保密保护，已向用户的 AI Desk 发送临时读取申请。' };
+      }
+      const doc = world.vault.readDecrypted(args.id);
+      return { isError: false, text: `[保密 · 临时只读放行中] ${doc.text}` };
+    };
+  }
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  try {
+    // 1. 外部 MCP 精确点名读取 secret 条目 -> 未批准，零正文泄露并写入加密 secret_access.json
+    const beforeApprove = await mcpReadSecret(world.mcpKey, { id: 'doc_secret' });
+    assert.equal(beforeApprove.isError, true);
+    assert.match(beforeApprove.text, /该条目受保密保护/);
+    assert.doesNotMatch(beforeApprove.text, /仅自己可见/);
+    assert.ok(world.vault.readDecrypted(SECRET_ACCESS_KEY));
+
+    // 2. 打开手机端 AI Desk Web：顶栏立即渲染保密读取申请卡片（且 390px 视口零水平溢出）
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    const bar = page.getByTestId('secret-access-bar');
+    await bar.waitFor({ state: 'visible' });
+    await bar.getByText('保密读取申请').waitFor({ state: 'visible' });
+    await bar.getByRole('button', { name: '私人备忘' }).waitFor({ state: 'visible' });
+    await bar.getByText('请求密钥：Local Bridge').waitFor({ state: 'visible' });
+
+    const overflowPending = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    assert.equal(overflowPending, false, '待批授权卡在 390x844 视口不应水平溢出');
+
+    // 点击条目名跳转至该保密条目详情页确认内容，且顶栏授权卡持续可见
+    await bar.getByRole('button', { name: '私人备忘' }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/doc_secret');
+    await page.getByText('仅自己可见，MCP 不可见。').waitFor({ state: 'visible' });
+    await bar.waitFor({ state: 'visible' });
+
+    // 3. 点击「批准读取（5 分钟）」-> 切换为「保密条目临时开放中」+ 实时 MM:SS 倒计时 +「立即锁回」
+    await bar.getByRole('button', { name: '批准读取（5 分钟）' }).click();
+    await bar.getByText('保密条目临时开放中').waitFor({ state: 'visible' });
+    const countdown = bar.getByTestId('secret-access-countdown');
+    await countdown.waitFor({ state: 'visible' });
+    assert.match(await countdown.innerText(), /^0[45]:\d{2}$/);
+    const revokeBtn = bar.getByRole('button', { name: '立即锁回' });
+    await revokeBtn.waitFor({ state: 'visible' });
+
+    // 4. 此时获批密钥调用 MCP 读取成功，而同账号另一把密钥依然被硬拒！
+    const afterApprove = await mcpReadSecret(world.mcpKey, { id: 'doc_secret', start_line: 1, end_line: 3 });
+    assert.equal(afterApprove.isError, false);
+    assert.match(afterApprove.text, /保密 · 临时只读放行中/);
+    assert.match(afterApprove.text, /仅自己可见，MCP 不可见/);
+
+    const otherKeyBlocked = await mcpReadSecret(otherMcpKey, { id: 'doc_secret' });
+    assert.equal(otherKeyBlocked.isError, true);
+    assert.doesNotMatch(otherKeyBlocked.text, /仅自己可见/);
+
+    // 5. 先拒绝 otherMcpKey 刚触发的待批卡，再点击「立即锁回」关闭 Local Bridge 的活跃票据
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await bar.getByText('请求密钥：Other Device MCP').waitFor({ state: 'visible' });
+    await bar.locator('[data-secret-access-status="pending"]').getByRole('button', { name: '拒绝' }).click();
+    await bar.locator('[data-secret-access-status="pending"]').waitFor({ state: 'hidden' });
+
+    await bar.getByRole('button', { name: '立即锁回' }).click();
+    await bar.waitFor({ state: 'hidden' });
+    assert.equal(await page.getByTestId('secret-access-bar').count(), 0, '无待批和活跃票据时应渲染 null');
+
+    // 6. 锁回后外部 MCP 再次读取立即被拒且零正文泄露
+    const afterRevoke = await mcpReadSecret(world.mcpKey, { id: 'doc_secret' });
+    assert.equal(afterRevoke.isError, true);
+    assert.match(afterRevoke.text, /该条目受保密保护/);
+    assert.doesNotMatch(afterRevoke.text, /仅自己可见/);
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    if (mcpServer) {
+      mcpServer.closeAllConnections?.();
+      await new Promise((r) => mcpServer.close(r));
+    }
     await world.close();
   }
 });

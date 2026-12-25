@@ -15,6 +15,7 @@
 | `crypto.mjs` | 与桌面 Python `windows/extension/visuhive_account/vh_crypto.py` 逐字节兼容的 AES-256-GCM + zlib 加解密（AAD: `winauto-vault/v1|<accountId>|<key>`） |
 | `vault.mjs` | VisuHive 保险箱客户端（`createVaultClient` / `vaultSession` / `VaultError` / `Conflict` / `Unreadable`；含 `versions` / `version` 历史版本读写与 401 自动 `reauth()` 重试） |
 | `history.mjs` | 零外部依赖、零跨目录导入的客户端加密增量历史账本（`vh-hist-v1` Checkpoint/Delta、`hist_<id>` 读写与 409 合并重试、Markdown Unified Diff / 表格单元格 Diff 与自动变更摘要） |
+| `secret-access.mjs` | 零外部依赖、零跨目录导入的保密条目临时只读授权账本（`secret_access.json`、`vh-secret-access-v1`、幂等请求合并、严格绑定 `ctx.auth.keyId` 的 5 分钟 TTL 票据校验与一键吊销） |
 | `notebook-tools.mjs` | 5 个只读工具（`mode: 'read'`）与两阶段原子批量写入处理器 `notebookBatchHandler`（12 种 `op`） |
 | `test/` | `node:test` 单元测试与挂载进 `createMcpGateway` 的端到端 HTTP JSON-RPC 测试 |
 
@@ -22,7 +23,7 @@
 
 ### 只读工具（均强制标注 `readOnlyHint: true, destructiveHint: false`）
 1. `visuhive_notebook_list(include_archived?, archived_only?)`：默认列出未归档且非保密条目的 `id`、类型、名字、分组与读写权限；支持按需查看或仅列归档箱。
-2. `visuhive_notebook_read(id, start_line?, end_line?)`：读取文档或表格（支持按 `id` 或唯一标题查找；允许直接读取非保密已归档项并在头部标注 `[已归档]`；传 `start_line` / `end_line` 可按文本行或数据行切片）。
+2. `visuhive_notebook_read(id, start_line?, end_line?)`：读取文档或表格（支持按 `id` 或唯一标题查找；允许直接读取非保密已归档项并在头部标注 `[已归档]`；精确点名 `secret` 条目时校验当前 `keyId` 是否持有有效 5 分钟只读票据，无有效票据则零正文泄露并向 `secret_access.json` 幂等发送 AI Desk 授权申请；传 `start_line` / `end_line` 可按文本行或数据行切片）。
 3. `visuhive_notebook_search(query, include_archived?, archived_only?)`：大小写不敏感检索非保密文档与表格（默认仅检索活跃项，最多 50 条命中）。
 4. `visuhive_notebook_history(id, limit?)`：合并 `hist_<id>` 客户端加密增量账本与 Vault 历史记录，列出统一整数版本号、时间、写入来源与变更摘要（超过 Vault 50 版后仍保留完整早期历史）。
 5. `visuhive_notebook_diff(id, from_version, to_version?, context_lines?)`：跨任意两个历史版本（省略 `to_version` 对比 `HEAD`）输出 Markdown Unified Diff 或表格表头/行列单元格 Diff。

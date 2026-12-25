@@ -59,6 +59,13 @@ import {
   sanitizeSummary,
 } from '../../mcp/history.mjs';
 import {
+  approveSecretAccessRequest,
+  getVisibleSecretAccessSnapshot,
+  loadSecretAccessLedger,
+  rejectSecretAccessRequest,
+  revokeSecretAccessTicket,
+} from '../../mcp/secret-access.mjs';
+import {
   VaultConflictError,
   VaultHttpError,
   VaultUnreadableError,
@@ -1724,6 +1731,71 @@ export function createAiDeskServer(options = {}) {
       },
       isConflict: (err) => err instanceof VaultConflictError,
     };
+  }
+
+  function makeBffSecretAccessStore(auth) {
+    return {
+      async read(key) {
+        const raw = await vault.get(auth.accessToken, key);
+        if (raw.data == null) {
+          return { version: raw.version, exists: false, payload: null };
+        }
+        return {
+          version: raw.version,
+          exists: true,
+          payload: vault.unsealPayload(raw.data, cryptCtx(auth, key)),
+        };
+      },
+      async write(key, baseVersion, payload) {
+        const sealed = vault.sealPayload(payload, cryptCtx(auth, key));
+        return vault.put(auth.accessToken, key, baseVersion, sealed);
+      },
+      isConflict: (err) => err instanceof VaultConflictError,
+    };
+  }
+
+  async function handleGetSecretAccess(req, res) {
+    const sessionToken = requireSessionToken(req);
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const nowMs = now();
+      const { ledger } = await loadSecretAccessLedger(makeBffSecretAccessStore(auth), nowMs);
+      const snapshot = getVisibleSecretAccessSnapshot(ledger, nowMs);
+      return {
+        ok: true,
+        ...snapshot,
+      };
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleSecretAccessAction(req, res, rawRequestId, action) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const requestId = decodeItemIdParam(rawRequestId);
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const store = makeBffSecretAccessStore(auth);
+      let outcome;
+      if (action === 'approve') {
+        outcome = await approveSecretAccessRequest(store, requestId, { now });
+      } else if (action === 'reject') {
+        outcome = await rejectSecretAccessRequest(store, requestId, { now });
+      } else {
+        outcome = await revokeSecretAccessTicket(store, requestId, { now });
+      }
+      if (!outcome.found) {
+        throw new HttpError(404, 'not-found', '找不到该保密读取申请记录。');
+      }
+      if (outcome.invalidState) {
+        throw new HttpError(409, 'invalid-state', '该保密读取记录当前状态已变更，请刷新后重试。');
+      }
+      return {
+        ok: true,
+        record: outcome.record,
+        ...outcome.snapshot,
+      };
+    });
+
+    sendJson(res, 200, result);
   }
 
   function formatHistoryWho(writer) {
@@ -3432,6 +3504,22 @@ export function createAiDeskServer(options = {}) {
           { ok: false, code: 'method-not-allowed', message: '仅支持 PATCH 或 DELETE。' },
           { allow: 'PATCH, DELETE' },
         );
+      }
+
+      // ---- 浏览器会话保密条目临时读取审批接口 (/api/ai-desk/secret-access*) ----
+      if (pathname === '/api/ai-desk/secret-access') {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        }
+        return await handleGetSecretAccess(req, res);
+      }
+
+      const secretAccessActionMatch = /^\/api\/ai-desk\/secret-access\/([^/]+)\/(approve|reject|revoke)$/.exec(pathname);
+      if (secretAccessActionMatch) {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleSecretAccessAction(req, res, secretAccessActionMatch[1], secretAccessActionMatch[2]);
       }
 
       // ---- 浏览器会话独立记忆接口 (/api/ai-desk/memories*) ----

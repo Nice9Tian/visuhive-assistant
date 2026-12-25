@@ -40,7 +40,7 @@ const reply = (res, status, obj) => {
   res.end(JSON.stringify(obj));
 };
 
-export async function startWorld({ perMinute = 120, includeStatic = true } = {}) {
+export async function startWorld({ perMinute = 120, includeStatic = true, now } = {}) {
   const account = { id: 'acc_1', name: 'alice' };
   const dataKey = { keyId: 'dk_test', key: randomBytes(32) };
   const secrets = new Map(); // secret -> { keyId, keyName, revoked }
@@ -392,7 +392,7 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
   const accountResolver = createAccountResolver({ accountOrigin, internalSecret: INTERNAL });
   const staticResolver = includeStatic ? createStaticTokenResolver({ staticToken: STATIC_TOKEN }) : null;
   const resolver = createCompositeResolver({ accountResolver, staticResolver });
-  const plugin = createAssistantPlugin({ vaultOrigin });
+  const plugin = createAssistantPlugin({ vaultOrigin, ...(typeof now === 'function' ? { now } : {}) });
   const gateway = createMcpGateway({
     resolver,
     plugins: [plugin],

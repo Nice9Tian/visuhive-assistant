@@ -21,6 +21,8 @@ import type {
   PostAssistantMessageResponse,
   PutAssistantBoardResponse,
   RestoreItemResponse,
+  SecretAccessActionResponse,
+  SecretAccessResponse,
   SelectAssistantRouteResponse,
 } from './types.ts';
 
@@ -459,4 +461,53 @@ export function formatWriter(writer: { name?: string } | string | null | undefin
   if (!writer) return '';
   if (typeof writer === 'string') return writer;
   return writer.name ? String(writer.name) : '';
+}
+
+export function fetchSecretAccess(): Promise<SecretAccessResponse> {
+  return requestJson<SecretAccessResponse>('/api/ai-desk/secret-access');
+}
+
+export function approveSecretAccess(
+  id: string,
+  params: { csrfToken: string },
+): Promise<SecretAccessActionResponse> {
+  return requestJson<SecretAccessActionResponse>(
+    `/api/ai-desk/secret-access/${encodeURIComponent(id)}/approve`,
+    {
+      method: 'POST',
+      headers: {
+        'x-csrf-token': params.csrfToken,
+      },
+    },
+  );
+}
+
+export function rejectSecretAccess(
+  id: string,
+  params: { csrfToken: string },
+): Promise<SecretAccessActionResponse> {
+  return requestJson<SecretAccessActionResponse>(
+    `/api/ai-desk/secret-access/${encodeURIComponent(id)}/reject`,
+    {
+      method: 'POST',
+      headers: {
+        'x-csrf-token': params.csrfToken,
+      },
+    },
+  );
+}
+
+export function revokeSecretAccess(
+  id: string,
+  params: { csrfToken: string },
+): Promise<SecretAccessActionResponse> {
+  return requestJson<SecretAccessActionResponse>(
+    `/api/ai-desk/secret-access/${encodeURIComponent(id)}/revoke`,
+    {
+      method: 'POST',
+      headers: {
+        'x-csrf-token': params.csrfToken,
+      },
+    },
+  );
 }

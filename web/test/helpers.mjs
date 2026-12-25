@@ -316,6 +316,7 @@ export async function startAiDeskWorld({
     itemVersions: vaultItemVersions,
     blobs: vaultBlobs,
     blobUploads: vaultBlobUploads,
+    beforePut: null,
     get head() {
       return primaryStore.head;
     },
@@ -729,13 +730,15 @@ export async function startAiDeskWorld({
         return reply(res, 415, { ok: false, code: 'bad-type' });
       }
       const { baseVersion, data } = await readJson(req);
-      const currentVersion = cur?.version ?? 0;
+      if (vault.beforePut) vault.beforePut(key, baseVersion);
+      const latestCur = vaultItems.get(key);
+      const currentVersion = latestCur?.version ?? 0;
       if (currentVersion !== baseVersion) {
         return reply(res, 409, {
           ok: false,
           code: 'conflict',
           message: '版本冲突',
-          current: { version: currentVersion, deleted: Boolean(cur?.deleted) },
+          current: { version: currentVersion, deleted: Boolean(latestCur?.deleted) },
         });
       }
       const nextVersion = currentVersion + 1;

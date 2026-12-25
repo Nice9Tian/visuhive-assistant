@@ -1705,3 +1705,170 @@ test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理
     await world.close();
   }
 });
+
+test('Web BFF 保密条目临时读取授权（/api/ai-desk/secret-access）：查询、approve/reject/revoke、CSRF/Origin 拦截与 409 CAS 重试', async () => {
+  let fakeNow = Date.parse('2026-12-26T02:00:00.000Z');
+  const world = await startAiDeskWorld({ now: () => fakeNow });
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+
+    // 1. 未登录 401
+    const unauth = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access');
+    assert.equal(unauth.status, 401);
+
+    // 2. 登录后账本尚不存在 -> 空列表 + serverNow
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+    const writeHeaders = {
+      cookie,
+      origin: world.bffOrigin,
+      'x-csrf-token': csrfToken,
+    };
+
+    const emptyRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access', { headers: { cookie } });
+    assert.equal(emptyRes.status, 200);
+    assert.equal(emptyRes.json.serverNow, fakeNow);
+    assert.deepEqual(emptyRes.json.pending, []);
+    assert.deepEqual(emptyRes.json.active, []);
+
+    // 3. 写入两条加密 pending 请求（模拟外部两把不同 mcpk 触发申请）
+    world.vault.seed('secret_access.json', {
+      format: 'vh-secret-access-v1',
+      updatedAt: fakeNow,
+      records: [
+        {
+          id: 'sreq_aaa111',
+          itemId: 'doc_secret',
+          itemTitle: '私人备忘',
+          itemKind: 'doc',
+          keyId: 'key_gemini',
+          keyName: 'Gemini Web',
+          status: 'pending',
+          requestedAt: fakeNow - 5000,
+          updatedAt: fakeNow - 5000,
+          approvedAt: null,
+          expiresAt: null,
+          revokedAt: null,
+        },
+        {
+          id: 'sreq_bbb222',
+          itemId: 'doc_secret',
+          itemTitle: '私人备忘',
+          itemKind: 'doc',
+          keyId: 'key_other',
+          keyName: 'Other Client',
+          status: 'pending',
+          requestedAt: fakeNow - 2000,
+          updatedAt: fakeNow - 2000,
+          approvedAt: null,
+          expiresAt: null,
+          revokedAt: null,
+        },
+      ],
+    });
+
+    const listRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access', { headers: { cookie } });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.pending.length, 2);
+    assert.equal(listRes.json.active.length, 0);
+
+    // 4. CSRF 与 Origin 防护：缺 CSRF、错误 CSRF、非法 Origin 全部 403
+    const noCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_aaa111/approve', {
+      method: 'POST',
+      headers: { cookie, origin: world.bffOrigin },
+    });
+    assert.equal(noCsrf.status, 403);
+    assert.equal(noCsrf.json.code, 'bad-csrf');
+
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_aaa111/approve', {
+      method: 'POST',
+      headers: { cookie, origin: 'https://evil.example', 'x-csrf-token': csrfToken },
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.json.code, 'bad-origin');
+
+    // 5. 409 CAS 重试：approve 首次写入遇并发冲突时自动重读合并并成功保留并发新卡
+    let injectedConflict = false;
+    world.vault.beforePut = (key) => {
+      if (key === 'secret_access.json' && !injectedConflict) {
+        injectedConflict = true;
+        const cur = world.vault.readDecrypted('secret_access.json');
+        cur.records.push({
+          id: 'sreq_ccc333',
+          itemId: 'doc_secret',
+          itemTitle: '私人备忘',
+          itemKind: 'doc',
+          keyId: 'key_concurrent',
+          keyName: 'Concurrent Key',
+          status: 'pending',
+          requestedAt: fakeNow,
+          updatedAt: fakeNow,
+          approvedAt: null,
+          expiresAt: null,
+          revokedAt: null,
+        });
+        world.vault.seed('secret_access.json', cur);
+      }
+    };
+
+    const approveRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_aaa111/approve', {
+      method: 'POST',
+      headers: writeHeaders,
+    });
+    world.vault.beforePut = null;
+    assert.equal(injectedConflict, true, '应真实触发一次 409 CAS 重试');
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.record.status, 'approved');
+    assert.equal(approveRes.json.record.approvedAt, fakeNow);
+    assert.equal(approveRes.json.record.expiresAt, fakeNow + 300_000);
+    assert.equal(approveRes.json.active.length, 1);
+    assert.equal(approveRes.json.active[0].id, 'sreq_aaa111');
+    assert.equal(approveRes.json.active[0].remainingMs, 300_000);
+    // 并发新增的 sreq_ccc333 与原有的 sreq_bbb222 均完整保留
+    assert.equal(approveRes.json.pending.length, 2);
+    assert.ok(approveRes.json.pending.some((r) => r.id === 'sreq_ccc333'));
+
+    // 6. 时间推进 45 秒：remainingMs 严格按服务端时间减少
+    fakeNow += 45_000;
+    const midRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access', { headers: { cookie } });
+    assert.equal(midRes.status, 200);
+    assert.equal(midRes.json.active[0].remainingMs, 255_000);
+
+    // 7. reject 拒绝 pending 请求
+    const rejectRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_bbb222/reject', {
+      method: 'POST',
+      headers: writeHeaders,
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectRes.json.record.status, 'rejected');
+    assert.ok(!rejectRes.json.pending.some((r) => r.id === 'sreq_bbb222'));
+
+    // 已拒绝的不可再 approve（409 invalid-state）
+    const approveRejected = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_bbb222/approve', {
+      method: 'POST',
+      headers: writeHeaders,
+    });
+    assert.equal(approveRejected.status, 409);
+
+    // 8. revoke 一键立即锁回
+    const revokeRes = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_aaa111/revoke', {
+      method: 'POST',
+      headers: writeHeaders,
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal(revokeRes.json.record.status, 'revoked');
+    assert.equal(revokeRes.json.record.revokedAt, fakeNow);
+    assert.equal(revokeRes.json.record.expiresAt, fakeNow);
+    assert.deepEqual(revokeRes.json.active, []);
+
+    // 不存在的 id 返回 404
+    const notFound = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access/sreq_missing/revoke', {
+      method: 'POST',
+      headers: writeHeaders,
+    });
+    assert.equal(notFound.status, 404);
+  } finally {
+    await world.close();
+  }
+});
