@@ -313,3 +313,32 @@ export interface RestoreItemResponse {
   restoredFrom: number;
   item: LoadedItem;
 }
+
+export type SecretAccessStatus = 'pending' | 'approved' | 'rejected' | 'revoked';
+
+export interface SecretAccessRecord {
+  id: string;
+  itemId: string;
+  itemTitle: string;
+  itemKind: NotebookKind;
+  keyId: string;
+  keyName: string;
+  status: SecretAccessStatus;
+  requestedAt: number;
+  updatedAt: number;
+  approvedAt: number | null;
+  expiresAt: number | null;
+  revokedAt: number | null;
+  remainingMs: number;
+}
+
+export interface SecretAccessResponse {
+  ok: true;
+  serverNow: number;
+  pending: SecretAccessRecord[];
+  active: SecretAccessRecord[];
+}
+
+export interface SecretAccessActionResponse extends SecretAccessResponse {
+  record: SecretAccessRecord;
+}

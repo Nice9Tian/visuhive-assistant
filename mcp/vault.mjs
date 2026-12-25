@@ -175,6 +175,7 @@ export function vaultSession({ client, who, reauth }) {
   return {
     get account() { return current.account; },
     get keyId() { return current.keyId; },
+    get keyName() { return String(current.keyName ?? ''); },
     get writer() {
       const loginId = current.loginId || current.keyId || undefined;
       const name = current.deviceName || current.keyName || undefined;

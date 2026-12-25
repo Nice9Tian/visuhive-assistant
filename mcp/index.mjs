@@ -43,6 +43,7 @@ export function createAssistantPlugin(options = {}) {
     || undefined;
   const fetchImpl = options.fetchImpl || fetch;
   const timeoutMs = options.timeoutMs ?? 15000;
+  const nowFn = typeof options.now === 'function' ? options.now : undefined;
   const vaultClient = createVaultClient({ vaultOrigin, fetchImpl, timeoutMs });
 
   return {
@@ -52,6 +53,7 @@ export function createAssistantPlugin(options = {}) {
       if (!hasNotebookAuth(ctx)) return {};
       return {
         ...(aideskPublicBase ? { aideskPublicBase } : {}),
+        ...(nowFn ? { now: nowFn } : {}),
         vault: vaultSession({
           client: vaultClient,
           who: ctx.auth,
@@ -144,6 +146,27 @@ export {
   visuhiveMemoryWriteTool,
   visuhiveMemoryDeleteTool,
 } from './memory-tools.mjs';
+export {
+  SECRET_ACCESS_KEY,
+  SECRET_ACCESS_FORMAT,
+  SECRET_TICKET_TTL_MS,
+  SECRET_HISTORY_RETENTION_MS,
+  SECRET_ACCESS_MAX_RECORDS,
+  formatKeyLabel,
+  createEmptySecretAccessLedger,
+  normalizeSecretAccessRecord,
+  isSecretTicketActive,
+  pruneSecretAccessRecords,
+  normalizeSecretAccessLedger,
+  findActiveSecretTicket,
+  getVisibleSecretAccessSnapshot,
+  loadSecretAccessLedger,
+  updateSecretAccessLedger,
+  requestSecretRead,
+  approveSecretAccessRequest,
+  rejectSecretAccessRequest,
+  revokeSecretAccessTicket,
+} from './secret-access.mjs';
 export { createVaultClient, vaultSession, VaultError, Conflict, Unreadable } from './vault.mjs';
 export { seal, unseal, canonical, KeyMismatch, Corrupt } from './crypto.mjs';
 export {

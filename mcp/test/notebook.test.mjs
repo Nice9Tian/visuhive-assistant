@@ -112,14 +112,16 @@ test('visuhive_notebook_read：支持全文阅读、标题匹配以及 start_lin
   assert.match(outOfRange.text, /超出文档总行数/);
 });
 
-test('保密项隔离：read/search 视同不存在，且绝不向保险箱发 GET 请求', async () => {
+test('保密项隔离：未获批时精确点名 read 零正文泄露并发送审批申请，search 视同不存在且绝不向保险箱发正文 GET 请求', async () => {
   const r1 = await w.call('visuhive_notebook_read', { id: 'doc_se0001' });
   assert.equal(r1.isError, true);
-  assert.match(r1.text, /没有这一项/);
+  assert.match(r1.text, /该条目受保密保护.*发送临时读取申请/);
+  assert.doesNotMatch(r1.text, /银行密码|苹果123/);
 
   const r2 = await w.call('visuhive_notebook_read', { id: '密码本' });
   assert.equal(r2.isError, true);
-  assert.match(r2.text, /没有这一项/);
+  assert.match(r2.text, /该条目受保密保护.*发送临时读取申请/);
+  assert.doesNotMatch(r2.text, /银行密码|苹果123/);
 
   const s = await w.call('visuhive_notebook_search', { query: '苹果' });
   assert.equal(s.isError, false);
@@ -272,10 +274,12 @@ test('归档隔离：list / search 默认隐藏已归档，支持 include_archiv
   assert.match(readArch.text, /^\[已归档\] 「历史会议纪要」（id=doc_arch01，Markdown 文档，分组「工作」，读写）/);
   assert.match(readArch.text, /星云计划/);
 
-  // secret 归档条目仍不可读
+  // secret 归档条目未获批时仍不可读且零正文泄露
   const readArchSec = await w.call('visuhive_notebook_read', { id: 'doc_arch_sec' });
   assert.equal(readArchSec.isError, true);
-  assert.match(readArchSec.text, /没有这一项/);
+  assert.match(readArchSec.text, /该条目受保密保护.*发送临时读取申请/);
+  assert.doesNotMatch(readArchSec.text, /绝密/);
+  assert.ok(!w.stats.vaultCalls.includes('GET doc_arch_sec'));
 
   // 7. 同名标题时优先匹配活跃项，均归档或多活跃项时提示区分归档状态
   const m2 = w.vault.read('notebook.json');

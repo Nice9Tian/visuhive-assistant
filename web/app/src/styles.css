@@ -2986,3 +2986,142 @@ button {
   max-height: 120px;
   overflow-y: auto;
 }
+
+/* ---------------- Secret Access Approval Bar ---------------- */
+
+.secret-access-bar {
+  width: 100%;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 14px;
+}
+
+.secret-access-bar__inner {
+  max-width: var(--container-max);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secret-access-bar__error {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.secret-access-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.secret-access-card--pending {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.secret-access-card--active {
+  border-color: rgba(16, 185, 129, 0.36);
+  background: var(--success-bg);
+}
+
+.secret-access-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.secret-access-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.secret-access-badge--pending {
+  color: var(--warning-text);
+}
+
+.secret-access-badge--active {
+  color: var(--success-text);
+}
+
+.secret-access-card__time {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.secret-access-countdown {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.secret-access-card__body {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.secret-access-card__item-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 700;
+  font-size: 14.5px;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-word;
+}
+
+.secret-access-card__item-link:hover {
+  color: var(--accent-text);
+}
+
+.secret-access-card__meta {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.secret-access-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.secret-access-card__btn {
+  min-height: 36px;
+  padding: 6px 13px;
+  font-size: 13px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .secret-access-countdown {
+    background: rgba(255, 255, 255, 0.12);
+  }
+}

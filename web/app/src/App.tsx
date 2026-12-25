@@ -39,6 +39,7 @@ import { FileView } from './components/FileView.tsx';
 import { ItemView } from './components/ItemView.tsx';
 import { ListView } from './components/ListView.tsx';
 import { MemoryView } from './components/MemoryView.tsx';
+import { SecretAccessBar } from './components/SecretAccessBar.tsx';
 import type {
   AccountInfo,
   ActiveTab,
@@ -1094,6 +1095,13 @@ export function App() {
 
   return (
     <div className="app-root">
+      <SecretAccessBar
+        bootstrapped={bootstrapped}
+        csrfToken={csrfToken}
+        items={items}
+        onOpenItem={handleOpenItem}
+        onNotify={flashStatus}
+      />
       <main className="app-main">
         {activeTab === 'assistant' ? (
           <AssistantView

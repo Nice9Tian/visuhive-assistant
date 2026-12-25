@@ -41,7 +41,9 @@
 
 - `notebook.json` 的 `items[]` 加 `access`：`"write"`（读写，缺省，没写就是它）、`"read"`（只读）、`"secret"`（保密）。
   两台合并时和 title 一样取较新的一边。约束对象是**大模型**（在线 MCP 和本机 Agent 的工具、系统提示），用户自己在界面上照常编辑：
-  - secret：不列出、不能读（回「没有这一项」）、不能写，搜索也不搜它；本机 Agent 系统提示里的清单也不出现。
+  - secret：不列出、不搜索、不查历史、不对比 Diff、所有写操作一律拒绝；本机 Agent 系统提示里的清单也不出现。在线 MCP 仅允许精确点名 `visuhive_notebook_read(id)`（精确 `id` 或唯一精确标题）触发限时只读审批门阀：
+    - 未获批时绝不读取或返回正文，向 Vault 加密伴随账本 `secret_access.json`（使用账号 `dataKey` + `AAD = winauto-vault/v1|<accountId>|secret_access.json`，绝不写入 `notebook.json`）按 `(itemId, ctx.auth.keyId)` 幂等写入/刷新 `pending` 申请（`keyId` 缺失时 Fail-Closed 直接拒绝，绝不误绑 `dataKey.keyId`）；
+    - 用户在 AI Desk Web 批准后签发严格绑定 `(itemId, keyId, expiresAt = now + 5 min)` 的 5 分钟限时只读票据（支持 `start_line`/`end_line` 分片多次只读，支持一键「立即锁回」置为 `revoked`）；票据生效期间 `list`/`search`/`history`/`diff` 与 `visuhive_batch_write` 全部 12 种写操作依然 100% 隐藏或硬拒。
   - read：能列能读，写一律拒绝（「这一项是只读的」）。
   - write：都行。
 - `notebook.json` 的 `items[]` 加归档状态字段：`archived?: boolean`（缺省或 `false` 为活跃项；仅 `true` 时写入清单）与 `archived_at?: string`（归档时的 ISO-8601 时间戳；取消归档时移除）。

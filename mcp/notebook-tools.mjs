@@ -12,6 +12,12 @@ import {
   resolveVersionPayload,
   sanitizeSummary,
 } from './history.mjs';
+import {
+  findActiveSecretTicket,
+  formatKeyLabel,
+  loadSecretAccessLedger,
+  requestSecretRead,
+} from './secret-access.mjs';
 import { Conflict, Unreadable, VaultError } from './vault.mjs';
 
 export const MANIFEST = 'notebook.json';
@@ -182,27 +188,38 @@ async function loadManifest(vault) {
   return r;
 }
 
+/** 按 id 或唯一标题在非保密可见条目中查找；同名冲突时抛错，未命中返回 null。 */
+function tryFindVisibleItem(manifest, want) {
+  const items = visibleItems(manifest);
+  const byId = items.find((i) => String(i.id) === want);
+  if (byId) return byId;
+  const byTitle = items.filter((i) => String(i.title ?? '') === want);
+  if (byTitle.length === 1) return byTitle[0];
+  if (byTitle.length > 1) {
+    const activeByTitle = byTitle.filter((i) => !isArchivedItem(i));
+    if (activeByTitle.length === 1) return activeByTitle[0];
+    throw new ToolError(
+      `有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => `${i.id}${isArchivedItem(i) ? '[已归档]' : ''}`).join('、')}`,
+    );
+  }
+  return null;
+}
+
+/** 仅用于精确点名 visuhive_notebook_read：按精确 id 或唯一精确标题匹配未删除的 secret 条目；同名不唯一返回 null（防枚举）。 */
+function findSecretItemByExactRef(manifest, want) {
+  const secrets = validItems(manifest).filter((i) => accessOf(i) === 'secret');
+  const byId = secrets.find((i) => String(i.id) === want);
+  if (byId) return byId;
+  const byTitle = secrets.filter((i) => String(i.title ?? '') === want);
+  if (byTitle.length === 1) return byTitle[0];
+  return null;
+}
+
 /** 按 id 找（找不到再按唯一的标题找；同名时优先活跃项）。保密的和没有的一样回「没有这一项」。 */
 function findItem(manifest, ref) {
   const want = String(ref ?? '').trim();
   if (!want) throw new ToolError('要给出 id（visuhive_notebook_list 里的那一列）。');
-  const items = visibleItems(manifest);
-  let item = items.find((i) => String(i.id) === want);
-  if (!item) {
-    const byTitle = items.filter((i) => String(i.title ?? '') === want);
-    if (byTitle.length === 1) {
-      item = byTitle[0];
-    } else if (byTitle.length > 1) {
-      const activeByTitle = byTitle.filter((i) => !isArchivedItem(i));
-      if (activeByTitle.length === 1) {
-        item = activeByTitle[0];
-      } else {
-        throw new ToolError(
-          `有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => `${i.id}${isArchivedItem(i) ? '[已归档]' : ''}`).join('、')}`,
-        );
-      }
-    }
-  }
+  const item = tryFindVisibleItem(manifest, want);
   if (!item) throw new ToolError(`没有这一项：${want}。先用 visuhive_notebook_list 看有哪些。`);
   return item;
 }
@@ -228,18 +245,25 @@ export function tableMarkdown({ cols, rows }, startRow = 1) {
   return lines.join('\n');
 }
 
-/** 生成条目在线直达深链：${base}/item/${encodeURIComponent(String(id))}。 */
-export function itemUrl(id, baseUrl) {
+function aideskBaseUrl(baseUrl) {
   const raw = baseUrl !== undefined && baseUrl !== null && String(baseUrl).trim()
     ? String(baseUrl).trim()
     : (process.env.AIDESK_PUBLIC_BASE || DEFAULT_AIDESK_PUBLIC_BASE).trim();
-  const base = raw.replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_BASE;
-  return `${base}/item/${encodeURIComponent(String(id))}`;
+  return raw.replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_BASE;
 }
 
-function header(manifest, item, baseUrl) {
+/** 生成条目在线直达深链：${base}/item/${encodeURIComponent(String(id))}。 */
+export function itemUrl(id, baseUrl) {
+  return `${aideskBaseUrl(baseUrl)}/item/${encodeURIComponent(String(id))}`;
+}
+
+function header(manifest, item, baseUrl, { secretTicketRemainingSec = null } = {}) {
+  const secretTag = secretTicketRemainingSec !== null
+    ? `[保密 · 临时只读放行中（剩余 ${secretTicketRemainingSec} 秒）] `
+    : '';
   const archiveTag = isArchivedItem(item) ? '[已归档] ' : '';
-  return `${archiveTag}「${item.title || item.id}」（id=${item.id}，${KINDS[item.kind]}，分组「${groupTitleOf(manifest, item)}」，${ACCESS_LABEL[accessOf(item)]}）\n在线查看：${itemUrl(item.id, baseUrl)}`;
+  const accessText = secretTicketRemainingSec !== null ? '保密·临时只读' : ACCESS_LABEL[accessOf(item)];
+  return `${secretTag}${archiveTag}「${item.title || item.id}」（id=${item.id}，${KINDS[item.kind]}，分组「${groupTitleOf(manifest, item)}」，${accessText}）\n在线查看：${itemUrl(item.id, baseUrl)}`;
 }
 
 async function mapLimit(list, n, fn) {
@@ -260,6 +284,14 @@ function makeHistoryStore(vault) {
     write: (key, baseVersion, payload) => vault.write(key, baseVersion, payload),
     versions: (key) => (typeof vault.versions === 'function' ? vault.versions(key) : Promise.resolve([])),
     version: (key, n) => (typeof vault.version === 'function' ? vault.version(key, n) : Promise.resolve(null)),
+    isConflict: (err) => err instanceof Conflict,
+  };
+}
+
+function makeSecretAccessStore(vault) {
+  return {
+    read: (key) => vault.read(key),
+    write: (key, baseVersion, payload) => vault.write(key, baseVersion, payload),
     isConflict: (err) => err instanceof Conflict,
   };
 }
@@ -378,12 +410,64 @@ export const visuhiveNotebookReadTool = defineTool({
         throw new ToolError('参数 end_line 不能小于 start_line。');
       }
       const vault = requireVault(ctx);
+      const want = String(args.id ?? '').trim();
+      if (!want) {
+        throw new ToolError('要给出 id（visuhive_notebook_list 里的那一列）。');
+      }
       const { payload: m } = await loadManifest(vault);
-      const item = findItem(m, args.id);
+      let item = tryFindVisibleItem(m, want);
+      let secretTicketRemainingSec = null;
+
+      if (!item) {
+        const secretItem = findSecretItemByExactRef(m, want);
+        if (!secretItem) {
+          throw new ToolError(`没有这一项：${want}。先用 visuhive_notebook_list 看有哪些。`);
+        }
+        // Fail-Closed：必须绑定每把 mcpk 独立唯一的 vault.keyId（绝不误绑账号共用的 dataKey.keyId）
+        const rawKeyId = String(vault.keyId ?? '').trim();
+        if (!rawKeyId) {
+          throw new ToolError(
+            '该条目受保密保护，且当前连接缺少独立密钥标识，无法申请临时读取授权。',
+            { code: 'SECRET_LOCKED' },
+          );
+        }
+        const nowFn = typeof ctx?.now === 'function' ? ctx.now : Date.now;
+        const nowMs = nowFn();
+        const secretStore = makeSecretAccessStore(vault);
+        const { ledger } = await loadSecretAccessLedger(secretStore, nowMs);
+        let activeTicket = findActiveSecretTicket(ledger, String(secretItem.id), rawKeyId, nowMs);
+
+        if (!activeTicket) {
+          const reqRes = await requestSecretRead(
+            secretStore,
+            {
+              itemId: String(secretItem.id),
+              itemTitle: secretItem.title || secretItem.id,
+              itemKind: secretItem.kind,
+              keyId: rawKeyId,
+              keyName: vault.keyName,
+            },
+            { now: nowFn },
+          );
+          if (reqRes.activeTicket) {
+            activeTicket = reqRes.activeTicket;
+          } else {
+            const keyLabel = formatKeyLabel(rawKeyId, vault.keyName);
+            throw new ToolError(
+              `该条目受保密保护，已向用户的 AI Desk（${aideskBaseUrl(ctx?.aideskPublicBase)}/）发送临时读取申请（请求密钥：${keyLabel}）。请提示用户在 AI Desk 批准（5 分钟限时只读）后再试。`,
+              { code: 'SECRET_APPROVAL_REQUIRED' },
+            );
+          }
+        }
+
+        item = secretItem;
+        secretTicketRemainingSec = Math.max(1, Math.ceil((activeTicket.expiresAt - nowFn()) / 1000));
+      }
+
       const { payload } = await vault.read(String(item.id));
       const hasRange = startLine !== undefined || endLine !== undefined;
 
-      const headLine = header(m, item, ctx?.aideskPublicBase);
+      const headLine = header(m, item, ctx?.aideskPublicBase, { secretTicketRemainingSec });
 
       if (item.kind === 'doc') {
         const text = docText(payload);
