@@ -76,6 +76,17 @@ export interface PatchItemMetaResponse {
   item: ManifestItemSummary;
 }
 
+export interface DeleteItemResponse {
+  ok: true;
+  deleted: true;
+  id: string;
+  version: number;
+  head: number;
+  updateTime: string | null;
+  groups: NotebookGroup[];
+  items: ManifestItemSummary[];
+}
+
 export interface CreateGroupResponse {
   ok: true;
   head: number;

@@ -19,6 +19,7 @@ import {
   createMemory,
   createNotebookGroup,
   deleteFile,
+  deleteItem,
   deleteMemory,
   fetchBootstrap,
   fetchFiles,
@@ -150,6 +151,7 @@ export function App() {
   const [itemLoading, setItemLoading] = useState(initialRouteRef.current.view === 'item');
   const [itemLoadError, setItemLoadError] = useState<string | null>(null);
   const [itemMetaBusy, setItemMetaBusy] = useState(false);
+  const [itemDeleting, setItemDeleting] = useState(false);
 
   const [memories, setMemories] = useState<MemoryManifestItem[]>([]);
   const [memoriesLoaded, setMemoriesLoaded] = useState(false);
@@ -1017,6 +1019,35 @@ export function App() {
     }
   }, [csrfToken, flashStatus]);
 
+  const handleDeleteItem = useCallback(async (
+    id: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    setItemDeleting(true);
+    try {
+      const wasViewingDeleted =
+        activeTabRef.current === 'view'
+        && viewModeRef.current === 'item'
+        && selectedItemIdRef.current === id;
+      const res = await deleteItem(id, { csrfToken });
+      setHead((prev) => Math.max(prev, res.head));
+      setGroups(res.groups);
+      setItems(res.items);
+      setSelectedItemId((prev) => (prev === id ? null : prev));
+      setLoadedItem((prev) => (prev?.id === id ? null : prev));
+      if (wasViewingDeleted) {
+        resetEditState();
+        navigateToList('notebook');
+      }
+      flashStatus('已永久删除');
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return { ok: false, error: '请先登录。' };
+      return { ok: false, error: err instanceof ApiError ? err.message : '永久删除失败，请重试。' };
+    } finally {
+      setItemDeleting(false);
+    }
+  }, [csrfToken, flashStatus, navigateToList, resetEditState]);
+
   const handleConfirmLeave = useCallback(() => {
     const action = pendingLeaveAction;
     setPendingLeaveAction(null);
@@ -1038,6 +1069,7 @@ export function App() {
             refreshing={listRefreshing}
             error={listError}
             itemMetaBusy={itemMetaBusy}
+            itemDeleting={itemDeleting}
             files={files}
             filesUsage={filesUsage}
             selectedFileId={selectedFileId}
@@ -1053,6 +1085,7 @@ export function App() {
             onOpenItem={handleOpenItem}
             onPatchItemMeta={handlePatchItemMeta}
             onCreateGroup={handleCreateGroup}
+            onDeleteItem={handleDeleteItem}
             onOpenFile={handleOpenFile}
             onOpenMemory={handleOpenMemory}
             onCreateMemory={handleStartCreateMemory}
@@ -1108,6 +1141,7 @@ export function App() {
             draftText={draftText}
             saving={saving}
             metaBusy={itemMetaBusy}
+            deleting={itemDeleting}
             editError={editError}
             conflictInfo={conflictInfo}
             statusMessage={statusMessage}
@@ -1121,6 +1155,7 @@ export function App() {
             onChangeDraft={handleChangeDraft}
             onDiscardAndReloadLatest={handleDiscardAndReloadLatest}
             onPatchItemMeta={handlePatchItemMeta}
+            onDeleteItem={handleDeleteItem}
           />
         )}
       </main>

@@ -8,6 +8,7 @@ import {
 } from '@visuhive/assistant';
 import { formatUpdatedAt, formatWriter } from '../api.ts';
 import type { LoadedItem } from '../types.ts';
+import { DeleteItemModal } from './DeleteItemModal.tsx';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { TableViewer } from './TableViewer.tsx';
 
@@ -21,6 +22,7 @@ interface ItemViewProps {
   draftText: string;
   saving: boolean;
   metaBusy: boolean;
+  deleting: boolean;
   editError: string | null;
   conflictInfo: { currentVersion?: number; message: string } | null;
   statusMessage: string | null;
@@ -35,6 +37,7 @@ interface ItemViewProps {
     id: string,
     patch: { archived?: boolean; group?: string; title?: string },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  onDeleteItem: (id: string) => Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 const KIND_LABELS: Record<NotebookKind, string> = {
@@ -63,6 +66,7 @@ export function ItemView({
   draftText,
   saving,
   metaBusy,
+  deleting,
   editError,
   conflictInfo,
   statusMessage,
@@ -74,12 +78,17 @@ export function ItemView({
   onChangeDraft,
   onDiscardAndReloadLatest,
   onPatchItemMeta,
+  onDeleteItem,
 }: ItemViewProps) {
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editGroup, setEditGroup] = useState('');
   const [metaError, setMetaError] = useState<string | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const actionBusy = metaBusy || deleting;
 
   const openManage = () => {
     if (!item) return;
@@ -115,6 +124,17 @@ export function ItemView({
     setMetaError(null);
     const res = await onPatchItemMeta(item.id, { archived: !item.archived });
     if (!res.ok) setMetaError(res.error);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!item || deleting) return;
+    setDeleteError(null);
+    const res = await onDeleteItem(item.id);
+    if (res.ok) {
+      setDeleteOpen(false);
+    } else {
+      setDeleteError(res.error);
+    }
   };
 
   const handleCopyDraft = async () => {
@@ -308,7 +328,7 @@ export function ItemView({
                     type="button"
                     className="btn btn--ghost btn--xs"
                     onClick={openManage}
-                    disabled={metaBusy}
+                    disabled={actionBusy}
                   >
                     重命名 / 分组
                   </button>
@@ -317,9 +337,22 @@ export function ItemView({
                       type="button"
                       className="btn btn--ghost btn--xs"
                       onClick={() => void handleToggleArchive()}
-                      disabled={metaBusy}
+                      disabled={actionBusy}
                     >
                       {item.archived ? '恢复' : '归档'}
+                    </button>
+                  )}
+                  {item.archived && item.id !== 'plan' && item.kind !== 'plan' && (
+                    <button
+                      type="button"
+                      className="btn btn--danger-outline btn--xs"
+                      onClick={() => {
+                        setDeleteError(null);
+                        setDeleteOpen(true);
+                      }}
+                      disabled={actionBusy}
+                    >
+                      永久删除
                     </button>
                   )}
                 </div>
@@ -393,6 +426,21 @@ export function ItemView({
                     </div>
                   </form>
                 </div>
+              )}
+
+              {deleteOpen && item.id !== 'plan' && item.kind !== 'plan' && (
+                <DeleteItemModal
+                  title={item.title || item.id}
+                  deleting={deleting}
+                  error={deleteError}
+                  onCancel={() => {
+                    if (!deleting) {
+                      setDeleteOpen(false);
+                      setDeleteError(null);
+                    }
+                  }}
+                  onConfirm={() => void handleConfirmDelete()}
+                />
               )}
             </div>
           )

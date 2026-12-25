@@ -1654,6 +1654,7 @@ export function createAiDeskServer(options = {}) {
       if (!Array.isArray(working.items)) working.items = [];
       const outcome = mutator(working);
       let head = snap.version;
+      let version = snap.version;
       let savedManifest = snap.manifest;
 
       if (outcome.changed) {
@@ -1662,6 +1663,7 @@ export function createAiDeskServer(options = {}) {
         try {
           const putRes = await vault.put(auth.accessToken, MANIFEST_KEY, snap.version, sealed);
           head = putRes.head ?? putRes.version;
+          version = putRes.version;
           savedManifest = working;
         } catch (err) {
           if (err instanceof VaultConflictError && baseVersion === undefined && attempt < maxAttempts - 1) {
@@ -1676,6 +1678,7 @@ export function createAiDeskServer(options = {}) {
       const finalHead = listing.head > 0 ? listing.head : head;
       return {
         head: finalHead,
+        version,
         updateTime: savedManifest.update_time ?? null,
         groups,
         items,
@@ -1812,6 +1815,64 @@ export function createAiDeskServer(options = {}) {
         groups: updated.groups,
         items: updated.items,
         item,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleDeleteItem(req, res, rawItemId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const itemId = decodeItemIdParam(rawItemId);
+    if (itemId === 'plan') {
+      throw new HttpError(400, 'plan-cannot-delete', '内置计划表（plan）禁止删除。');
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const updated = await updateNotebookManifestWithRetry(auth, (working) => {
+        const deletedSet = new Set((working.deleted ?? []).map(String));
+        const rawItem = working.items.find(
+          (i) => isPlainObject(i) && String(i.id ?? '') === itemId && !deletedSet.has(itemId),
+        );
+        if (!rawItem) {
+          throw new HttpError(404, 'not-found', '找不到这一项内容。');
+        }
+        if (isPlanItem(rawItem)) {
+          throw new HttpError(400, 'plan-cannot-delete', '内置计划表（plan）禁止删除。');
+        }
+
+        working.items = working.items.filter(
+          (i) => !(isPlainObject(i) && String(i.id ?? '') === itemId),
+        );
+        const nextDeleted = Array.isArray(working.deleted) ? working.deleted.map(String) : [];
+        if (!nextDeleted.includes(itemId)) {
+          nextDeleted.push(itemId);
+        }
+        working.deleted = nextDeleted;
+
+        return { changed: true, result: { id: itemId } };
+      });
+
+      // 清单墓碑写入成功后，尽力删除底层 Vault 中的条目正文键（忽略 404），防止幽灵复活
+      let finalHead = updated.head;
+      try {
+        const delRes = await vault.delete(auth.accessToken, itemId);
+        if (delRes?.head !== null && delRes?.head !== undefined) {
+          finalHead = Math.max(finalHead, delRes.head);
+        }
+      } catch (err) {
+        log(`[aidesk-bff] best-effort delete item payload failed for ${itemId}: ${err?.name || 'Error'}`);
+      }
+
+      return {
+        ok: true,
+        deleted: true,
+        id: itemId,
+        version: updated.version,
+        head: finalHead,
+        updateTime: updated.updateTime,
+        groups: updated.groups,
+        items: updated.items,
       };
     });
 
@@ -2837,11 +2898,14 @@ export function createAiDeskServer(options = {}) {
         if (req.method === 'PATCH') {
           return await handlePatchItemMeta(req, res, itemMatch[1]);
         }
+        if (req.method === 'DELETE') {
+          return await handleDeleteItem(req, res, itemMatch[1]);
+        }
         return sendJson(
           res,
           405,
-          { ok: false, code: 'method-not-allowed', message: '仅支持 GET、PUT 或 PATCH。' },
-          { allow: 'GET, PUT, PATCH' },
+          { ok: false, code: 'method-not-allowed', message: '仅支持 GET、PUT、PATCH 或 DELETE。' },
+          { allow: 'GET, PUT, PATCH, DELETE' },
         );
       }
 

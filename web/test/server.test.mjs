@@ -1387,3 +1387,190 @@ test('PATCH /api/ai-desk/items/:id 与 POST /api/ai-desk/groups：归档/恢复�
     await world.close();
   }
 });
+
+test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理 Vault 正文、拒绝 plan、404、CSRF 防护与并发 CAS 409 重试', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie },
+    });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+    const deleteHeaders = {
+      cookie,
+      origin: world.bffOrigin,
+      'sec-fetch-site': 'same-origin',
+      'x-csrf-token': csrfToken,
+    };
+
+    // 设置未来 update_time 以验证单调推进（+1000ms）
+    const initManifest = world.vault.readDecrypted('notebook.json');
+    initManifest.update_time = '2099-07-01T08:00:00.000Z';
+    // 同时补充一个不同 id 但 kind === 'plan' 的保护测试项，验证双重校验
+    initManifest.items.push({ id: 'plan_alias', kind: 'plan', title: '备用计划', group: 'sheet', access: 'write' });
+    // 将 doc_readonly 标记为已归档
+    const roEntry = initManifest.items.find((i) => i.id === 'doc_readonly');
+    roEntry.archived = true;
+    roEntry.archived_at = '2026-12-25T10:00:00.000Z';
+    world.vault.seed('notebook.json', initManifest);
+
+    // 1. CSRF / Origin / Sec-Fetch-Site / 未登录防护
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: { ...deleteHeaders, origin: 'https://evil.example' },
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.json.code, 'bad-origin');
+
+    const badFetchSite = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: { ...deleteHeaders, 'sec-fetch-site': 'cross-site' },
+    });
+    assert.equal(badFetchSite.status, 403);
+    assert.equal(badFetchSite.json.code, 'bad-fetch-site');
+
+    const badCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: { cookie, origin: world.bffOrigin, 'sec-fetch-site': 'same-origin' },
+    });
+    assert.equal(badCsrf.status, 403);
+    assert.equal(badCsrf.json.code, 'bad-csrf');
+
+    const unauth = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: { origin: world.bffOrigin, 'sec-fetch-site': 'same-origin', 'x-csrf-token': csrfToken },
+    });
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.json.code, 'not-logged-in');
+
+    // 2. 保护核心单例 plan（id === "plan" 与 kind === "plan" 均拒绝）
+    const delPlan = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delPlan.status, 400);
+    assert.equal(delPlan.json.code, 'plan-cannot-delete');
+
+    const delPlanKind = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan_alias', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delPlanKind.status, 400);
+    assert.equal(delPlanKind.json.code, 'plan-cannot-delete');
+
+    // 3. 不存在、已在 deleted 墓碑中、或保留键返回 404
+    for (const missingId of ['no_such_item', 'doc_deleted', 'notebook.json', 'files.json', 'memory.json']) {
+      const rMissing = await apiJson(world.bffOrigin, `/api/ai-desk/items/${encodeURIComponent(missingId)}`, {
+        method: 'DELETE',
+        headers: deleteHeaders,
+      });
+      assert.equal(rMissing.status, 404, `不存在/已删条目应返回 404: ${missingId}`);
+      assert.equal(rMissing.json.code, 'not-found');
+    }
+
+    // 4. 成功删除已归档的 read 条目：写入 deleted 墓碑、从 items 移除、推进 update_time、清理底层 Vault 键
+    const verBefore = world.vault.getMeta('notebook.json').version;
+    const delRo = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delRo.status, 200);
+    assert.equal(delRo.json.ok, true);
+    assert.equal(delRo.json.deleted, true);
+    assert.equal(delRo.json.id, 'doc_readonly');
+    assert.equal(delRo.json.version, verBefore + 1);
+    assert.equal(delRo.json.updateTime, '2099-07-01T08:00:01.000Z');
+    assert.ok(!delRo.json.items.some((i) => i.id === 'doc_readonly'));
+
+    const mAfterRo = world.vault.readDecrypted('notebook.json');
+    assert.ok(!mAfterRo.items.some((i) => i.id === 'doc_readonly'));
+    assert.ok(mAfterRo.deleted.includes('doc_readonly'));
+    assert.equal(mAfterRo.deleted.filter((id) => id === 'doc_readonly').length, 1);
+    assert.equal(world.vault.readDecrypted('doc_readonly'), null);
+    assert.equal(world.vault.getMeta('doc_readonly')?.deleted, true);
+
+    // 再次删除同一条目返回 404
+    const delRoAgain = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delRoAgain.status, 404);
+
+    // 5. 允许删除 secret 条目与未写入底层 Vault 的空表（忽略底层 Vault 404）
+    const delSecret = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delSecret.status, 200);
+    assert.equal(delSecret.json.deleted, true);
+    assert.equal(world.vault.readDecrypted('doc_secret'), null);
+    assert.equal(world.vault.getMeta('doc_secret')?.deleted, true);
+
+    assert.equal(world.vault.getMeta('sheet_unwritten'), null);
+    const delUnwritten = await apiJson(world.bffOrigin, '/api/ai-desk/items/sheet_unwritten', {
+      method: 'DELETE',
+      headers: deleteHeaders,
+    });
+    assert.equal(delUnwritten.status, 200);
+    assert.equal(delUnwritten.json.deleted, true);
+    assert.ok(world.vault.readDecrypted('notebook.json').deleted.includes('sheet_unwritten'));
+
+    // 6. 并发 CAS 409 重试：拦截首次 PUT notebook.json，抢先由另一设备更新清单后验证重试成功且保留并发变更
+    let interceptedPutCount = 0;
+    const conflictBff = createAiDeskServer({
+      accountUrl: world.accountOrigin,
+      vaultUrl: world.vaultOrigin,
+      internalSecret: world.internalSecret,
+      allowedOrigins: ['https://visuhive.com'],
+      fetchImpl: async (url, init) => {
+        const href = String(url);
+        if (init?.method === 'PUT' && href.endsWith('/api/vault/items/notebook.json') && interceptedPutCount === 0) {
+          interceptedPutCount += 1;
+          const concurrentManifest = world.vault.readDecrypted('notebook.json');
+          concurrentManifest.items.push({
+            id: 'doc_concurrent',
+            kind: 'doc',
+            title: '并发新增文档',
+            group: 'doc',
+            access: 'write',
+          });
+          world.vault.seed('notebook.json', concurrentManifest);
+        }
+        return fetch(url, init);
+      },
+    });
+    const addr = await conflictBff.listen(0, '127.0.0.1');
+    const conflictOrigin = `http://127.0.0.1:${addr.port}`;
+    try {
+      const cBoot = await apiJson(conflictOrigin, '/api/ai-desk/bootstrap', {
+        headers: { cookie },
+      });
+      assert.equal(cBoot.status, 200);
+      const cDel = await apiJson(conflictOrigin, '/api/ai-desk/items/notebook.md', {
+        method: 'DELETE',
+        headers: {
+          cookie,
+          origin: 'https://visuhive.com',
+          'sec-fetch-site': 'same-origin',
+          'x-csrf-token': cBoot.json.csrfToken,
+        },
+      });
+      assert.equal(cDel.status, 200);
+      assert.equal(cDel.json.deleted, true);
+      assert.equal(cDel.json.id, 'notebook.md');
+      assert.equal(interceptedPutCount, 1);
+
+      const finalManifest = world.vault.readDecrypted('notebook.json');
+      assert.ok(!finalManifest.items.some((i) => i.id === 'notebook.md'));
+      assert.ok(finalManifest.deleted.includes('notebook.md'));
+      assert.ok(finalManifest.items.some((i) => i.id === 'doc_concurrent'), '并发 CAS 重试不应丢失另一台设备新增的条目');
+      assert.equal(world.vault.readDecrypted('notebook.md'), null);
+      assert.equal(world.vault.getMeta('notebook.md')?.deleted, true);
+    } finally {
+      await conflictBff.close();
+    }
+  } finally {
+    await world.close();
+  }
+});

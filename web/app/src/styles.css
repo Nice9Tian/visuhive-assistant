@@ -1962,6 +1962,17 @@ button {
   flex-wrap: wrap;
 }
 
+.modal-card__footer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .modal-card__footer-split .modal-card__actions {
   margin-top: 0;
+}
+
+.modal-alert {
+  margin-top: 12px;
 }
