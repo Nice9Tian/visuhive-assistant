@@ -195,3 +195,94 @@ test('深链编码与 AIDESK_PUBLIC_BASE 覆盖（含普通 id、空格、中文
     else process.env.AIDESK_PUBLIC_BASE = prevBase;
   }
 });
+
+test('归档隔离：list / search 默认隐藏已归档，支持 include_archived / archived_only，read 支持直接读非保密已归档项', async () => {
+  const m = w.vault.read('notebook.json');
+  m.items.push(
+    {
+      id: 'doc_arch01',
+      kind: 'doc',
+      title: '历史会议纪要',
+      group: 'grp_a',
+      access: 'write',
+      archived: true,
+      archived_at: '2026-12-20T08:00:00.000Z',
+    },
+    {
+      id: 'doc_arch_sec',
+      kind: 'doc',
+      title: '保密归档日志',
+      group: 'doc',
+      access: 'secret',
+      archived: true,
+      archived_at: '2026-12-20T09:00:00.000Z',
+    },
+  );
+  w.vault.seed('notebook.json', m);
+  w.vault.seed('doc_arch01', { text: '# 历史会议\n归档专属关键词：星云计划' });
+  w.vault.seed('doc_arch_sec', { text: '# 保密归档\n星云计划绝密' });
+
+  // 1. 默认 list 隐藏已归档并在尾部给轻量提示，不暴露 secret 归档项
+  const listDefault = await w.call('visuhive_notebook_list', {});
+  assert.equal(listDefault.isError, false);
+  assert.doesNotMatch(listDefault.text, /doc_arch01|历史会议纪要|doc_arch_sec|保密归档日志/);
+  assert.match(listDefault.text, /另有 1 项在归档箱中.*include_archived=true.*archived_only=true/);
+
+  // 2. include_archived=true 同时包含活跃与已归档，标注 [已归档] 与原分组，仍隐藏 secret
+  const listAll = await w.call('visuhive_notebook_list', { include_archived: true });
+  assert.equal(listAll.isError, false);
+  assert.match(listAll.text, /\| doc_arch01 \| Markdown 文档 \| \[已归档\] 历史会议纪要 \| 工作 \| 读写 \|/);
+  assert.match(listAll.text, /\| notebook\.md \|/);
+  assert.doesNotMatch(listAll.text, /doc_arch_sec|保密归档日志/);
+
+  // 3. archived_only=true 仅列归档箱（优先级高于 include_archived）
+  const listOnly = await w.call('visuhive_notebook_list', { archived_only: true });
+  assert.equal(listOnly.isError, false);
+  assert.match(listOnly.text, /\| doc_arch01 \| Markdown 文档 \| \[已归档\] 历史会议纪要 \| 工作 \| 读写 \|/);
+  assert.doesNotMatch(listOnly.text, /\| notebook\.md \|/);
+  assert.doesNotMatch(listOnly.text, /doc_arch_sec|保密归档日志/);
+
+  // 4. 默认 search 跳过已归档，且不读已归档条目密文
+  const callsBefore = w.stats.vaultCalls.length;
+  const searchDefault = await w.call('visuhive_notebook_search', { query: '星云计划' });
+  assert.equal(searchDefault.isError, false);
+  assert.match(searchDefault.text, /没找到「星云计划」/);
+  assert.match(searchDefault.text, /已跳过归档箱中的 1 项/);
+  const searchCalls = w.stats.vaultCalls.slice(callsBefore);
+  assert.ok(!searchCalls.includes('GET doc_arch01'));
+  assert.ok(!searchCalls.includes('GET doc_arch_sec'));
+
+  // 5. include_archived=true / archived_only=true 搜索归档箱，仍隔离 secret
+  const searchArch = await w.call('visuhive_notebook_search', { query: '星云计划', archived_only: true });
+  assert.equal(searchArch.isError, false);
+  assert.match(searchArch.text, /「历史会议纪要」（id=doc_arch01，\[已归档\]） 第 2 行：归档专属关键词：星云计划/);
+  assert.doesNotMatch(searchArch.text, /doc_arch_sec|绝密/);
+
+  // 6. read 按精确 id 允许直接读非 secret 已归档条目，并在头部注明 [已归档]
+  const readArch = await w.call('visuhive_notebook_read', { id: 'doc_arch01' });
+  assert.equal(readArch.isError, false);
+  assert.match(readArch.text, /^\[已归档\] 「历史会议纪要」（id=doc_arch01，Markdown 文档，分组「工作」，读写）/);
+  assert.match(readArch.text, /星云计划/);
+
+  // secret 归档条目仍不可读
+  const readArchSec = await w.call('visuhive_notebook_read', { id: 'doc_arch_sec' });
+  assert.equal(readArchSec.isError, true);
+  assert.match(readArchSec.text, /没有这一项/);
+
+  // 7. 同名标题时优先匹配活跃项，均归档或多活跃项时提示区分归档状态
+  const m2 = w.vault.read('notebook.json');
+  m2.items.push({
+    id: 'doc_dup_arch',
+    kind: 'doc',
+    title: '文档',
+    group: 'doc',
+    access: 'write',
+    archived: true,
+    archived_at: '2026-12-21T00:00:00.000Z',
+  });
+  w.vault.seed('notebook.json', m2);
+  w.vault.seed('doc_dup_arch', { text: '已归档同名' });
+  const readPreferActive = await w.call('visuhive_notebook_read', { id: '文档' });
+  assert.equal(readPreferActive.isError, false);
+  assert.match(readPreferActive.text, /id=notebook\.md/);
+});

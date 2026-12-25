@@ -57,6 +57,9 @@ const ACCESS_CHOICES = [
   { value: "secret", label: "保密", hint: "AI 看不到" },
 ];
 const accessOf = (item) => (["read", "secret"].includes(item?.access) ? item.access : "write");
+const isPlanItem = (item) => Boolean(item && (item.id === "plan" || item.kind === "plan"));
+const isArchived = (item) => Boolean(item && item.archived === true && !isPlanItem(item));
+let archiveExpanded = false;   // 「归档箱」默认折叠，独立于 notebook_collapsed 以免污染原有折叠配置
 const FOLDER_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2zm6 11h-3v3h-2v-3H8v-2h3v-3h2v3h3v2z"/></svg>`;
 let current = "";        // 当前选中的项：表 / 文档的 id，或 schedule
 let lastOwnItem = "";     // 最近一次选中的记事本自己的项；Hub 里的分页拉回后回到这里
@@ -1266,9 +1269,46 @@ function itemOf(id) {
   return items.find((i) => i.id === id) || GROUPS.flatMap((group) => group.items || []).find((i) => i.id === id) || null;
 }
 
+function buildSideItemButton(item, { groupTitle = "" } = {}) {
+  const b = element("button", "side-item");
+  b.append(element("span", "side-item-title", item.title));
+  b.type = "button";
+  b.dataset.item = item.id;
+  b.dataset.kind = item.kind;
+  if (isArchived(item)) b.dataset.archived = "true";
+  const access = accessOf(item);
+  const choice = ACCESS_CHOICES.find((c) => c.value === access);
+  const parts = [item.kind === "plan" ? `${item.title}（带状态列）` : item.title];
+  if (isArchived(item) && groupTitle) parts.push(`已归档 · 原分组「${groupTitle}」`);
+  if (access !== "write") parts.push(`${choice.label}：${choice.hint}`);
+  b.title = parts.join("\n");
+  if (access !== "write") {
+    b.dataset.access = access;
+    const mark = element("span", "side-access");
+    mark.dataset.access = access;
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", choice.label);
+    mark.innerHTML = ACCESS_ICONS[access];
+    b.append(mark);
+  }
+  b.classList.toggle("is-active", item.id === current);
+  b.addEventListener("click", () => select(item.id));
+  if (["sheet", "plan", "doc"].includes(item.kind)) {
+    b.addEventListener("dblclick", () => renameItem(item));
+    b.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openItemMenu(item, e);
+    });
+  }
+  return b;
+}
+
 function renderSide() {
   const allGroups = resolvedGroups();
   const validKeys = new Set(fileGroups().map((g) => g.key));
+  const groupTitles = new Map(allGroups.map((g) => [g.key, g.label]));
+  const activeItems = items.filter((i) => !isArchived(i));
+  const archivedItems = items.filter((i) => isArchived(i));
   const topBar = element("div", "side-head side-top");
   const addGroupBtn = element("button", "side-add");
   addGroupBtn.id = "notebook-add-group";
@@ -1278,7 +1318,7 @@ function renderSide() {
   addGroupBtn.innerHTML = FOLDER_ICON;
   addGroupBtn.addEventListener("click", () => run(addGroupBtn, () => addGroup(), "新建分组"));
   topBar.append(addGroupBtn);
-  side.replaceChildren(topBar, ...allGroups.map((group) => {
+  const groupBoxes = allGroups.map((group) => {
     const box = element("div", "side-group");
     box.dataset.group = group.key;
     const folded = collapsed.has(group.key);
@@ -1311,40 +1351,43 @@ function renderSide() {
       head.append(more);
     }
     box.append(head);
-    const list = group.items || items.filter((i) => itemGroupKey(i, validKeys) === group.key);
+    const list = group.items || activeItems.filter((i) => itemGroupKey(i, validKeys) === group.key);
     for (const item of list) {
-      const b = element("button", "side-item");
-      b.append(element("span", "side-item-title", item.title));
-      b.type = "button";
-      b.dataset.item = item.id;
-      b.dataset.kind = item.kind;
-      const access = accessOf(item);
-      const choice = ACCESS_CHOICES.find((c) => c.value === access);
-      b.title = (item.kind === "plan" ? `${item.title}（带状态列）` : item.title)
-        + (access === "write" ? "" : `\n${choice.label}：${choice.hint}`);
-      if (access !== "write") {
-        b.dataset.access = access;
-        const mark = element("span", "side-access");
-        mark.dataset.access = access;
-        mark.setAttribute("role", "img");
-        mark.setAttribute("aria-label", choice.label);
-        mark.innerHTML = ACCESS_ICONS[access];
-        b.append(mark);
-      }
-      b.classList.toggle("is-active", item.id === current);
-      b.addEventListener("click", () => select(item.id));
-      if (["sheet", "plan", "doc"].includes(item.kind)) {
-        b.addEventListener("dblclick", () => renameItem(item));
-        b.addEventListener("contextmenu", (e) => {
-          e.preventDefault();
-          openItemMenu(item, e);
-        });
-      }
-      box.append(b);
+      box.append(buildSideItemButton(item));
     }
     if (!list.length) box.append(element("p", "side-empty", group.empty || "点 ＋ 新建"));
     return box;
-  }));
+  });
+
+  if (archivedItems.length > 0) {
+    const archiveBox = element("div", "side-group");
+    archiveBox.dataset.group = "archive";
+    const folded = !archiveExpanded;
+    archiveBox.classList.toggle("is-collapsed", folded);
+    const head = element("div", "side-head");
+    const toggle = element("button", "side-toggle");
+    toggle.type = "button";
+    toggle.title = folded ? "展开归档箱" : "折叠归档箱";
+    toggle.setAttribute("aria-expanded", String(!folded));
+    toggle.innerHTML = CHEVRON_ICON;
+    toggle.append(
+      element("span", "side-label", "归档箱"),
+      element("span", "side-archive-count", String(archivedItems.length)),
+    );
+    toggle.addEventListener("click", () => {
+      archiveExpanded = !archiveExpanded;
+      renderSide();
+    });
+    head.append(toggle);
+    archiveBox.append(head);
+    for (const item of archivedItems) {
+      const origKey = itemGroupKey(item, validKeys);
+      archiveBox.append(buildSideItemButton(item, { groupTitle: groupTitles.get(origKey) || origKey }));
+    }
+    groupBoxes.push(archiveBox);
+  }
+
+  side.replaceChildren(topBar, ...groupBoxes);
 }
 
 function setGroupCollapsed(key, fold) {
@@ -1362,6 +1405,7 @@ function setGroupCollapsed(key, fold) {
 function groupKeyOf(id) {
   const item = itemOf(id);
   if (!item) return "";
+  if (isArchived(item)) return "archive";
   const fixed = GROUPS.find((group) => (group.items || []).some((i) => i.id === id));
   if (fixed) return fixed.key;
   return itemGroupKey(item, new Set(fileGroups().map((g) => g.key)));
@@ -1370,6 +1414,13 @@ function groupKeyOf(id) {
 /** Agent、别的页面或新建切到某一项时，它在折叠的分组里就展开那一组，让用户看得到切到了哪 */
 function reveal(id) {
   const key = groupKeyOf(id);
+  if (key === "archive") {
+    if (!archiveExpanded) {
+      archiveExpanded = true;
+      renderSide();
+    }
+    return;
+  }
   if (key && collapsed.has(key)) setGroupCollapsed(key, false);
 }
 
@@ -1419,6 +1470,17 @@ async function moveItem(item, group) {
   await run(null, () => call("notebook_move", { id: item.id, group }), "移动分组失败");
 }
 
+async function archiveItem(item) {
+  if (isPlanItem(item)) return;
+  const done = await run(null, () => call("notebook_archive", { id: item.id }), "归档失败");
+  if (done) toast(`已将「${item.title}」移入归档箱`);
+}
+
+async function unarchiveItem(item) {
+  const done = await run(null, () => call("notebook_unarchive", { id: item.id }), "取消归档失败");
+  if (done) toast(`已将「${item.title}」恢复至原分组`);
+}
+
 function openGroupMenu(group, e) {
   itemMenu.hidden = true;
   moveMenu.hidden = true;
@@ -1436,6 +1498,11 @@ function openItemMenu(item, e) {
   moveMenu.hidden = true;
   accessMenu.hidden = true;
   itemMenuTarget = item;
+  const archived = isArchived(item);
+  const archiveEntry = itemMenu.querySelector("[data-archive-entry]");
+  const unarchiveEntry = itemMenu.querySelector("[data-unarchive-entry]");
+  if (archiveEntry) archiveEntry.hidden = archived || isPlanItem(item);
+  if (unarchiveEntry) unarchiveEntry.hidden = !archived;
   // 历史版本在 VisuHive 上：没登录就不显示这一项
   itemMenu.querySelector("[data-history-entry]").hidden = !account?.signedIn;
   showMenu(itemMenu, e);
@@ -1521,7 +1588,9 @@ function bindItemMenu() {
     } else if (action === "access") {
       e.stopPropagation();
       openAccessMenu(item, { clientX: rect.left, clientY: rect.top });
-    } else if (action === "history") openHistory(item);
+    } else if (action === "archive") archiveItem(item);
+    else if (action === "unarchive") unarchiveItem(item);
+    else if (action === "history") openHistory(item);
     else if (action === "export") exportItem(item);
     else if (action === "delete") deleteItem(item);
   });
@@ -1791,7 +1860,7 @@ function bindHistory() {
 }
 
 function select(id, save = true) {
-  const item = itemOf(id) || items[0] || GROUPS.find((group) => group.key === "schedule").items[0];
+  const item = itemOf(id) || items.find((i) => !isArchived(i)) || items[0] || GROUPS.find((group) => group.key === "schedule").items[0];
   const previous = itemOf(current);
   // MCP/SSE 切页不一定会像鼠标点击那样先触发编辑区 focusout；隐藏视图前显式提交当前编辑。
   if (previous?.id !== item.id && previous?.kind === "doc") {

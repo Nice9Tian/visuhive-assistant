@@ -1261,3 +1261,129 @@ test('createAiDeskServer：未传 allowedOrigins 时支持 AIDESK_ALLOWED_ORIGIN
     await world.close();
   }
 });
+
+test('PATCH /api/ai-desk/items/:id 与 POST /api/ai-desk/groups：归档/恢复、移动分组、重命名、新建分组、plan 防归档、人类可管 read/secret 与 update_time 单调推进', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie },
+    });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+    const writeHeaders = {
+      cookie,
+      origin: world.bffOrigin,
+      'sec-fetch-site': 'same-origin',
+      'x-csrf-token': csrfToken,
+      'content-type': 'application/json',
+    };
+
+    // 设一个未来时间验证单调推进（+1000ms）
+    const initM = world.vault.readDecrypted('notebook.json');
+    initM.update_time = '2099-06-01T12:00:00.000Z';
+    world.vault.seed('notebook.json', initM);
+
+    // 1. 缺少 CSRF 拒绝
+    const noCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/groups', {
+      method: 'POST',
+      headers: { cookie, origin: world.bffOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '新分组' }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // 2. 新建自定义分组
+    const createGrp = await apiJson(world.bffOrigin, '/api/ai-desk/groups', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ title: '阶段归档' }),
+    });
+    assert.equal(createGrp.status, 201);
+    assert.equal(createGrp.json.ok, true);
+    const newGid = createGrp.json.group.id;
+    assert.match(newGid, /^group_[0-9a-f]{6}$/);
+    assert.equal(createGrp.json.updateTime, '2099-06-01T12:00:01.000Z');
+
+    // 重复分组标题返回 409
+    const dupGrp = await apiJson(world.bffOrigin, '/api/ai-desk/groups', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ title: '阶段归档' }),
+    });
+    assert.equal(dupGrp.status, 409);
+
+    // 3. plan 禁止归档
+    const archPlan = await apiJson(world.bffOrigin, '/api/ai-desk/items/plan', {
+      method: 'PATCH',
+      headers: writeHeaders,
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(archPlan.status, 400);
+    assert.equal(archPlan.json.code, 'plan-cannot-archive');
+
+    // 4. 禁止移入非文件分组 schedule
+    const badMove = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md', {
+      method: 'PATCH',
+      headers: writeHeaders,
+      body: JSON.stringify({ group: 'schedule' }),
+    });
+    assert.equal(badMove.status, 400);
+
+    // 5. 人类本人允许管理 access="read" / "secret" 条目：移动分组 + 重命名 + 归档
+    const patchSecret = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
+      method: 'PATCH',
+      headers: writeHeaders,
+      body: JSON.stringify({ title: '私人备忘（已整理）', group: newGid, archived: true }),
+    });
+    assert.equal(patchSecret.status, 200);
+    assert.equal(patchSecret.json.item.title, '私人备忘（已整理）');
+    assert.equal(patchSecret.json.item.group, newGid);
+    assert.equal(patchSecret.json.item.groupTitle, '阶段归档');
+    assert.equal(patchSecret.json.item.archived, true);
+    assert.ok(patchSecret.json.item.archivedAt);
+    assert.equal(patchSecret.json.updateTime, '2099-06-01T12:00:02.000Z');
+
+    // 验证不写入 deleted，且底层密文完整保留
+    const mAfterArch = world.vault.readDecrypted('notebook.json');
+    assert.ok(!(mAfterArch.deleted || []).includes('doc_secret'));
+    assert.ok(world.vault.readDecrypted('doc_secret').text.length > 0);
+
+    // GET 单条目应包含 archived / archivedAt 字段
+    const getArchItem = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
+      headers: { cookie },
+    });
+    assert.equal(getArchItem.status, 200);
+    assert.equal(getArchItem.json.item.archived, true);
+    assert.ok(getArchItem.json.item.archivedAt);
+
+    // 6. 取消归档恢复原分组
+    const restoreSecret = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
+      method: 'PATCH',
+      headers: writeHeaders,
+      body: JSON.stringify({ archived: false }),
+    });
+    assert.equal(restoreSecret.status, 200);
+    assert.equal(restoreSecret.json.item.archived, false);
+    assert.equal(restoreSecret.json.item.archivedAt, null);
+    assert.equal(restoreSecret.json.item.group, newGid);
+
+    // 7. 若原自定义分组已删，恢复时自动回退到 doc / sheet
+    const mDelGrp = world.vault.readDecrypted('notebook.json');
+    mDelGrp.items.find((i) => i.id === 'doc_secret').archived = true;
+    mDelGrp.items.find((i) => i.id === 'doc_secret').archived_at = '2026-12-25T00:00:00.000Z';
+    mDelGrp.groups = mDelGrp.groups.filter((g) => g.id !== newGid);
+    mDelGrp.deleted_groups = [...(mDelGrp.deleted_groups || []), newGid];
+    world.vault.seed('notebook.json', mDelGrp);
+
+    const restoreFallback = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
+      method: 'PATCH',
+      headers: writeHeaders,
+      body: JSON.stringify({ archived: false }),
+    });
+    assert.equal(restoreFallback.status, 200);
+    assert.equal(restoreFallback.json.item.group, 'doc');
+    assert.equal(restoreFallback.json.item.archived, false);
+  } finally {
+    await world.close();
+  }
+});

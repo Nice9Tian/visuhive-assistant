@@ -246,6 +246,53 @@ class NotebookAccessTests(unittest.TestCase):
         self.assertIn("规章", prompt)
         self.assertIn(self.table.SECRET_VIEW_TITLE, prompt)
 
+    def test_archive_isolation_and_permissions_for_local_agent(self):
+        # 1. 新建自定义分组与普通文档，并归档
+        grp = self.nb.add_group("项目归档")
+        doc_id = self.nb.add("doc", "旧方案", group=grp["id"])["id"]
+        self.nb.doc(doc_id).set("# 旧方案\n归档内容")
+        archived = self.table.notebook_archive(id=doc_id)
+        self.assertTrue(archived["archived"])
+        self.assertTrue(archived["archived_at"])
+        self.assertEqual(archived["group"], grp["id"])
+        self.assertNotIn(doc_id, self.nb.deleted)
+        self.assertEqual(self.nb.doc(doc_id).text(), "# 旧方案\n归档内容")
+
+        # 2. 默认 notebook_list / notebook_read_all / notebook_groups / ai_voice 系统提示均排除已归档项
+        default_list = self.tool("notebook_list")
+        self.assertNotIn("旧方案", default_list)
+        self.assertIn("另有 1 项在归档箱中", default_list)
+        self.assertNotIn("旧方案", self.tool("notebook_read_all"))
+        self.assertNotIn("旧方案", self.tool("notebook_groups"))
+        self.assertNotIn("旧方案", self.table.items_summary())
+
+        # 3. include_archived / archived_only 可查看归档项（仍排除 secret 归档项）
+        self.table.notebook_archive(id=self.secret)
+        arch_only = self.tool("notebook_list", archived_only=True)
+        self.assertIn("旧方案", arch_only)
+        self.assertIn("[已归档]", arch_only)
+        self.assertNotIn("日记", arch_only)
+        self.assertNotIn("规章", arch_only)
+
+        # 4. 本机 Agent 工具校验权限与 plan 防归档
+        with self.assertRaisesRegex(UserError, "计划表格.*不能归档|plan.*不能归档"):
+            self.tool("notebook_archive", id="plan")
+        with self.assertRaisesRegex(UserError, "只读"):
+            self.tool("notebook_archive", id=self.readonly)
+        with self.assertRaisesRegex(UserError, "没有这"):
+            self.tool("notebook_archive", id=self.secret)
+
+        # 5. 本机 Agent 取消归档恢复至原分组；若原自定义分组被删，回退到默认组 doc
+        restored_msg = self.tool("notebook_unarchive", id=doc_id)
+        self.assertIn("恢复至分组「项目归档」", restored_msg)
+        self.assertNotIn("archived", self.nb.item(doc_id))
+        self.assertEqual(self.nb.item(doc_id)["group"], grp["id"])
+
+        self.tool("notebook_archive", id=doc_id)
+        self.nb.remove_group(grp["id"])
+        self.tool("notebook_unarchive", id=doc_id)
+        self.assertEqual(self.nb.item(doc_id)["group"], "doc")
+
 
 if __name__ == "__main__":
     unittest.main()

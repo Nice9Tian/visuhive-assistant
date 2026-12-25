@@ -551,6 +551,51 @@ test('local-bridge 端到端集成：大文件（>4 MiB）分块上传/重试/�
     assert.match(clRawOut, /^Content-Length: \d+\r\n\r\n/);
     const clBody = JSON.parse(clRawOut.split('\r\n\r\n')[1]);
     assert.deepEqual(clBody, { jsonrpc: '2.0', id: 99, result: {} });
+
+    // 5. 校验本机桥无阻塞透传 include_archived / archived_only 与 5 种新 batch 元数据 op
+    const bridgeBatch = await bridge.handleMessage({
+      jsonrpc: '2.0',
+      id: 201,
+      method: 'tools/call',
+      params: {
+        name: 'visuhive_batch_write',
+        arguments: {
+          operations: [
+            { op: 'group_create', title: '本机桥专题' },
+            { op: 'item_move_group', id: 'notebook.md', group: '本机桥专题' },
+            { op: 'item_rename', id: 'notebook.md', new_title: '本机桥重命名文档' },
+            { op: 'item_archive', id: 'notebook.md' },
+          ],
+        },
+      },
+    });
+    assert.ok(!bridgeBatch.result.isError, JSON.stringify(bridgeBatch));
+
+    const bridgeListArch = await bridge.handleMessage({
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'tools/call',
+      params: {
+        name: 'visuhive_notebook_list',
+        arguments: { archived_only: true },
+      },
+    });
+    assert.ok(!bridgeListArch.result.isError);
+    assert.match(bridgeListArch.result.content[0].text, /\[已归档\] 本机桥重命名文档.*本机桥专题/);
+
+    const bridgeUnarch = await bridge.handleMessage({
+      jsonrpc: '2.0',
+      id: 203,
+      method: 'tools/call',
+      params: {
+        name: 'visuhive_batch_write',
+        arguments: {
+          operations: [{ op: 'item_unarchive', id: 'notebook.md' }],
+        },
+      },
+    });
+    assert.ok(!bridgeUnarch.result.isError);
+    assert.equal(world.vault.read('notebook.json').items.find((i) => i.id === 'notebook.md').archived, undefined);
   } finally {
     await bff.close();
     await world.close();

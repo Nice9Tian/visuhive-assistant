@@ -9,13 +9,51 @@ export const MANIFEST = 'notebook.json';
 export const DEFAULT_AIDESK_PUBLIC_BASE = 'https://visuhive.com/ai-desk';
 const KINDS = { sheet: '表格', plan: '计划表格', doc: 'Markdown 文档' };
 const BUILTIN_GROUP_TITLES = { sheet: '表格', doc: 'MD' };
+const ALL_BUILTIN_GROUP_TITLES = { sheet: '表格', doc: 'MD', schedule: '更多' };
 const NOT_FILE_GROUPS = new Set(['schedule', 'hub', 'agent']);
+const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const MAX_TITLE_LEN = 40;
 const PLAN_STATUSES = ['待办', '进行中', '完成', '取消'];
 const ACCESS_LABEL = { write: '读写', read: '只读' };
 const SEARCH_LIMIT = 50;
+const METADATA_OPS = new Set([
+  'item_archive',
+  'item_unarchive',
+  'item_move_group',
+  'item_rename',
+  'group_create',
+]);
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function isPlanItem(item) {
+  return Boolean(item && (String(item.id) === 'plan' || item.kind === 'plan'));
+}
+
+export function isArchivedItem(item) {
+  return Boolean(item && item.archived === true && !isPlanItem(item));
+}
+
+function parseUpdateTimeMs(value) {
+  if (typeof value !== 'string') return NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return NaN;
+  return Date.parse(trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T'));
+}
+
+/** 严格单调推进 notebook.json 的 update_time（ISO-8601 UTC 字符串），确保多端合并必胜。 */
+export function advanceManifestUpdateTime(prevUpdateTime, nowMs = Date.now()) {
+  const prevMs = parseUpdateTimeMs(prevUpdateTime);
+  const nextMs = Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1000 : nowMs;
+  return new Date(nextMs).toISOString();
+}
+
+function filterItemsByArchive(items, { include_archived = false, archived_only = false } = {}) {
+  if (archived_only) return items.filter((i) => isArchivedItem(i));
+  if (include_archived) return items;
+  return items.filter((i) => !isArchivedItem(i));
 }
 
 /** 记事本工具依赖账号鉴权解出的 accessToken 与 32 字节 dataKey；本地静态 Token 模式返回 false 优雅隐藏。 */
@@ -67,6 +105,30 @@ function fileGroups(manifest) {
   return [{ id: 'sheet', title: titles.sheet }, { id: 'doc', title: titles.doc }, ...custom];
 }
 
+function allActiveGroups(manifest) {
+  const raw = Array.isArray(manifest?.groups) ? manifest.groups : [];
+  const deletedGroups = new Set((manifest?.deleted_groups ?? []).map(String));
+  const titles = { ...ALL_BUILTIN_GROUP_TITLES };
+  const custom = [];
+  for (const g of raw) {
+    const id = String(g?.id ?? '').trim();
+    const title = String(g?.title ?? '').trim().slice(0, MAX_TITLE_LEN);
+    if (!id || !title) continue;
+    if (id in ALL_BUILTIN_GROUP_TITLES) {
+      titles[id] = (id === 'schedule' && title === 'Agent管理') ? '更多' : title;
+      continue;
+    }
+    if (NOT_FILE_GROUPS.has(id) || deletedGroups.has(id) || custom.some((c) => c.id === id)) continue;
+    custom.push({ id, title, builtin: false });
+  }
+  return [
+    { id: 'sheet', title: titles.sheet, builtin: true },
+    { id: 'doc', title: titles.doc, builtin: true },
+    ...custom,
+    { id: 'schedule', title: titles.schedule, builtin: true },
+  ];
+}
+
 function groupTitleOf(manifest, item) {
   const groups = fileGroups(manifest);
   const gid = String(item.group ?? '').trim();
@@ -111,7 +173,7 @@ async function loadManifest(vault) {
   return r;
 }
 
-/** 按 id 找（找不到再按唯一的标题找）。保密的和没有的一样回「没有这一项」。 */
+/** 按 id 找（找不到再按唯一的标题找；同名时优先活跃项）。保密的和没有的一样回「没有这一项」。 */
 function findItem(manifest, ref) {
   const want = String(ref ?? '').trim();
   if (!want) throw new ToolError('要给出 id（visuhive_notebook_list 里的那一列）。');
@@ -119,9 +181,17 @@ function findItem(manifest, ref) {
   let item = items.find((i) => String(i.id) === want);
   if (!item) {
     const byTitle = items.filter((i) => String(i.title ?? '') === want);
-    if (byTitle.length === 1) item = byTitle[0];
-    else if (byTitle.length > 1) {
-      throw new ToolError(`有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => i.id).join('、')}`);
+    if (byTitle.length === 1) {
+      item = byTitle[0];
+    } else if (byTitle.length > 1) {
+      const activeByTitle = byTitle.filter((i) => !isArchivedItem(i));
+      if (activeByTitle.length === 1) {
+        item = activeByTitle[0];
+      } else {
+        throw new ToolError(
+          `有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => `${i.id}${isArchivedItem(i) ? '[已归档]' : ''}`).join('、')}`,
+        );
+      }
     }
   }
   if (!item) throw new ToolError(`没有这一项：${want}。先用 visuhive_notebook_list 看有哪些。`);
@@ -159,7 +229,8 @@ export function itemUrl(id, baseUrl) {
 }
 
 function header(manifest, item, baseUrl) {
-  return `「${item.title || item.id}」（id=${item.id}，${KINDS[item.kind]}，分组「${groupTitleOf(manifest, item)}」，${ACCESS_LABEL[accessOf(item)]}）\n在线查看：${itemUrl(item.id, baseUrl)}`;
+  const archiveTag = isArchivedItem(item) ? '[已归档] ' : '';
+  return `${archiveTag}「${item.title || item.id}」（id=${item.id}，${KINDS[item.kind]}，分组「${groupTitleOf(manifest, item)}」，${ACCESS_LABEL[accessOf(item)]}）\n在线查看：${itemUrl(item.id, baseUrl)}`;
 }
 
 async function mapLimit(list, n, fn) {
@@ -184,19 +255,42 @@ export const visuhiveNotebookListTool = defineTool({
   description:
     '用户自己的记事本 / 笔记本 / 笔记 / notebook（VisuHive 记事本，也叫 AI 记事本、WinAuto 记事本）。'
     + '用户问「我的记事本」「我的笔记」「我记过的」「我的计划 / 待办 / 单词表 / 项目」之类的内容时，先用这个工具，不要去 Google Drive、Keep、NotebookLM 找。'
-    + '列出记事本里所有表格和文档：id、类型、名字、分组、读写还是只读。读写之前先列一次拿到 id。',
+    + '默认仅列出未归档活跃项；传 include_archived=true 可同时列出已归档项，传 archived_only=true 仅列出归档箱。读写之前先列一次拿到 id。',
   mode: 'read',
-  inputSchema: { type: 'object', properties: {} },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      include_archived: { type: 'boolean', description: '可选：是否包含归档箱中的条目（默认 false，仅列活跃项）' },
+      archived_only: { type: 'boolean', description: '可选：是否仅列出归档箱中的条目（默认 false，优先级高于 include_archived）' },
+    },
+  },
   isVisible: hasNotebookAuth,
-  async handler(_args, ctx) {
+  async handler(args, ctx) {
     return runWithVaultErrors(async () => {
+      const includeArchived = Boolean(args?.include_archived);
+      const archivedOnly = Boolean(args?.archived_only);
       const vault = requireVault(ctx);
       const { payload: m } = await loadManifest(vault);
-      const items = visibleItems(m);
-      if (!items.length) return '记事本里没有可以看的表格或文档。';
+      const allVisible = visibleItems(m);
+      const archivedCount = allVisible.filter((i) => isArchivedItem(i)).length;
+      const items = filterItemsByArchive(allVisible, {
+        include_archived: includeArchived,
+        archived_only: archivedOnly,
+      });
+      if (!items.length) {
+        if (archivedOnly) return '归档箱里没有可以看的表格或文档。';
+        if (!includeArchived && archivedCount > 0) {
+          return `记事本活跃列表里没有可以看的表格或文档。\n另有 ${archivedCount} 项在归档箱中，传 include_archived=true 或 archived_only=true 可查看。`;
+        }
+        return '记事本里没有可以看的表格或文档。';
+      }
       const lines = ['| id | 类型 | 名字 | 分组 | 权限 | 链接 |', '| --- | --- | --- | --- | --- | --- |'];
       for (const i of items) {
-        lines.push(`| ${mdCell(i.id)} | ${KINDS[i.kind]} | ${mdCell(i.title || i.id)} | ${mdCell(groupTitleOf(m, i))} | ${ACCESS_LABEL[accessOf(i)]} | ${mdCell(itemUrl(i.id, ctx?.aideskPublicBase))} |`);
+        const displayName = isArchivedItem(i) ? `[已归档] ${i.title || i.id}` : (i.title || i.id);
+        lines.push(`| ${mdCell(i.id)} | ${KINDS[i.kind]} | ${mdCell(displayName)} | ${mdCell(groupTitleOf(m, i))} | ${ACCESS_LABEL[accessOf(i)]} | ${mdCell(itemUrl(i.id, ctx?.aideskPublicBase))} |`);
+      }
+      if (!includeArchived && !archivedOnly && archivedCount > 0) {
+        lines.push('', `另有 ${archivedCount} 项在归档箱中，传 include_archived=true 或 archived_only=true 可查看。`);
       }
       return lines.join('\n');
     });
@@ -280,12 +374,15 @@ export const visuhiveNotebookSearchTool = defineTool({
   name: 'visuhive_notebook_search',
   title: 'VisuHive Notebook Search',
   description:
-    '在用户的记事本（VisuHive 记事本）所有能读的表格和文档里搜一段文字（不分大小写），回出现在哪一项、第几行（表格还给第几列）。',
+    '在用户的记事本（VisuHive 记事本）所有能读的表格和文档里搜一段文字（不分大小写），回出现在哪一项、第几行（表格还给第几列）。'
+    + '默认仅检索未归档活跃项；传 include_archived=true 可同时搜索归档箱，传 archived_only=true 仅搜索归档箱。',
   mode: 'read',
   inputSchema: {
     type: 'object',
     properties: {
       query: { type: 'string', description: '要找的文字' },
+      include_archived: { type: 'boolean', description: '可选：是否包含归档箱中的条目（默认 false）' },
+      archived_only: { type: 'boolean', description: '可选：是否仅搜索归档箱中的条目（默认 false，优先级高于 include_archived）' },
     },
     required: ['query'],
   },
@@ -294,10 +391,17 @@ export const visuhiveNotebookSearchTool = defineTool({
     return runWithVaultErrors(async () => {
       const query = String(args.query ?? '').trim();
       if (!query) throw new ToolError('参数 query 不能为空。');
+      const includeArchived = Boolean(args?.include_archived);
+      const archivedOnly = Boolean(args?.archived_only);
       const q = query.toLowerCase();
       const vault = requireVault(ctx);
       const { payload: m } = await loadManifest(vault);
-      const items = visibleItems(m);
+      const allVisible = visibleItems(m);
+      const archivedCount = allVisible.filter((i) => isArchivedItem(i)).length;
+      const items = filterItemsByArchive(allVisible, {
+        include_archived: includeArchived,
+        archived_only: archivedOnly,
+      });
       const hits = [];
       const skipped = [];
       const contents = await mapLimit(items, 6, async (i) => {
@@ -310,7 +414,8 @@ export const visuhiveNotebookSearchTool = defineTool({
       });
       const clip = (s) => (s.length > 200 ? `${s.slice(0, 200)}…` : s);
       items.forEach((item, idx) => {
-        const name = `「${item.title || item.id}」（id=${item.id}）`;
+        const archiveSuffix = isArchivedItem(item) ? '，[已归档]' : '';
+        const name = `「${item.title || item.id}」（id=${item.id}${archiveSuffix}）`;
         if (String(item.title ?? '').toLowerCase().includes(q)) hits.push(`- ${name}：名字里有`);
         const payload = contents[idx];
         if (item.kind === 'doc') {
@@ -330,9 +435,12 @@ export const visuhiveNotebookSearchTool = defineTool({
         }
       });
       const note = skipped.length ? `\n（有 ${skipped.length} 项解不开，没搜：${skipped.join('、')}）` : '';
-      if (!hits.length) return `没找到「${query}」。${note}`;
+      const archiveNote = !includeArchived && !archivedOnly && archivedCount > 0
+        ? `\n（已跳过归档箱中的 ${archivedCount} 项，传 include_archived=true 或 archived_only=true 可检索归档箱）`
+        : '';
+      if (!hits.length) return `没找到「${query}」。${note}${archiveNote}`;
       const more = hits.length > SEARCH_LIMIT ? `\n……还有 ${hits.length - SEARCH_LIMIT} 处，没列出` : '';
-      return `「${query}」出现 ${hits.length} 处：\n${hits.slice(0, SEARCH_LIMIT).join('\n')}${more}${note}`;
+      return `「${query}」出现 ${hits.length} 处：\n${hits.slice(0, SEARCH_LIMIT).join('\n')}${more}${note}${archiveNote}`;
     });
   },
 });
@@ -483,13 +591,17 @@ async function prepareNotebookBatch(entries, ctx) {
     const seenLoadIds = new Set();
     const initialVisible = visibleItems(workingManifest);
     for (const { op } of entries) {
-      if (op.op === 'doc_create') continue;
+      if (op.op === 'doc_create' || METADATA_OPS.has(op.op)) continue;
       const want = typeof op.id === 'string' ? op.id.trim() : '';
       if (!want || declaredRefs.has(want)) continue;
       let hit = initialVisible.find((i) => String(i.id) === want);
       if (!hit) {
         const byTitle = initialVisible.filter((i) => String(i.title ?? '') === want);
         if (byTitle.length === 1) hit = byTitle[0];
+        else if (byTitle.length > 1) {
+          const activeByTitle = byTitle.filter((i) => !isArchivedItem(i));
+          if (activeByTitle.length === 1) hit = activeByTitle[0];
+        }
       }
       if (hit && !seenLoadIds.has(String(hit.id))) {
         seenLoadIds.add(String(hit.id));
@@ -518,6 +630,7 @@ async function prepareNotebookBatch(entries, ctx) {
     const createdDocs = []; // [{ id, refId, entry, groupTitle, baseVersion }]
     const createdIdSet = new Set();
     const refMap = new Map(); // ref_id -> generatedDocId
+    const manifestMutations = []; // [{ op, ... }] 仅当存在清单元数据变更时记录并在 Phase 2 重演
     const stepPlans = [];
 
     for (const { index, op } of entries) {
@@ -529,7 +642,7 @@ async function prepareNotebookBatch(entries, ctx) {
         });
       };
 
-      const resolveTarget = (rawRef) => {
+      const resolveTarget = (rawRef, { checkUnreadable = true } = {}) => {
         if (typeof rawRef !== 'string' || !rawRef.trim()) {
           fail('缺少必填参数 id。');
         }
@@ -543,9 +656,15 @@ async function prepareNotebookBatch(entries, ctx) {
           item = items.find((i) => String(i.id) === want) || null;
           if (!item) {
             const byTitle = items.filter((i) => String(i.title ?? '') === want);
-            if (byTitle.length === 1) item = byTitle[0];
-            else if (byTitle.length > 1) {
-              fail(`有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => i.id).join('、')}`);
+            if (byTitle.length === 1) {
+              item = byTitle[0];
+            } else if (byTitle.length > 1) {
+              const activeByTitle = byTitle.filter((i) => !isArchivedItem(i));
+              if (activeByTitle.length === 1) {
+                item = activeByTitle[0];
+              } else {
+                fail(`有 ${byTitle.length} 项都叫「${want}」，请用 id：${byTitle.map((i) => `${i.id}${isArchivedItem(i) ? '[已归档]' : ''}`).join('、')}`);
+              }
             }
           }
         }
@@ -554,7 +673,7 @@ async function prepareNotebookBatch(entries, ctx) {
           fail(`「${item.title || item.id}」是只读的，不能改。`);
         }
         const id = String(item.id);
-        if (unreadableErrors.has(id)) {
+        if (checkUnreadable && unreadableErrors.has(id)) {
           fail(unreadableErrors.get(id));
         }
         return { item, id, isCreated: createdIdSet.has(id) };
@@ -795,6 +914,166 @@ async function prepareNotebookBatch(entries, ctx) {
           summary: `向「${item.title || id}」追加 ${parsedRows.length} 行（第 ${startRow}${endRow > startRow ? `–${endRow}` : ''} 行） ${url}`,
           data: { id, start_row: startRow, end_row: endRow, count: parsedRows.length, url },
         });
+      } else if (opName === 'item_archive') {
+        const { item, id } = resolveTarget(op.id, { checkUnreadable: false });
+        if (isPlanItem(item)) {
+          fail('内置计划表格（plan）禁止归档。');
+        }
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        if (isArchivedItem(item)) {
+          stepPlans.push({
+            index,
+            summary: `条目「${item.title || id}」（id=${id}）已在归档箱中 ${url}`,
+            data: {
+              id,
+              archived: true,
+              ...(item.archived_at ? { archived_at: item.archived_at } : {}),
+              already_archived: true,
+              url,
+            },
+          });
+        } else {
+          const archivedAt = new Date().toISOString();
+          item.archived = true;
+          item.archived_at = archivedAt;
+          manifestMutations.push({ op: 'item_archive', id, archivedAt });
+          stepPlans.push({
+            index,
+            summary: `归档「${item.title || id}」（id=${id}，原分组「${groupTitleOf(workingManifest, item)}」） ${url}`,
+            data: { id, archived: true, archived_at: archivedAt, group: item.group || (item.kind === 'doc' ? 'doc' : 'sheet'), url },
+          });
+        }
+      } else if (opName === 'item_unarchive') {
+        const { item, id } = resolveTarget(op.id, { checkUnreadable: false });
+        const validGroupIds = new Set(fileGroups(workingManifest).map((g) => g.id));
+        const fallbackGroup = item.kind === 'doc' ? 'doc' : 'sheet';
+        const restoredGroup = (typeof item.group === 'string' && validGroupIds.has(item.group.trim()))
+          ? item.group.trim()
+          : fallbackGroup;
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        if (!isArchivedItem(item)) {
+          stepPlans.push({
+            index,
+            summary: `条目「${item.title || id}」（id=${id}）当前未归档 ${url}`,
+            data: { id, archived: false, group: restoredGroup, already_active: true, url },
+          });
+        } else {
+          delete item.archived;
+          delete item.archived_at;
+          item.group = restoredGroup;
+          manifestMutations.push({ op: 'item_unarchive', id });
+          const groupTitle = groupTitleOf(workingManifest, item);
+          stepPlans.push({
+            index,
+            summary: `取消归档「${item.title || id}」（id=${id}，恢复至分组「${groupTitle}」） ${url}`,
+            data: { id, archived: false, group: restoredGroup, group_title: groupTitle, url },
+          });
+        }
+      } else if (opName === 'item_move_group') {
+        if (typeof op.group !== 'string' || !op.group.trim()) {
+          fail('item_move_group 缺少非空字符串参数 group。');
+        }
+        const { item, id } = resolveTarget(op.id, { checkUnreadable: false });
+        const groupRef = op.group.trim();
+        const nonFileGroups = allActiveGroups(workingManifest).filter((g) => NOT_FILE_GROUPS.has(g.id));
+        if (
+          NOT_FILE_GROUPS.has(groupRef)
+          || groupRef === 'Agent管理'
+          || nonFileGroups.some((g) => g.title === groupRef)
+        ) {
+          fail(`不能将文件移动到非文件分组「${groupRef}」。`);
+        }
+        const groups = fileGroups(workingManifest);
+        const hit = groups.find((g) => g.id === groupRef) || groups.find((g) => g.title === groupRef);
+        if (!hit) {
+          fail(`没有分组「${groupRef}」。现有分组：${groups.map((g) => `${g.id}=${g.title}`).join('、')}`);
+        }
+        item.group = hit.id;
+        manifestMutations.push({ op: 'item_move_group', id, groupId: hit.id });
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `移动「${item.title || id}」（id=${id}）到分组「${hit.title}」 ${url}`,
+          data: { id, group: hit.id, group_title: hit.title, url },
+        });
+      } else if (opName === 'item_rename') {
+        const rawTitle = op.new_title !== undefined && op.new_title !== null ? op.new_title : op.title;
+        if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
+          fail('item_rename 缺少非空字符串参数 new_title。');
+        }
+        const newTitle = rawTitle.trim();
+        if (newTitle.length > MAX_TITLE_LEN) {
+          fail(`标题长度不能超过 ${MAX_TITLE_LEN} 个字符（当前 ${newTitle.length} 字符）。`);
+        }
+        const { item, id } = resolveTarget(op.id, { checkUnreadable: false });
+        const oldTitle = item.title || id;
+        item.title = newTitle;
+        manifestMutations.push({ op: 'item_rename', id, newTitle });
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `重命名「${oldTitle}」为「${newTitle}」（id=${id}） ${url}`,
+          data: { id, old_title: oldTitle, title: newTitle, new_title: newTitle, url },
+        });
+      } else if (opName === 'group_create') {
+        const rawTitle = op.title !== undefined && op.title !== null ? op.title : op.group;
+        if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
+          fail('group_create 缺少非空字符串参数 title。');
+        }
+        const title = rawTitle.trim();
+        if (title.length > MAX_TITLE_LEN) {
+          fail(`分组名称长度不能超过 ${MAX_TITLE_LEN} 个字符（当前 ${title.length} 字符）。`);
+        }
+        const activeGroups = allActiveGroups(workingManifest);
+        if (activeGroups.some((g) => g.title === title)) {
+          fail(`分组「${title}」已存在。`);
+        }
+        const usedGroupIds = new Set([
+          ...activeGroups.map((g) => g.id),
+          ...Object.keys(ALL_BUILTIN_GROUP_TITLES),
+          ...NOT_FILE_GROUPS,
+        ]);
+        let gid;
+        if (op.id !== undefined && op.id !== null && op.id !== '') {
+          if (typeof op.id !== 'string' || !op.id.trim()) {
+            fail('参数 id 必须是非空字符串。');
+          }
+          gid = op.id.trim();
+          if (gid in ALL_BUILTIN_GROUP_TITLES || NOT_FILE_GROUPS.has(gid)) {
+            fail(`分组 id「${gid}」为内置保留标识，不可用作自定义分组。`);
+          }
+          if (!GROUP_ID_RE.test(gid)) {
+            fail('自定义分组 id 仅支持 1-40 位字母、数字、下划线或短横线。');
+          }
+          if (usedGroupIds.has(gid)) {
+            fail(`分组 id「${gid}」已存在。`);
+          }
+        } else {
+          const deletedGroupIds = new Set((workingManifest.deleted_groups ?? []).map(String));
+          do {
+            gid = `group_${randomBytes(3).toString('hex')}`;
+          } while (usedGroupIds.has(gid) || deletedGroupIds.has(gid));
+        }
+
+        if (!Array.isArray(workingManifest.groups)) {
+          workingManifest.groups = allActiveGroups(workingManifest);
+        }
+        const newGroup = { id: gid, title, builtin: false };
+        const scheduleIdx = workingManifest.groups.findIndex((g) => String(g?.id ?? '').trim() === 'schedule');
+        if (scheduleIdx >= 0) {
+          workingManifest.groups.splice(scheduleIdx, 0, newGroup);
+        } else {
+          workingManifest.groups.push(newGroup);
+        }
+        if (Array.isArray(workingManifest.deleted_groups)) {
+          workingManifest.deleted_groups = workingManifest.deleted_groups.filter((d) => String(d) !== gid);
+        }
+        manifestMutations.push({ op: 'group_create', id: gid, title });
+        stepPlans.push({
+          index,
+          summary: `新建分组「${title}」（id=${gid}）`,
+          data: { id: gid, title },
+        });
       } else {
         fail(`不支持的操作类型 "${opName}"。`);
       }
@@ -807,29 +1086,101 @@ async function prepareNotebookBatch(entries, ctx) {
       workingPayloads,
       dirtyExisting: [...dirtyExisting],
       createdDocs,
+      manifestMutations,
       stepPlans,
     };
   });
 }
 
-async function commitManifestWithRetry(vault, manifestSnap, createdDocs) {
-  const newEntries = createdDocs.map((d) => d.entry);
+function applyManifestChanges(basePayload, createdDocs, manifestMutations) {
+  const nextManifest = structuredClone(basePayload);
+  if (!Array.isArray(nextManifest.items)) nextManifest.items = [];
+
+  // 1. 先应用新建分组，确保后续新文档或移动分组可引用该分组
+  for (const mut of manifestMutations) {
+    if (mut.op !== 'group_create') continue;
+    if (!Array.isArray(nextManifest.groups)) {
+      nextManifest.groups = allActiveGroups(nextManifest);
+    }
+    const active = allActiveGroups(nextManifest);
+    if (active.some((g) => g.id === mut.id)) continue;
+    if (active.some((g) => g.title === mut.title)) {
+      throw new ToolError(`分组「${mut.title}」刚被其他设备创建，请重试。`, { code: 'MANIFEST_CONFLICT' });
+    }
+    const newGroup = { id: mut.id, title: mut.title, builtin: false };
+    const scheduleIdx = nextManifest.groups.findIndex((g) => String(g?.id ?? '').trim() === 'schedule');
+    if (scheduleIdx >= 0) nextManifest.groups.splice(scheduleIdx, 0, newGroup);
+    else nextManifest.groups.push(newGroup);
+    if (Array.isArray(nextManifest.deleted_groups)) {
+      nextManifest.deleted_groups = nextManifest.deleted_groups.filter((d) => String(d) !== mut.id);
+    }
+  }
+
+  // 2. 追加本次新建文档（避免重复追加）
+  const existingIdSet = new Set(nextManifest.items.map((i) => String(i?.id)));
+  for (const doc of createdDocs) {
+    if (!existingIdSet.has(doc.entry.id)) {
+      nextManifest.items.push(structuredClone(doc.entry));
+      existingIdSet.add(doc.entry.id);
+    }
+  }
+
+  // 3. 按顺序应用条目级元数据变更（重校验最新清单的权限与分组有效性）
+  const deletedSet = new Set((nextManifest.deleted ?? []).map(String));
+  const validGroupIds = new Set(fileGroups(nextManifest).map((g) => g.id));
+  for (const mut of manifestMutations) {
+    if (mut.op === 'group_create') continue;
+    const item = nextManifest.items.find((i) => i && String(i.id) === mut.id && !deletedSet.has(String(i.id)));
+    if (!item || accessOf(item) === 'secret') {
+      throw new ToolError(`条目「${mut.id}」在最新清单中已不存在或不可访问，请重试。`, { code: 'MANIFEST_CONFLICT' });
+    }
+    if (accessOf(item) !== 'write') {
+      throw new ToolError(`条目「${item.title || mut.id}」已被设为只读，不能修改。`, { code: 'MANIFEST_CONFLICT' });
+    }
+    if (mut.op === 'item_archive') {
+      if (isPlanItem(item)) {
+        throw new ToolError('内置计划表格（plan）禁止归档。', { code: 'PLAN_CANNOT_ARCHIVE' });
+      }
+      if (!isArchivedItem(item)) {
+        item.archived = true;
+        item.archived_at = mut.archivedAt;
+      }
+    } else if (mut.op === 'item_unarchive') {
+      delete item.archived;
+      delete item.archived_at;
+      const fallback = item.kind === 'doc' ? 'doc' : 'sheet';
+      const curGroup = String(item.group ?? '').trim();
+      item.group = validGroupIds.has(curGroup) ? curGroup : fallback;
+    } else if (mut.op === 'item_move_group') {
+      if (!validGroupIds.has(mut.groupId)) {
+        throw new ToolError(`目标分组「${mut.groupId}」刚被删除，请重试。`, { code: 'MANIFEST_CONFLICT' });
+      }
+      item.group = mut.groupId;
+    } else if (mut.op === 'item_rename') {
+      item.title = mut.newTitle;
+    }
+  }
+
+  // 凡修改清单元数据，严格单调推进 update_time；单纯 doc_create 保持原 update_time 兼容既有行为
+  if (manifestMutations.length > 0) {
+    nextManifest.update_time = advanceManifestUpdateTime(basePayload.update_time);
+  }
+  return nextManifest;
+}
+
+async function commitManifestWithRetry(vault, manifestSnap, createdDocs, manifestMutations) {
   let curSnap = manifestSnap;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const basePayload = curSnap.payload;
     if (!basePayload || typeof basePayload !== 'object') {
-      throw new ToolError('清单不见了，没能登记新文档。', { code: 'MANIFEST_MISSING' });
+      throw new ToolError('清单不见了，没能更新清单。', { code: 'MANIFEST_MISSING' });
     }
-    const existingItems = Array.isArray(basePayload.items) ? basePayload.items : [];
-    const existingIdSet = new Set(existingItems.map((i) => String(i?.id)));
-    const toAppend = newEntries.filter((e) => !existingIdSet.has(e.id));
-    // 严格保持最新清单的 update_time 和其它字段不变
-    const nextManifest = { ...basePayload, items: [...existingItems, ...toAppend] };
+    const nextManifest = applyManifestChanges(basePayload, createdDocs, manifestMutations);
     try {
       await vault.write(MANIFEST, curSnap.version, nextManifest);
       return;
     } catch (e) {
-      if (!(e instanceof Conflict) || attempt >= 1) {
+      if (!(e instanceof Conflict) || attempt >= 2) {
         if (e instanceof Conflict) {
           throw new ToolError('清单 notebook.json 刚被别的设备连续修改，请稍后重试。', { code: 'MANIFEST_CONFLICT' });
         }
@@ -850,6 +1201,7 @@ async function commitNotebookBatch(prepared, ctx, attempt = 0) {
       workingPayloads,
       dirtyExisting,
       createdDocs,
+      manifestMutations,
       stepPlans,
     } = prepared;
 
@@ -912,9 +1264,9 @@ async function commitNotebookBatch(prepared, ctx, attempt = 0) {
       }
     }
 
-    // 3. 若有新建文档，最后更新 notebook.json 清单（撞 409 重读最新清单仅追加新条目）
-    if (createdDocs.length > 0) {
-      await commitManifestWithRetry(vault, manifestSnap, createdDocs);
+    // 3. 若有新建文档或清单元数据修改，最后更新 notebook.json 清单（撞 409 重读最新清单并重演）
+    if (createdDocs.length > 0 || manifestMutations.length > 0) {
+      await commitManifestWithRetry(vault, manifestSnap, createdDocs, manifestMutations);
     }
 
     return { results: stepPlans };
@@ -930,8 +1282,17 @@ export const notebookBatchHandler = {
     'doc_patch',
     'table_update_row',
     'table_append_rows',
+    'item_archive',
+    'item_unarchive',
+    'item_move_group',
+    'item_rename',
+    'group_create',
   ],
   opProperties: {
+    new_title: {
+      type: 'string',
+      description: '重命名后的新标题（item_rename 使用，非空且不超过 40 字符）',
+    },
     rows: {
       type: 'array',
       description: '批量追加的二维行数组（每行是单元格值数组，如 [["待办", "任务A", "2026-12-12", "备注"]]）',
@@ -941,7 +1302,8 @@ export const notebookBatchHandler = {
       },
     },
   },
-  description: 'VisuHive AI 记事本批量原子写入（doc_create / doc_write / doc_append / doc_patch / table_update_row / table_append_rows）',
+  description:
+    'VisuHive AI 记事本批量原子写入（doc_create / doc_write / doc_append / doc_patch / table_update_row / table_append_rows / item_archive / item_unarchive / item_move_group / item_rename / group_create）',
   isVisible: hasNotebookAuth,
   prepare: prepareNotebookBatch,
   commit: commitNotebookBatch,

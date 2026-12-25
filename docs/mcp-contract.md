@@ -37,13 +37,19 @@
 - `GET /api/vault/items/<key>/versions/<n>` → `{ item: { key, version, updatedAt, deleted, writer, data|null } }`；没有（被裁掉）→ 404 `no-version`。
 - 撤销 = 客户端取旧版、当新版本写回去（历史本身不改，撤销也能再撤销）。
 
-## 3. 清单里的属性
+## 3. 清单里的属性与归档状态
 
-`notebook.json` 的 `items[]` 加 `access`：`"write"`（读写，缺省，没写就是它）、`"read"`（只读）、`"secret"`（保密）。
-两台合并时和 title 一样取较新的一边。约束对象是**大模型**（在线 MCP 和本机 Agent 的工具、系统提示），用户自己在界面上照常编辑：
-- secret：不列出、不能读（回「没有这一项」）、不能写，搜索也不搜它；本机 Agent 系统提示里的清单也不出现。
-- read：能列能读，写一律拒绝（「这一项是只读的」）。
-- write：都行。
+- `notebook.json` 的 `items[]` 加 `access`：`"write"`（读写，缺省，没写就是它）、`"read"`（只读）、`"secret"`（保密）。
+  两台合并时和 title 一样取较新的一边。约束对象是**大模型**（在线 MCP 和本机 Agent 的工具、系统提示），用户自己在界面上照常编辑：
+  - secret：不列出、不能读（回「没有这一项」）、不能写，搜索也不搜它；本机 Agent 系统提示里的清单也不出现。
+  - read：能列能读，写一律拒绝（「这一项是只读的」）。
+  - write：都行。
+- `notebook.json` 的 `items[]` 加归档状态字段：`archived?: boolean`（缺省或 `false` 为活跃项；仅 `true` 时写入清单）与 `archived_at?: string`（归档时的 ISO-8601 时间戳；取消归档时移除）。
+  - 归档**严禁**写入 `deleted` 删除墓碑，底层密文、本地文件与 `item_versions` 历史版本保持原样；同时保留原 `group`，取消归档时恢复回原分组（原自定义分组若已被删除，回退至 `doc` / `sheet`）。
+  - 内置核心单例计划表 `id === "plan"`（或 `kind === "plan"`）三端统一禁止归档。
+- 跨端 `update_time` 兼容与单调推进：
+  - Python 桌面端 `parse_update_time` 同时兼容带 `Z`、带 `±HH:MM` 偏移量及历史无时区本地字符串（无时区按本机时区补齐再转 UTC aware `datetime`），`current_update_time()` 输出带时区的 ISO-8601 字符串。
+  - Node 端（在线 MCP 与 AI Desk BFF）凡修改 `notebook.json` 清单元数据（归档、取消归档、移动分组、重命名、新建分组），将 `manifest.update_time` 严格单调推进（若原时间 >= `Date.now()` 则取 `原时间 + 1000ms` 的 ISO 字符串）。
 
 ## 4. 加密格式（Python vh_crypto 已有，Node 版要逐字节兼容到能互解）
 
@@ -57,16 +63,17 @@
 - 环境变量：`VAULT_ORIGIN`（缺省 `http://127.0.0.1:8850`）；网关侧另有 `MCP_PORT`（8862）、`MCP_HOST`（127.0.0.1）、`ACCOUNT_ORIGIN`（http://127.0.0.1:8790）、`MCP_INTERNAL_SECRET_FILE`、`ASSISTANT_PLUGIN_MODULE`。
 - 认人：网关拿 `mcpk_...` 调内部 resolve（结果缓存到 accessToken 过期前 20 秒），经 `ctx.auth` 传给插件构造 `vaultSession`（401 自动触发 `ctx.auth.reauth()` 重试一次）；纯本地静态 `sec_...` Token 模式下记事本工具与批量处理器自动隐藏。
 - 只读工具（均由 `defineTool({ mode: 'read' })` 强制输出 `readOnlyHint: true, destructiveHint: false`）：
-  - `visuhive_notebook_list`
-  - `visuhive_notebook_read(id, start_line?, end_line?)`
-  - `visuhive_notebook_search(query)`
-- 写入统一收口至公共网关暴露的 `visuhive_batch_write({ operations })`（旧的 5 个单步写工具已下线），由 `notebookBatchHandler` 注册 6 种 `op`：
-  `doc_create(title, content, group?, ref_id?)`、`doc_write(id, content)`、`doc_append(id, text)`、`doc_patch(id, old_text, new_text, heading?)`、`table_update_row(id, cells, row?, where?)`、`table_append_rows(id, rows)`。
-  Phase 1 全量快照预演校验（任一项失败整批零落盘）；Phase 2 按条目 `id` 归并单次带 `baseVersion` 写入（首笔 409 自动整批重试一次，中途 409 补偿回滚已写既有条目；`doc_create` 更新清单时保持 `update_time` 不变）。
+  - `visuhive_notebook_list(include_archived?, archived_only?)`（默认仅列活跃未归档项；支持按需查看或仅看归档箱，已归档项标注 `[已归档]` 及原分组）
+  - `visuhive_notebook_read(id, start_line?, end_line?)`（按 `id` 或唯一标题读取，允许直接读取非 `secret` 的已归档条目并在头部标注 `[已归档]`）
+  - `visuhive_notebook_search(query, include_archived?, archived_only?)`（默认仅检索活跃未归档项）
+- 写入统一收口至公共网关暴露的 `visuhive_batch_write({ operations })`（旧的 5 个单步写工具已下线），由 `notebookBatchHandler` 注册 11 种 `op`：
+  - 内容操作：`doc_create(title, content, group?, ref_id?)`、`doc_write(id, content)`、`doc_append(id, text)`、`doc_patch(id, old_text, new_text, heading?)`、`table_update_row(id, cells, row?, where?)`、`table_append_rows(id, rows)`。
+  - 目录与清单元数据操作：`item_archive(id)`、`item_unarchive(id)`、`item_move_group(id, group)`、`item_rename(id, new_title)`、`group_create(title, id?)`（支持同批次先建分组再移入或新建文档；严守 `plan` 防归档及 `read`/`secret` 权限硬拦截；写入清单时单调推进 `update_time`）。
+  Phase 1 全量快照预演校验（任一项失败整批零落盘）；Phase 2 按条目 `id` 归并单次带 `baseVersion` 写入（首笔 409 自动整批重试一次，中途 409 补偿回滚已写既有条目；清单写撞 409 自动重读并重试）。
 
 ## 6. 桌面（Win_Auto）
 
-- 清单 `access` 字段：读本机/合并/同步都保留；侧边栏右键「属性」→ 读写 / 只读 / 保密，侧边栏项上有标记。
-- 本机 Agent 工具（notebook_* / table_* / doc_* / 组件 Notebook）和 ai_voice 系统提示里的清单照第 3 节约束。
+- 清单 `access` 与 `archived` / `archived_at` 字段：读本机/合并/同步都保留；侧边栏右键「属性」→ 读写 / 只读 / 保密，侧边栏项上有标记；侧边栏常规分组默认隐藏已归档条目并在末尾提供独立的「归档箱」折叠分组，右键菜单支持「归档」（`plan` 除外）与「取消归档（恢复至原分组）」。
+- 本机 Agent 工具（notebook_* / table_* / doc_* / 组件 Notebook）和 ai_voice 系统提示里的清单照第 3 节约束，默认排除已归档条目。
 - 历史：侧边栏右键「历史版本…」（登录了才有）：列 vault 的版本（时间、谁改的：这台电脑 / 别的设备名 / 在线 MCP·密钥名），
   选一版看内容，「恢复到这一版」= 当新版本写回（经同步引擎）。`visuhive_account` 加 `visuhive_versions(key)`、`visuhive_version(key, version)`、`visuhive_restore(key, version)`。
