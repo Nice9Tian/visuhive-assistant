@@ -3,6 +3,7 @@ import type {
   BootstrapResponse,
   CreateGroupResponse,
   DeleteFileResponse,
+  DeleteItemResponse,
   DeleteMemoryResponse,
   FilesResponse,
   ItemDiffResponse,
@@ -167,6 +168,18 @@ export function patchItemMeta(
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify(body),
+  });
+}
+
+export function deleteItem(
+  id: string,
+  params: { csrfToken: string },
+): Promise<DeleteItemResponse> {
+  return requestJson<DeleteItemResponse>(`/api/ai-desk/items/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      'x-csrf-token': params.csrfToken,
+    },
   });
 }
 

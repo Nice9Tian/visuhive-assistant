@@ -9,6 +9,7 @@ import type {
   ManifestItemSummary,
   MemoryManifestItem,
 } from '../types.ts';
+import { DeleteItemModal } from './DeleteItemModal.tsx';
 import { getFileTypeBadge } from './FileView.tsx';
 
 interface ListViewProps {
@@ -21,6 +22,7 @@ interface ListViewProps {
   refreshing: boolean;
   error: string | null;
   itemMetaBusy: boolean;
+  itemDeleting: boolean;
   files: FileManifestItem[];
   filesUsage: BlobUsageInfo | null;
   selectedFileId: string | null;
@@ -39,6 +41,7 @@ interface ListViewProps {
     patch: { archived?: boolean; group?: string; title?: string },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
   onCreateGroup: (title: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  onDeleteItem: (id: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   onOpenFile: (file: FileManifestItem) => void;
   onOpenMemory: (memory: MemoryManifestItem) => void;
   onCreateMemory: () => void;
@@ -62,6 +65,7 @@ export function ListView({
   refreshing,
   error,
   itemMetaBusy,
+  itemDeleting,
   files,
   filesUsage,
   selectedFileId,
@@ -77,6 +81,7 @@ export function ListView({
   onOpenItem,
   onPatchItemMeta,
   onCreateGroup,
+  onDeleteItem,
   onOpenFile,
   onOpenMemory,
   onCreateMemory,
@@ -92,12 +97,18 @@ export function ListView({
   const [newGroupTitle, setNewGroupTitle] = useState('');
   const [groupModalError, setGroupModalError] = useState<string | null>(null);
 
-  // 条目管理弹窗（重命名、移动分组、归档/恢复）
+  // 条目管理弹窗（重命名、移动分组、归档/恢复、永久删除）
   const [managingItem, setManagingItem] = useState<ManifestItemSummary | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editGroup, setEditGroup] = useState('');
   const [manageError, setManageError] = useState<string | null>(null);
   const [quickError, setQuickError] = useState<string | null>(null);
+
+  // 永久删除二次确认弹窗
+  const [deletingTarget, setDeletingTarget] = useState<ManifestItemSummary | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const itemBusy = itemMetaBusy || itemDeleting;
 
   const activeItems = useMemo(() => items.filter((item) => !item.archived), [items]);
   const archivedItems = useMemo(() => items.filter((item) => Boolean(item.archived)), [items]);
@@ -222,6 +233,23 @@ export function ListView({
     const res = await onPatchItemMeta(item.id, { archived: false });
     if (!res.ok) {
       setQuickError(res.error);
+    }
+  };
+
+  const openDeleteConfirm = (item: ManifestItemSummary) => {
+    if (item.id === 'plan' || item.kind === 'plan') return;
+    setDeleteError(null);
+    setDeletingTarget(item);
+  };
+
+  const handleConfirmDeleteItem = async () => {
+    if (!deletingTarget || itemDeleting) return;
+    setDeleteError(null);
+    const res = await onDeleteItem(deletingTarget.id);
+    if (res.ok) {
+      setDeletingTarget(null);
+    } else {
+      setDeleteError(res.error);
     }
   };
 
@@ -588,16 +616,27 @@ export function ListView({
                                         type="button"
                                         className="btn btn--secondary btn--xs"
                                         onClick={() => void handleQuickRestore(item)}
-                                        disabled={itemMetaBusy}
+                                        disabled={itemBusy}
                                       >
                                         恢复
                                       </button>
+                                      {item.id !== 'plan' && item.kind !== 'plan' && (
+                                        <button
+                                          type="button"
+                                          className="btn btn--danger-outline btn--xs"
+                                          data-delete-item={item.id}
+                                          onClick={() => openDeleteConfirm(item)}
+                                          disabled={itemBusy}
+                                        >
+                                          删除
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         className="item-card-more"
                                         data-manage-item={item.id}
                                         onClick={() => openManageModal(item)}
-                                        disabled={itemMetaBusy}
+                                        disabled={itemBusy}
                                         aria-label="更多操作"
                                         title="重命名或移动分组"
                                       >
@@ -705,14 +744,30 @@ export function ListView({
 
                   <div className="modal-card__footer-split">
                     {managingItem.id !== 'plan' && managingItem.kind !== 'plan' ? (
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--compact"
-                        onClick={() => void handleToggleArchiveFromModal()}
-                        disabled={itemMetaBusy}
-                      >
-                        {managingItem.archived ? '恢复到原分组' : '移入归档箱'}
-                      </button>
+                      <div className="modal-card__footer-left">
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--compact"
+                          onClick={() => void handleToggleArchiveFromModal()}
+                          disabled={itemBusy}
+                        >
+                          {managingItem.archived ? '恢复到原分组' : '移入归档箱'}
+                        </button>
+                        {managingItem.archived && (
+                          <button
+                            type="button"
+                            className="btn btn--danger-outline btn--compact"
+                            onClick={() => {
+                              const target = managingItem;
+                              setManagingItem(null);
+                              openDeleteConfirm(target);
+                            }}
+                            disabled={itemBusy}
+                          >
+                            永久删除
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <span className="meta-text">计划表不可归档</span>
                     )}
@@ -722,17 +777,32 @@ export function ListView({
                         type="button"
                         className="btn btn--secondary btn--compact"
                         onClick={() => setManagingItem(null)}
-                        disabled={itemMetaBusy}
+                        disabled={itemBusy}
                       >
                         取消
                       </button>
-                      <button type="submit" className="btn btn--primary btn--compact" disabled={itemMetaBusy}>
+                      <button type="submit" className="btn btn--primary btn--compact" disabled={itemBusy}>
                         {itemMetaBusy ? '保存中…' : '保存'}
                       </button>
                     </div>
                   </div>
                 </form>
               </div>
+            )}
+
+            {deletingTarget && (
+              <DeleteItemModal
+                title={deletingTarget.title || deletingTarget.id}
+                deleting={itemDeleting}
+                error={deleteError}
+                onCancel={() => {
+                  if (!itemDeleting) {
+                    setDeletingTarget(null);
+                    setDeleteError(null);
+                  }
+                }}
+                onConfirm={() => void handleConfirmDeleteItem()}
+              />
             )}
           </>
         ) : listSection === 'files' ? (

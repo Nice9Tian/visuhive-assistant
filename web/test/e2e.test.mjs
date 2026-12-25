@@ -602,7 +602,6 @@ test('E2E-8: 手机视口记事本新建分组、移动分组、重命名、归�
   }
 });
 
-
 test('E2E-9: 手机视口（390×844）打开条目历史抽屉、查看文档/表格 Diff 高亮、原文预览与一键无损恢复', async () => {
   const world = await startAiDeskWorld({ staticDir: DIST_DIR });
   const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
@@ -693,6 +692,108 @@ test('E2E-9: 手机视口（390×844）打开条目历史抽屉、查看文档/�
     await tableDiff.getByText('更新后备注').waitFor({ state: 'visible' });
     await drawer.getByRole('button', { name: '关闭' }).click();
     await drawer.waitFor({ state: 'hidden' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）、管理弹窗删除、已归档详情页删除跳转与 plan 保护', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  // 预置三条已归档条目分别验证：归档箱行内删除、管理弹窗删除、详情页删除
+  const m = world.vault.readDecrypted('notebook.json');
+  for (const id of ['doc_readonly', 'doc_secret', 'table']) {
+    const target = m.items.find((i) => i.id === id);
+    target.archived = true;
+    target.archived_at = '2026-12-25T10:00:00.000Z';
+  }
+  world.vault.seed('notebook.json', m);
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  const deleteRequests = [];
+  page.on('request', (req) => {
+    if (req.method() === 'DELETE' && req.url().includes('/api/ai-desk/items/')) {
+      deleteRequests.push(req.url());
+    }
+  });
+
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    await page.locator('.group-list').waitFor({ state: 'visible' });
+
+    // 1. 展开归档箱，校验角标为 3 且 390px 视口无水平溢出
+    const archiveToggle = page.locator('.archive-box__toggle');
+    await page.locator('.archive-box__badge', { hasText: '3' }).waitFor({ state: 'visible' });
+    await archiveToggle.click();
+    await page.locator('.archive-box').getByText('团队规范').waitFor({ state: 'visible' });
+
+    const overflowArchive = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    assert.equal(overflowArchive, false, '390x844 视口展开归档箱（含恢复+删除按钮）不应出现水平溢出');
+
+    // 2. 点击「团队规范」行内「删除」 -> 弹窗展示标题与不可恢复警示 -> 点「取消」不发请求且条目保留
+    await page.locator('[data-delete-item="doc_readonly"]').click();
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.waitFor({ state: 'visible' });
+    const dialogText = await dialog.innerText();
+    assert.ok(dialogText.includes('团队规范'));
+    assert.ok(dialogText.includes('永久删除不可恢复，将同步移除云端与桌面端数据'));
+
+    await dialog.getByRole('button', { name: '取消' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(deleteRequests.length, 0, '取消二次确认不应发起 DELETE 请求');
+    await page.locator('.archive-box').getByText('团队规范').waitFor({ state: 'visible' });
+    assert.ok(world.vault.readDecrypted('doc_readonly'));
+
+    // 3. 再次点击「团队规范」行内「删除」 -> 点「确认永久删除」 -> 条目消失、写入 deleted 墓碑、Vault 键已清理
+    await page.locator('[data-delete-item="doc_readonly"]').click();
+    await page.getByRole('button', { name: '确认永久删除' }).click();
+    await page.locator('.archive-box__badge', { hasText: '2' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.archive-box').getByText('团队规范').count(), 0);
+    assert.equal(deleteRequests.length, 1);
+    assert.ok(world.vault.readDecrypted('notebook.json').deleted.includes('doc_readonly'));
+    assert.equal(world.vault.readDecrypted('doc_readonly'), null);
+    assert.equal(world.vault.getMeta('doc_readonly')?.deleted, true);
+
+    // 4. 在归档箱条目管理弹窗中点击「永久删除」删除「私人备忘」
+    await page.locator('.archive-box [data-manage-item="doc_secret"]').click();
+    const manageDialog = page.locator('[role="dialog"]');
+    await manageDialog.getByRole('button', { name: '永久删除' }).click();
+    await page.getByRole('heading', { name: /永久删除「私人备忘」/ }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '确认永久删除' }).click();
+    await page.locator('.archive-box__badge', { hasText: '1' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.archive-box').getByText('私人备忘').count(), 0);
+    assert.ok(world.vault.readDecrypted('notebook.json').deleted.includes('doc_secret'));
+    assert.equal(world.vault.readDecrypted('doc_secret'), null);
+
+    // 5. 打开已归档条目「采购清单」详情页 -> 点击「永久删除」 -> 确认后跳回列表页且彻底删除
+    await page.locator('.archive-box').getByRole('button', { name: /采购清单/ }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/table');
+    await page.locator('.item-meta-actions').getByRole('button', { name: '永久删除' }).click();
+    await page.getByRole('heading', { name: /永久删除「采购清单」/ }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '确认永久删除' }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/');
+    await page.locator('.archive-box__badge', { hasText: '0' }).waitFor({ state: 'visible' });
+    assert.ok(world.vault.readDecrypted('notebook.json').deleted.includes('table'));
+    assert.equal(world.vault.readDecrypted('table'), null);
+
+    // 6. 验证 plan 在管理弹窗和详情页均不渲染删除按钮
+    await page.locator('[data-manage-item="plan"]').click();
+    assert.equal(await page.locator('[role="dialog"]').getByRole('button', { name: /删除/ }).count(), 0);
+    await page.locator('[role="dialog"]').getByRole('button', { name: '取消' }).click();
+
+    await page.getByRole('button', { name: /本周计划表/ }).click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/item/plan');
+    await page.locator('.item-meta-strip').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.item-meta-actions').getByRole('button', { name: /删除/ }).count(), 0);
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);
