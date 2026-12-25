@@ -13,9 +13,9 @@
     "build": "vite build",
     "preview": "vite preview --base /ai-desk/",
     "start": "node server/index.mjs",
-    "test:server": "node --test test/server.test.mjs",
+    "test:server": "node --test test/server.test.mjs test/assistant.test.mjs",
     "test:e2e": "node --test test/e2e.test.mjs",
-    "test": "node --test test/server.test.mjs test/e2e.test.mjs"
+    "test": "node --test test/server.test.mjs test/assistant.test.mjs test/e2e.test.mjs"
   },
   "dependencies": {
     "@visuhive/assistant": "file:../assistant",

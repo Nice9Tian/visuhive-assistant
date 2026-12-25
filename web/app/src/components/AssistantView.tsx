@@ -1,0 +1,1036 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
+  DEFAULT_ASSISTANT_ROUTE,
+  DEFAULT_ASSISTANT_ROUTES,
+  MAX_ASSISTANT_BOARD_CHARS,
+  MAX_ASSISTANT_MESSAGE_CHARS,
+  getAssistantRouteLabel,
+} from '@visuhive/assistant';
+import {
+  ApiError,
+  NotLoggedInError,
+  cancelAssistantRun,
+  compactAssistantSession,
+  fetchAssistantState,
+  formatUpdatedAt,
+  postAssistantMessage,
+  saveAssistantBoard,
+  selectAssistantRoute,
+} from '../api.ts';
+import type {
+  AccountInfo,
+  AssistantBoardDoc,
+  AssistantMessage,
+  AssistantRouteInfo,
+  AssistantRunnerStatus,
+  AssistantSessionDoc,
+} from '../types.ts';
+import { MarkdownViewer } from './MarkdownViewer.tsx';
+
+interface AssistantViewProps {
+  account: AccountInfo | null;
+  csrfToken: string;
+  statusMessage: string | null;
+  onFlashStatus: (msg: string) => void;
+}
+
+interface RouteGroup {
+  label: string;
+  routes: AssistantRouteInfo[];
+}
+
+function groupAssistantRoutes(routes: readonly AssistantRouteInfo[]): RouteGroup[] {
+  const openCode: AssistantRouteInfo[] = [];
+  const antigravity: AssistantRouteInfo[] = [];
+  const claudeCodex: AssistantRouteInfo[] = [];
+  const otherMap = new Map<string, AssistantRouteInfo[]>();
+
+  for (const r of routes) {
+    if (r.cli === 'opencode') {
+      openCode.push(r);
+    } else if (r.cli === 'agy') {
+      antigravity.push(r);
+    } else if (r.cli === 'claude' || r.cli === 'codex') {
+      claudeCodex.push(r);
+    } else {
+      const key = r.provider || r.cli || '其他';
+      const list = otherMap.get(key) ?? [];
+      list.push(r);
+      otherMap.set(key, list);
+    }
+  }
+
+  const groups: RouteGroup[] = [];
+  if (openCode.length > 0) groups.push({ label: 'OpenCode (默认)', routes: openCode });
+  if (antigravity.length > 0) groups.push({ label: 'Antigravity (agy CLI)', routes: antigravity });
+  if (claudeCodex.length > 0) groups.push({ label: 'Claude Code / Codex', routes: claudeCodex });
+  for (const [label, list] of otherMap.entries()) {
+    groups.push({ label, routes: list });
+  }
+  return groups;
+}
+
+function formatPct(val: unknown): string | null {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return `${Math.round(val)}%`;
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const t = val.trim();
+    return t.endsWith('%') ? t : (/^\d+(?:\.\d+)?$/.test(t) ? `${Math.round(Number(t))}%` : t);
+  }
+  return null;
+}
+
+function formatRunnerQuota(quotas: Record<string, unknown> | null | undefined): string | null {
+  if (!quotas || typeof quotas !== 'object') return null;
+  const g = (quotas.gemini && typeof quotas.gemini === 'object' && !Array.isArray(quotas.gemini))
+    ? (quotas.gemini as Record<string, unknown>)
+    : quotas;
+
+  const weekly = formatPct(
+    g.weeklyRemainingPct ?? g.weeklyPct ?? g.weekly ?? g.week ?? g.weeklyRemaining,
+  );
+  const fiveHour = formatPct(
+    g.fiveHourRemainingPct ?? g.fiveHourPct ?? g.fiveHour ?? g.h5 ?? g.session5h ?? g.fiveHourRemaining,
+  );
+
+  const parts: string[] = [];
+  if (weekly) parts.push(`周 ${weekly}`);
+  if (fiveHour) parts.push(`5h ${fiveHour}`);
+  if (parts.length > 0) {
+    return `Gemini ${parts.join(' · ')}`;
+  }
+  if (typeof quotas.summary === 'string' && quotas.summary.trim()) {
+    return quotas.summary.trim();
+  }
+  if (typeof quotas.label === 'string' && quotas.label.trim()) {
+    return quotas.label.trim();
+  }
+  return null;
+}
+
+function statusRank(status: AssistantMessage['status']): number {
+  if (status === 'pending') return 0;
+  if (status === 'running') return 1;
+  return 2;
+}
+
+function upsertMessages(prev: AssistantMessage[], incoming: AssistantMessage[]): AssistantMessage[] {
+  const next = [...prev];
+  for (const msg of incoming) {
+    const idx = next.findIndex((m) => m.id === msg.id);
+    if (idx >= 0) {
+      const cur = next[idx]!;
+      // 防止 POST /messages 的 HTTP 201 响应晚于 SSE delta/complete 到达时把已流式接收的内容与状态回退成 pending/空串
+      if (cur.role === 'assistant' && msg.role === 'assistant') {
+        const curRank = statusRank(cur.status);
+        const incRank = statusRank(msg.status);
+        if (incRank < curRank) {
+          continue;
+        }
+        const mergedContent =
+          msg.content.length > 0 || incRank > curRank
+            ? msg.content
+            : cur.content;
+        next[idx] = { ...cur, ...msg, content: mergedContent };
+      } else {
+        next[idx] = { ...cur, ...msg };
+      }
+    } else {
+      next.push(msg);
+    }
+  }
+  return next;
+}
+
+export function AssistantView({
+  account,
+  csrfToken,
+  statusMessage,
+  onFlashStatus,
+}: AssistantViewProps) {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const [routes, setRoutes] = useState<AssistantRouteInfo[]>(
+    () => DEFAULT_ASSISTANT_ROUTES.map((r) => ({ ...r })),
+  );
+  const [selectedRoute, setSelectedRoute] = useState<string>(DEFAULT_ASSISTANT_ROUTE);
+  const [messages, setMessages] = useState<AssistantMessage[]>([]);
+  const [compactSummary, setCompactSummary] = useState<string>('');
+  const [compactCursor, setCompactCursor] = useState<number>(0);
+  const [board, setBoard] = useState<AssistantBoardDoc>({
+    version: 1,
+    updatedAt: '',
+    content: '',
+  });
+  const [runner, setRunner] = useState<AssistantRunnerStatus>({
+    online: false,
+    lastSeenAt: null,
+    quotas: null,
+    activeRunId: null,
+  });
+
+  const [inputText, setInputText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [canceling, setCanceling] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [compactStatusText, setCompactStatusText] = useState<string | null>(null);
+  const [routeSaving, setRouteSaving] = useState(false);
+
+  const [boardOpen, setBoardOpen] = useState(false);
+  const [boardDraft, setBoardDraft] = useState('');
+  const [boardSaving, setBoardSaving] = useState(false);
+  const [boardError, setBoardError] = useState<string | null>(null);
+
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  const isComposingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const timelineEndRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRef = useRef(true);
+  const routesRef = useRef(routes);
+  routesRef.current = routes;
+
+  const activeAssistantMsg = useMemo(
+    () =>
+      [...messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'))
+      ?? null,
+    [messages],
+  );
+  const isGenerating = Boolean(activeAssistantMsg);
+
+  const routeGroups = useMemo(() => groupAssistantRoutes(routes), [routes]);
+  const quotaText = useMemo(() => formatRunnerQuota(runner.quotas), [runner.quotas]);
+
+  const applyStateSnapshot = useCallback(
+    (snap: {
+      session: AssistantSessionDoc;
+      board: AssistantBoardDoc;
+      routes: AssistantRouteInfo[];
+      runner: AssistantRunnerStatus;
+    }) => {
+      setMessages(Array.isArray(snap.session?.messages) ? snap.session.messages : []);
+      setSelectedRoute(snap.session?.selectedRoute || DEFAULT_ASSISTANT_ROUTE);
+      setCompactSummary(snap.session?.compactSummary || '');
+      setCompactCursor(Number(snap.session?.compactCursor) || 0);
+      setBoard(snap.board || { version: 1, updatedAt: '', content: '' });
+      if (Array.isArray(snap.routes) && snap.routes.length > 0) {
+        setRoutes(snap.routes);
+      }
+      if (snap.runner) {
+        setRunner(snap.runner);
+      }
+    },
+    [],
+  );
+
+  const loadState = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
+      try {
+        const res = await fetchAssistantState();
+        applyStateSnapshot(res);
+        setLoadError(null);
+      } catch (err) {
+        if (err instanceof NotLoggedInError) return;
+        if (!silent) {
+          setLoadError(err instanceof ApiError ? err.message : '加载 Assistant 状态失败，请重试。');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [applyStateSnapshot],
+  );
+
+  // 初始拉取完整状态
+  useEffect(() => {
+    void loadState();
+  }, [loadState]);
+
+  // 建立同域 SSE 实时推送订阅
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/ai-desk/assistant/stream', { withCredentials: true });
+
+    const parseJson = (raw: string): Record<string, unknown> | null => {
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const onInit = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      if (data.session && data.board && data.runner) {
+        applyStateSnapshot({
+          session: data.session as AssistantSessionDoc,
+          board: data.board as AssistantBoardDoc,
+          routes: Array.isArray(data.routes)
+            ? (data.routes as AssistantRouteInfo[])
+            : routesRef.current,
+          runner: data.runner as AssistantRunnerStatus,
+        });
+        setLoading(false);
+      }
+    };
+
+    const onRunnerStatus = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      if (data.runner && typeof data.runner === 'object') {
+        setRunner(data.runner as AssistantRunnerStatus);
+      }
+      if (Array.isArray(data.routes) && data.routes.length > 0) {
+        setRoutes(data.routes as AssistantRouteInfo[]);
+      }
+    };
+
+    const onTurnCreated = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const incoming: AssistantMessage[] = [];
+      if (data.userMessage && typeof data.userMessage === 'object') {
+        incoming.push(data.userMessage as AssistantMessage);
+      }
+      if (data.assistantMessage && typeof data.assistantMessage === 'object') {
+        incoming.push(data.assistantMessage as AssistantMessage);
+      }
+      if (incoming.length > 0) {
+        setMessages((prev) => upsertMessages(prev, incoming));
+      }
+      if (typeof data.selectedRoute === 'string' && data.selectedRoute) {
+        setSelectedRoute(data.selectedRoute);
+      }
+    };
+
+    const onDelta = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const runId = typeof data.runId === 'string' ? data.runId : '';
+      const msgId = typeof data.assistantMessageId === 'string' ? data.assistantMessageId : '';
+      const fullContent = typeof data.content === 'string' ? data.content : null;
+      const deltaText = typeof data.delta === 'string' ? data.delta : '';
+      const route = typeof data.route === 'string' && data.route ? data.route : undefined;
+      const routeLabel = typeof data.routeLabel === 'string' && data.routeLabel ? data.routeLabel : undefined;
+
+      if (!runId && !msgId) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.role !== 'assistant') return m;
+          if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
+            return {
+              ...m,
+              status: 'running',
+              content: fullContent !== null ? fullContent : `${m.content}${deltaText}`,
+              ...(route ? { route } : {}),
+              ...(routeLabel ? { routeLabel } : {}),
+            };
+          }
+          return m;
+        }),
+      );
+    };
+
+    const onStatus = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const kind = typeof data.kind === 'string' ? data.kind : 'turn';
+      const detail = typeof data.statusDetail === 'string'
+        ? data.statusDetail
+        : (typeof data.detail === 'string' ? data.detail : '');
+      if (kind === 'compact') {
+        setCompacting(true);
+        setCompactStatusText(detail || '正在压缩上下文…');
+        return;
+      }
+      const runId = typeof data.runId === 'string' ? data.runId : '';
+      const msgId = typeof data.assistantMessageId === 'string' ? data.assistantMessageId : '';
+      const route = typeof data.route === 'string' && data.route ? data.route : undefined;
+      const routeLabel = typeof data.routeLabel === 'string' && data.routeLabel ? data.routeLabel : undefined;
+
+      if (!runId && !msgId) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.role !== 'assistant') return m;
+          if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
+            return {
+              ...m,
+              status: m.status === 'pending' ? 'running' : m.status,
+              statusDetail: detail,
+              ...(route ? { route } : {}),
+              ...(routeLabel ? { routeLabel } : {}),
+            };
+          }
+          return m;
+        }),
+      );
+    };
+
+    const onComplete = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const kind = typeof data.kind === 'string' ? data.kind : 'turn';
+      if (kind === 'compact') {
+        setCompacting(false);
+        setCompactStatusText(null);
+        if (typeof data.compactSummary === 'string') {
+          setCompactSummary(data.compactSummary);
+        }
+        if (typeof data.compactCursor === 'number') {
+          setCompactCursor(data.compactCursor);
+        }
+        if (data.board && typeof data.board === 'object') {
+          setBoard(data.board as AssistantBoardDoc);
+        }
+        if (data.status === 'done') {
+          onFlashStatus('上下文已压缩');
+        }
+        return;
+      }
+
+      setCanceling(false);
+      if (data.message && typeof data.message === 'object') {
+        const finalMsg = data.message as AssistantMessage;
+        setMessages((prev) => upsertMessages(prev, [finalMsg]));
+      }
+      if (typeof data.compactSummary === 'string') {
+        setCompactSummary(data.compactSummary);
+      }
+      if (typeof data.compactCursor === 'number') {
+        setCompactCursor(data.compactCursor);
+      }
+      if (data.board && typeof data.board === 'object') {
+        setBoard(data.board as AssistantBoardDoc);
+      }
+    };
+
+    const onRouteChanged = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (data && typeof data.selectedRoute === 'string' && data.selectedRoute) {
+        setSelectedRoute(data.selectedRoute);
+      }
+    };
+
+    const onBoardUpdated = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (data && data.board && typeof data.board === 'object') {
+        setBoard(data.board as AssistantBoardDoc);
+      }
+    };
+
+    const onSessionCleared = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      setMessages([]);
+      setCompactSummary('');
+      setCompactCursor(0);
+      if (data && data.session && typeof data.session === 'object') {
+        const s = data.session as AssistantSessionDoc;
+        if (s.selectedRoute) setSelectedRoute(s.selectedRoute);
+      }
+    };
+
+    es.addEventListener('init', onInit);
+    es.addEventListener('runner_status', onRunnerStatus);
+    es.addEventListener('turn_created', onTurnCreated);
+    es.addEventListener('delta', onDelta);
+    es.addEventListener('status', onStatus);
+    es.addEventListener('complete', onComplete);
+    es.addEventListener('route_changed', onRouteChanged);
+    es.addEventListener('board_updated', onBoardUpdated);
+    es.addEventListener('session_cleared', onSessionCleared);
+
+    return () => {
+      es.close();
+    };
+  }, [applyStateSnapshot, onFlashStatus]);
+
+  // 手机锁屏切回页面时静默刷新一次完整状态，保证不丢半截流式内容
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void loadState({ silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [loadState]);
+
+  // 流式输出自动滚到底部（用户手动向上滚动查看历史时不强行打断）
+  useEffect(() => {
+    if (!autoScrollRef.current) return;
+    timelineEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+  }, [messages]);
+
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    autoScrollRef.current = distanceFromBottom < 80;
+  }, []);
+
+  // 输入框自适应高度
+  const syncTextareaHeight = useCallback(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(144, Math.max(42, ta.scrollHeight))}px`;
+  }, []);
+
+  useEffect(() => {
+    syncTextareaHeight();
+  }, [inputText, syncTextareaHeight]);
+
+  const handleRouteChange = useCallback(
+    async (nextRoute: string) => {
+      const prevRoute = selectedRoute;
+      setSelectedRoute(nextRoute);
+      setActionError(null);
+      setRouteSaving(true);
+      try {
+        const res = await selectAssistantRoute({ route: nextRoute, csrfToken });
+        setSelectedRoute(res.selectedRoute);
+        onFlashStatus(`已切换至 ${getAssistantRouteLabel(res.selectedRoute, routesRef.current)}`);
+      } catch (err) {
+        if (err instanceof NotLoggedInError) return;
+        setSelectedRoute(prevRoute);
+        setActionError(err instanceof ApiError ? err.message : '切换模型失败，请重试。');
+      } finally {
+        setRouteSaving(false);
+      }
+    },
+    [csrfToken, onFlashStatus, selectedRoute],
+  );
+
+  const handleSend = useCallback(async () => {
+    const trimmed = inputText.trim();
+    if (!trimmed || sending || isGenerating) return;
+    if (trimmed.length > MAX_ASSISTANT_MESSAGE_CHARS) {
+      setActionError(`单条消息不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
+      return;
+    }
+    setSending(true);
+    setActionError(null);
+    autoScrollRef.current = true;
+    try {
+      const res = await postAssistantMessage({
+        content: trimmed,
+        route: selectedRoute,
+        csrfToken,
+      });
+      setInputText('');
+      setMessages((prev) => upsertMessages(prev, [res.userMessage, res.assistantMessage]));
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setActionError(err instanceof ApiError ? err.message : '发送失败，请重试。');
+    } finally {
+      setSending(false);
+    }
+  }, [csrfToken, inputText, isGenerating, selectedRoute, sending]);
+
+  const handleCancel = useCallback(async () => {
+    if (canceling || !activeAssistantMsg) return;
+    setCanceling(true);
+    setActionError(null);
+    try {
+      const res = await cancelAssistantRun({
+        runId: activeAssistantMsg.runId,
+        csrfToken,
+      });
+      if (res.status === 'canceled') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === activeAssistantMsg.id
+              ? { ...m, status: 'canceled', statusDetail: '' }
+              : m,
+          ),
+        );
+        setCanceling(false);
+        onFlashStatus('已停止生成');
+      } else {
+        onFlashStatus('正在停止生成…');
+      }
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setCanceling(false);
+      setActionError(err instanceof ApiError ? err.message : '停止生成失败，请重试。');
+    }
+  }, [activeAssistantMsg, canceling, csrfToken, onFlashStatus]);
+
+  const handleTriggerCompact = useCallback(async () => {
+    if (compacting || isGenerating) return;
+    setCompacting(true);
+    setActionError(null);
+    setCompactStatusText('正在请求压缩上下文…');
+    try {
+      await compactAssistantSession({ clearMessages: false, csrfToken });
+      onFlashStatus('已触发上下文压缩');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setCompacting(false);
+      setCompactStatusText(null);
+      setActionError(err instanceof ApiError ? err.message : '压缩上下文失败，请重试。');
+    }
+  }, [compacting, csrfToken, isGenerating, onFlashStatus]);
+
+  const handleConfirmClear = useCallback(async () => {
+    if (clearing) return;
+    setClearing(true);
+    setActionError(null);
+    try {
+      await compactAssistantSession({ clearMessages: true, csrfToken });
+      setMessages([]);
+      setCompactSummary('');
+      setCompactCursor(0);
+      setClearDialogOpen(false);
+      onFlashStatus('已清空对话（态势板已保留）');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setActionError(err instanceof ApiError ? err.message : '清空对话失败，请重试。');
+    } finally {
+      setClearing(false);
+    }
+  }, [clearing, csrfToken, onFlashStatus]);
+
+  const handleOpenBoard = useCallback(() => {
+    setBoardDraft(board.content);
+    setBoardError(null);
+    setBoardOpen(true);
+  }, [board.content]);
+
+  const handleSaveBoard = useCallback(async () => {
+    if (boardSaving) return;
+    if (boardDraft.length > MAX_ASSISTANT_BOARD_CHARS) {
+      setBoardError(`态势板内容不能超过 ${MAX_ASSISTANT_BOARD_CHARS} 字符。`);
+      return;
+    }
+    setBoardSaving(true);
+    setBoardError(null);
+    try {
+      const res = await saveAssistantBoard({ content: boardDraft, csrfToken });
+      setBoard(res.board);
+      setBoardOpen(false);
+      onFlashStatus('态势板已保存');
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setBoardError(err instanceof ApiError ? err.message : '保存态势板失败，请重试。');
+    } finally {
+      setBoardSaving(false);
+    }
+  }, [boardDraft, boardSaving, csrfToken, onFlashStatus]);
+
+  const handleInputKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key !== 'Enter') return;
+      if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+      const nativeEvt = e.nativeEvent as KeyboardEvent;
+      if (isComposingRef.current || nativeEvt.isComposing || nativeEvt.keyCode === 229) {
+        return;
+      }
+      e.preventDefault();
+      void handleSend();
+    },
+    [handleSend],
+  );
+
+  return (
+    <div className="page-shell assistant-shell">
+      <header className="top-bar assistant-topbar">
+        <div className="assistant-topbar__row">
+          <div className="assistant-status-group">
+            <span
+              className={`runner-badge ${runner.online ? 'is-online' : 'is-offline'}`}
+              title={
+                runner.lastSeenAt
+                  ? `最近心跳：${formatUpdatedAt(runner.lastSeenAt)}`
+                  : '尚未检测到宿主机 Runner 连接'
+              }
+            >
+              <span className="runner-badge__dot" aria-hidden="true" />
+              <span>{runner.online ? 'Runner 在线' : 'Runner 离线'}</span>
+            </span>
+            {quotaText && (
+              <span className="quota-pill" aria-label="模型额度">
+                {quotaText}
+              </span>
+            )}
+            {statusMessage && <span className="status-pill">{statusMessage}</span>}
+          </div>
+
+          <div className="assistant-topbar__actions">
+            <button
+              type="button"
+              className="btn btn--secondary btn--xs"
+              onClick={handleOpenBoard}
+            >
+              态势板 (Board)
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost btn--xs"
+              disabled={compacting || isGenerating || messages.length === 0}
+              onClick={() => void handleTriggerCompact()}
+            >
+              {compacting ? '压缩中…' : '压缩上下文'}
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost btn--xs"
+              disabled={isGenerating || (messages.length === 0 && !compactSummary)}
+              onClick={() => setClearDialogOpen(true)}
+            >
+              清空
+            </button>
+          </div>
+        </div>
+
+        <div className="assistant-topbar__route-row">
+          <label className="assistant-route-label" htmlFor="assistant-route-select">
+            模型
+          </label>
+          <select
+            id="assistant-route-select"
+            className="assistant-route-select"
+            aria-label="选择模型与运行器"
+            value={selectedRoute}
+            disabled={routeSaving || isGenerating}
+            onChange={(e) => void handleRouteChange(e.target.value)}
+          >
+            {routeGroups.map((group) => (
+              <optgroup key={group.label} label={group.label}>
+                {group.routes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.label}
+                    {r.available === false ? ' (离线)' : ''}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+          {account && <span className="account-pill assistant-account-pill">{account.name}</span>}
+        </div>
+      </header>
+
+      <div
+        ref={timelineRef}
+        className="assistant-timeline"
+        onScroll={handleTimelineScroll}
+      >
+        <div className="assistant-timeline__inner">
+          {loadError && (
+            <div className="alert-banner alert-banner--error" role="alert">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                className="btn btn--secondary btn--xs"
+                onClick={() => void loadState()}
+              >
+                重试
+              </button>
+            </div>
+          )}
+
+          {actionError && (
+            <div className="alert-banner alert-banner--error" role="alert">
+              <span>{actionError}</span>
+              <button
+                type="button"
+                className="btn btn--ghost btn--xs"
+                onClick={() => setActionError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
+          {compactStatusText && (
+            <div className="assistant-compact-banner" role="status">
+              {compactStatusText}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="skeleton-list" aria-label="正在加载对话">
+              <div className="skeleton-card" />
+              <div className="skeleton-card skeleton-card--tall" />
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="empty-card empty-card--center assistant-empty">
+              <p className="empty-card__title">VisuHive Assistant 常驻对话</p>
+              <p className="empty-card__desc">
+                支持随时在 DeepSeek (OpenCode)、Gemini (agy CLI)、Claude Code 与 Codex 间无缝切换，所有对话与全局态势板（Board）均以端到端密文存放在你的个人保险箱中。
+              </p>
+              {board.content.trim() && (
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={handleOpenBoard}
+                >
+                  查看当前态势板
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="assistant-messages">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
+                const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
+                return (
+                  <div
+                    key={msg.id}
+                    className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
+                    data-msg-role={msg.role}
+                    data-msg-status={msg.status || 'done'}
+                  >
+                    {isUser ? (
+                      <div className="assistant-bubble assistant-bubble--user">
+                        <div className="assistant-user-text">{msg.content}</div>
+                        <div className="assistant-bubble__foot">
+                          <span>{formatUpdatedAt(msg.createdAt)}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="assistant-bubble assistant-bubble--assistant">
+                        <div className="assistant-bubble__head">
+                          <span className="assistant-model-tag">{routeLabel}</span>
+                          {msg.status === 'canceled' && (
+                            <span className="assistant-state-tag assistant-state-tag--canceled">
+                              已停止
+                            </span>
+                          )}
+                          {msg.status === 'error' && (
+                            <span className="assistant-state-tag assistant-state-tag--error">
+                              执行失败
+                            </span>
+                          )}
+                          {isActive && (
+                            <span className="assistant-state-tag assistant-state-tag--running">
+                              生成中
+                            </span>
+                          )}
+                          <span className="assistant-bubble__time">
+                            {formatUpdatedAt(msg.completedAt || msg.createdAt)}
+                          </span>
+                        </div>
+
+                        {isActive && (
+                          <div className="assistant-streaming-bar" role="status">
+                            <span className="assistant-pulse-dot" aria-hidden="true" />
+                            <span className="assistant-streaming-bar__text">
+                              {msg.statusDetail || `正在通过 ${routeLabel} 思考…`}
+                            </span>
+                          </div>
+                        )}
+
+                        {msg.content ? (
+                          <div className="assistant-bubble__markdown">
+                            <MarkdownViewer
+                              payload={{ text: msg.content }}
+                              emptyTitle=""
+                              emptyDesc=""
+                            />
+                          </div>
+                        ) : !isActive && msg.status === 'canceled' ? (
+                          <p className="assistant-muted-note">已取消本次生成。</p>
+                        ) : null}
+
+                        {msg.status === 'error' && msg.error && (
+                          <div className="assistant-msg-error" role="alert">
+                            {msg.error}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <div ref={timelineEndRef} />
+        </div>
+      </div>
+
+      <div className="assistant-composer">
+        <div className="assistant-composer__inner">
+          {isGenerating && (
+            <div className="assistant-stop-row">
+              <span className="assistant-stop-row__hint">
+                {activeAssistantMsg?.statusDetail
+                  || `正在通过 ${activeAssistantMsg?.routeLabel || getAssistantRouteLabel(selectedRoute, routes)} 生成回复…`}
+              </span>
+              <button
+                type="button"
+                className="btn btn--danger btn--compact"
+                disabled={canceling}
+                onClick={() => void handleCancel()}
+              >
+                {canceling ? '正在停止…' : '停止生成'}
+              </button>
+            </div>
+          )}
+          <div className="assistant-input-row">
+            <textarea
+              ref={textareaRef}
+              id="assistant-message-input"
+              className="assistant-textarea"
+              rows={1}
+              placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
+              aria-label="输入消息"
+              value={inputText}
+              maxLength={MAX_ASSISTANT_MESSAGE_CHARS}
+              onChange={(e) => setInputText(e.target.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              onKeyDown={handleInputKeyDown}
+            />
+            <button
+              type="button"
+              className="btn btn--primary assistant-send-btn"
+              disabled={sending || isGenerating || !inputText.trim()}
+              onClick={() => void handleSend()}
+            >
+              {sending ? '发送中' : '发送'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {boardOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="board-dialog-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !boardSaving) setBoardOpen(false);
+          }}
+        >
+          <div className="modal-card assistant-board-modal">
+            <div className="assistant-board-modal__head">
+              <h2 id="board-dialog-title" className="modal-card__title">
+                全局态势板 (Board)
+              </h2>
+              <span className="assistant-char-count">
+                {boardDraft.length} / {MAX_ASSISTANT_BOARD_CHARS}
+              </span>
+            </div>
+            <p className="modal-card__desc">
+              跨模型、跨对话持续保留的工作态势、当前目标与关键约定（端到端加密存于 Vault）。
+            </p>
+            <div className="modal-field">
+              <label className="modal-field__label" htmlFor="assistant-board-input">
+                态势板内容
+              </label>
+              <textarea
+                id="assistant-board-input"
+                className="modal-textarea assistant-board-textarea"
+                rows={8}
+                maxLength={MAX_ASSISTANT_BOARD_CHARS}
+                placeholder="例如：当前重点项目、待办事项、偏好与约束…"
+                value={boardDraft}
+                onChange={(e) => setBoardDraft(e.target.value)}
+              />
+            </div>
+
+            <div className="assistant-summary-box">
+              <div className="assistant-summary-box__head">
+                <span>上下文压缩摘要</span>
+                {compactCursor > 0 && (
+                  <span className="version-pill">已压缩前 {compactCursor} 条</span>
+                )}
+              </div>
+              <p className="assistant-summary-box__body">
+                {compactSummary.trim() ? compactSummary : '暂无压缩摘要。点击顶部「压缩上下文」可由默认模型提炼长对话摘要。'}
+              </p>
+            </div>
+
+            {boardError && (
+              <p className="modal-error" role="alert">
+                {boardError}
+              </p>
+            )}
+
+            <div className="modal-card__actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={boardSaving}
+                onClick={() => setBoardOpen(false)}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary"
+                disabled={boardSaving}
+                onClick={() => void handleSaveBoard()}
+              >
+                {boardSaving ? '保存中…' : '保存态势板'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {clearDialogOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-dialog-title"
+        >
+          <div className="modal-card">
+            <h2 id="clear-dialog-title" className="modal-card__title">
+              清空当前对话记录？
+            </h2>
+            <p className="modal-card__desc">
+              将清空当前对话消息、上下文摘要并重置各 CLI 会话，全局态势板（Board）会完整保留。
+            </p>
+            <div className="modal-card__actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={clearing}
+                onClick={() => setClearDialogOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger"
+                disabled={clearing}
+                onClick={() => void handleConfirmClear()}
+              >
+                {clearing ? '清空中…' : '确认清空'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

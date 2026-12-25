@@ -48,6 +48,7 @@ import {
   sealBlobChunk,
   unsealBlobChunk,
 } from '../../mcp/blob-crypto.mjs';
+import { createAssistantService } from './assistant-service.mjs';
 import {
   computePayloadDiff,
   historyKey,
@@ -3224,6 +3225,31 @@ export function createAiDeskServer(options = {}) {
     }
   }
 
+  const assistantService = createAssistantService({
+    vault,
+    cryptCtx,
+    withVaultAuth,
+    withMcpVaultAuth,
+    requireSessionToken,
+    requireSessionAndCsrf,
+    readJsonBodyWithLimit,
+    sendJson,
+    HttpError,
+    now,
+    ...(options.assistantCancelFallbackMs !== undefined
+      ? { cancelFallbackMs: options.assistantCancelFallbackMs }
+      : {}),
+    ...(options.assistantOrphanClaimTimeoutMs !== undefined
+      ? { orphanClaimTimeoutMs: options.assistantOrphanClaimTimeoutMs }
+      : {}),
+    ...(options.assistantRunnerOnlineWindowMs !== undefined
+      ? { runnerOnlineWindowMs: options.assistantRunnerOnlineWindowMs }
+      : {}),
+    ...(options.assistantSseKeepaliveMs !== undefined
+      ? { sseKeepaliveMs: options.assistantSseKeepaliveMs }
+      : {}),
+  });
+
   async function requestListener(req, res) {
     let urlObj;
     try {
@@ -3443,6 +3469,12 @@ export function createAiDeskServer(options = {}) {
         );
       }
 
+      // ---- Assistant 常驻对话、态势板与多 CLI Runner 桥接接口 (/api/ai-desk/assistant/*) ----
+      if (pathname.startsWith('/api/ai-desk/assistant/')) {
+        const handled = await assistantService.handleRequest(req, res, pathname);
+        if (handled) return;
+      }
+
       if (staticHandler && (pathname === '/ai-desk' || pathname.startsWith('/ai-desk/'))) {
         const handled = await staticHandler(req, res, pathname);
         if (handled) return;
@@ -3507,6 +3539,7 @@ export function createAiDeskServer(options = {}) {
       });
     },
     async close() {
+      assistantService.close();
       sessionCache.clear();
       mcpKeyCache.clear();
       server.closeAllConnections?.();

@@ -6,6 +6,12 @@
 export const MANIFEST_KEY = 'notebook.json';
 export const FILES_MANIFEST_KEY = 'files.json';
 export const MEMORY_MANIFEST_KEY = 'memory.json';
+export const ASSISTANT_SESSION_KEY = 'assistant_session.json';
+export const ASSISTANT_BOARD_KEY = 'assistant_board.json';
+export const DEFAULT_ASSISTANT_ROUTE = 'opencode:deepseek/deepseek-flash';
+export const MAX_ASSISTANT_MESSAGES = 200;
+export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
+export const MAX_ASSISTANT_BOARD_CHARS = 8_000;
 export const MEMORY_ID_RE = /^mem_[a-z0-9_-]{4,64}$/;
 export const DEFAULT_MEMORY_CATEGORY = 'general';
 export const MAX_MEMORY_CONTENT_BYTES = 256 * 1024;
@@ -117,6 +123,79 @@ export interface MemoryItemPayload extends MemoryManifestItem {
   content: string;
 }
 
+export const DEFAULT_ASSISTANT_ROUTES = [
+  { id: 'opencode:deepseek/deepseek-flash', cli: 'opencode', model: 'deepseek/deepseek-flash', label: 'DeepSeek V4 Flash (OpenCode)', provider: 'OpenCode', default: true, verified: true },
+  { id: 'opencode:deepseek/deepseek-v4-pro', cli: 'opencode', model: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro (OpenCode)', provider: 'OpenCode', default: false, verified: true },
+  { id: 'agy:gemini-4-neon-medium', cli: 'agy', model: 'gemini-4-neon-medium', label: 'Gemini Neon (agy CLI)', provider: 'Antigravity', default: false, verified: true },
+  { id: 'agy:gemini-4-neon-high', cli: 'agy', model: 'gemini-4-neon-high', label: 'Gemini Neon High (agy CLI)', provider: 'Antigravity', default: false, verified: true },
+  { id: 'agy:gemini-4-carbon-medium', cli: 'agy', model: 'gemini-4-carbon-medium', label: 'Gemini Carbon (agy CLI)', provider: 'Antigravity', default: false, verified: true },
+  { id: 'agy:gemini-4-carbon-high', cli: 'agy', model: 'gemini-4-carbon-high', label: 'Gemini Carbon High (agy CLI)', provider: 'Antigravity', default: false, verified: true },
+  { id: 'agy:gemini-helium-medium', cli: 'agy', model: 'gemini-helium-medium', label: 'Gemini Helium (agy CLI)', provider: 'Antigravity', default: false, verified: true },
+  { id: 'claude:sonnet', cli: 'claude', model: 'sonnet', label: 'Claude Sonnet (Claude Code)', provider: 'Claude Code', default: false, verified: false },
+  { id: 'claude:opus', cli: 'claude', model: 'opus', label: 'Claude Opus (Claude Code)', provider: 'Claude Code', default: false, verified: false },
+  { id: 'codex:default', cli: 'codex', model: '', label: 'Codex (OpenAI Codex CLI)', provider: 'Codex', default: false, verified: false },
+] as const;
+
+export interface AssistantRouteInfo {
+  id: string;
+  cli: string;
+  model: string;
+  label: string;
+  provider: string;
+  default?: boolean;
+  verified?: boolean;
+  available?: boolean;
+}
+
+export type AssistantMessageStatus = 'pending' | 'running' | 'done' | 'error' | 'canceled';
+
+export interface AssistantCliSessionState {
+  route?: string;
+  sessionId: string;
+  lastActiveAt: string;
+  turnCount: number;
+  lastSeenMessageId: string;
+}
+
+export interface AssistantMessage {
+  id: string;
+  runId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  route: string;
+  routeLabel?: string;
+  status?: AssistantMessageStatus;
+  statusDetail?: string;
+  error?: string | null;
+  usage?: Record<string, unknown> | null;
+  createdAt: string;
+  completedAt?: string | null;
+  claimedAt?: string | null;
+}
+
+export interface AssistantSessionDoc {
+  version: number;
+  updatedAt: string;
+  selectedRoute: string;
+  compactSummary: string;
+  compactCursor: number;
+  cliSessions: Record<string, AssistantCliSessionState>;
+  messages: AssistantMessage[];
+}
+
+export interface AssistantBoardDoc {
+  version: number;
+  updatedAt: string;
+  content: string;
+}
+
+export interface AssistantRunnerStatus {
+  online: boolean;
+  lastSeenAt: number | null;
+  quotas: Record<string, unknown> | null;
+  activeRunId: string | null;
+}
+
 export type AiDeskRoute =
   | {
       view: 'list';
@@ -148,6 +227,14 @@ export type AiDeskRoute =
       itemId: null;
       fileId?: null;
       memoryId: string;
+      canonicalPath: string;
+      needsNormalize: boolean;
+    }
+  | {
+      view: 'assistant';
+      itemId: null;
+      fileId?: null;
+      memoryId?: null;
       canonicalPath: string;
       needsNormalize: boolean;
     };
@@ -366,6 +453,73 @@ export function buildAiDeskMemoryUrl(
   return `${base}/memory/${encodeURIComponent(String(memoryId))}`;
 }
 
+/** 构造规范的站内 Assistant 视图路径：`/ai-desk/assistant`。 */
+export function buildAiDeskAssistantPath(): string {
+  return `${DEFAULT_AIDESK_BASE_PATH}/assistant`;
+}
+
+/** 构造完整的公网 Assistant 视图 URL（同时兼容传入 origin 或含 /ai-desk 的 baseUrl）。 */
+export function buildAiDeskAssistantUrl(
+  originOrBase = DEFAULT_AIDESK_PUBLIC_ORIGIN,
+): string {
+  const clean = String(originOrBase || '').trim().replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_ORIGIN;
+  const base = clean.endsWith(DEFAULT_AIDESK_BASE_PATH)
+    ? clean
+    : `${clean}${DEFAULT_AIDESK_BASE_PATH}`;
+  return `${base}/assistant`;
+}
+
+/** 根据路由 ID 解析显示名称（优先匹配动态路由表，其次内置路由目录，兜底返回路由 ID 本身）。 */
+export function getAssistantRouteLabel(
+  routeId: string,
+  routes?: readonly AssistantRouteInfo[] | null,
+): string {
+  const clean = String(routeId || '').trim();
+  if (!clean) return DEFAULT_ASSISTANT_ROUTES[0].label;
+  if (Array.isArray(routes)) {
+    const hit = routes.find((r) => r && r.id === clean);
+    if (hit && typeof hit.label === 'string' && hit.label.trim()) return hit.label.trim();
+  }
+  const builtin = DEFAULT_ASSISTANT_ROUTES.find((r) => r.id === clean);
+  if (builtin) return builtin.label;
+  return clean;
+}
+
+/** 校验路由 ID 是否存在于内置路由目录或当前 Runner 上报的动态路由列表中。 */
+export function isKnownAssistantRoute(
+  routeId: unknown,
+  routes?: readonly AssistantRouteInfo[] | null,
+): routeId is string {
+  if (typeof routeId !== 'string') return false;
+  const clean = routeId.trim();
+  if (!clean || clean.length > 160) return false;
+  if (DEFAULT_ASSISTANT_ROUTES.some((r) => r.id === clean)) return true;
+  if (Array.isArray(routes) && routes.some((r) => r && r.id === clean)) return true;
+  return false;
+}
+
+/** 生成空的 `assistant_session.json` 文档（404 首次读取兜底）。 */
+export function createEmptyAssistantSession(nowIso = new Date().toISOString()): AssistantSessionDoc {
+  return {
+    version: 1,
+    updatedAt: nowIso,
+    selectedRoute: DEFAULT_ASSISTANT_ROUTE,
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: [],
+  };
+}
+
+/** 生成空的 `assistant_board.json` 文档（404 首次读取兜底）。 */
+export function createEmptyAssistantBoard(nowIso = new Date().toISOString()): AssistantBoardDoc {
+  return {
+    version: 1,
+    updatedAt: nowIso,
+    content: '',
+  };
+}
+
 export function isValidMemoryId(value: unknown): value is string {
   return typeof value === 'string' && MEMORY_ID_RE.test(value);
 }
@@ -548,6 +702,17 @@ export function parseAiDeskRoute(pathname: string, search = ''): AiDeskRoute {
   const rawSearch = String(search || '');
   const queryString = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
   const params = new URLSearchParams(queryString);
+
+  if (rawPath === `${DEFAULT_AIDESK_BASE_PATH}/assistant` || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/assistant/`) {
+    const canonicalPath = buildAiDeskAssistantPath();
+    const needsNormalize = rawPath !== canonicalPath || params.has('item') || params.has('file') || params.has('memory');
+    return {
+      view: 'assistant',
+      itemId: null,
+      canonicalPath,
+      needsNormalize,
+    };
+  }
 
   if (rawPath === `${DEFAULT_AIDESK_BASE_PATH}/memory` || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/memory/`) {
     const canonicalPath = buildAiDeskMemoryPath();

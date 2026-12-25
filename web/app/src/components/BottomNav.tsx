@@ -43,6 +43,19 @@ export function BottomNav({ activeTab, onSelectTab, hasDirtyDraft }: BottomNavPr
         </span>
         <span className="bottom-nav__label">查看</span>
       </button>
+
+      <button
+        type="button"
+        className={`bottom-nav__btn${activeTab === 'assistant' ? ' is-active' : ''}`}
+        aria-current={activeTab === 'assistant' ? 'page' : undefined}
+        onClick={() => onSelectTab('assistant')}
+      >
+        <svg className="bottom-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M21 12a8 8 0 0 1-8 8H7l-4 2 1.5-4.5A8 8 0 1 1 21 12z" />
+          <path d="M12 8.2l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z" fill="currentColor" stroke="none" />
+        </svg>
+        <span className="bottom-nav__label">Assistant</span>
+      </button>
     </nav>
   );
 }

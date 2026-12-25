@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_AIDESK_BASE_PATH,
   DEFAULT_MEMORY_CATEGORY,
+  buildAiDeskAssistantPath,
   buildAiDeskFilePath,
   buildAiDeskItemPath,
   buildAiDeskMemoryPath,
@@ -32,6 +33,7 @@ import {
   saveItem,
   updateMemory,
 } from './api.ts';
+import { AssistantView } from './components/AssistantView.tsx';
 import { BottomNav } from './components/BottomNav.tsx';
 import { FileView } from './components/FileView.tsx';
 import { ItemView } from './components/ItemView.tsx';
@@ -54,6 +56,7 @@ import type {
 
 const LIST_CANONICAL_PATH = `${DEFAULT_AIDESK_BASE_PATH}/`;
 const MEMORY_LIST_CANONICAL_PATH = buildAiDeskMemoryPath();
+const ASSISTANT_CANONICAL_PATH = buildAiDeskAssistantPath();
 
 const EMPTY_MEMORY_DRAFT: MemoryDraft = {
   title: '',
@@ -104,9 +107,12 @@ export function App() {
     parseAiDeskRoute(window.location.pathname, window.location.search),
   );
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>(
-    initialRouteRef.current.view === 'list' ? 'list' : 'view',
-  );
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    const v = initialRouteRef.current.view;
+    if (v === 'assistant') return 'assistant';
+    if (v === 'list') return 'list';
+    return 'view';
+  });
   const [listSection, setListSection] = useState<ListSection>(() => {
     const r = initialRouteRef.current;
     if (r.view === 'file') return 'files';
@@ -479,7 +485,9 @@ export function App() {
       const route = parseAiDeskRoute(window.location.pathname, window.location.search);
       resetEditState();
       setFileActionError(null);
-      if (route.view === 'memory' && route.memoryId) {
+      if (route.view === 'assistant') {
+        setActiveTab('assistant');
+      } else if (route.view === 'memory' && route.memoryId) {
         setSelectedMemoryId(route.memoryId);
         setListSection('memory');
         setViewMode('memory');
@@ -638,6 +646,15 @@ export function App() {
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     if (tab === activeTab) return;
+    if (tab === 'assistant') {
+      guardUnsavedLeave(() => {
+        if (window.location.pathname !== ASSISTANT_CANONICAL_PATH) {
+          window.history.pushState(null, '', ASSISTANT_CANONICAL_PATH);
+        }
+        setActiveTab('assistant');
+      });
+      return;
+    }
     if (tab === 'list') {
       guardUnsavedLeave(() => navigateToList());
       return;
@@ -1078,7 +1095,14 @@ export function App() {
   return (
     <div className="app-root">
       <main className="app-main">
-        {activeTab === 'list' ? (
+        {activeTab === 'assistant' ? (
+          <AssistantView
+            account={account}
+            csrfToken={csrfToken}
+            statusMessage={statusMessage}
+            onFlashStatus={flashStatus}
+          />
+        ) : activeTab === 'list' ? (
           <ListView
             account={account}
             listSection={listSection}

@@ -1,6 +1,9 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
 import type {
+  AssistantStateResponse,
   BootstrapResponse,
+  CancelAssistantResponse,
+  CompactAssistantResponse,
   CreateGroupResponse,
   DeleteFileResponse,
   DeleteItemResponse,
@@ -15,7 +18,10 @@ import type {
   MemoryDetailResponse,
   PatchFileResponse,
   PatchItemMetaResponse,
+  PostAssistantMessageResponse,
+  PutAssistantBoardResponse,
   RestoreItemResponse,
+  SelectAssistantRouteResponse,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -306,6 +312,85 @@ export function deleteMemory(
     headers: {
       'x-csrf-token': params.csrfToken,
     },
+  });
+}
+
+export function fetchAssistantState(): Promise<AssistantStateResponse> {
+  return requestJson<AssistantStateResponse>('/api/ai-desk/assistant/state');
+}
+
+export function postAssistantMessage(params: {
+  content: string;
+  route?: string;
+  forceNewSession?: boolean;
+  csrfToken: string;
+}): Promise<PostAssistantMessageResponse> {
+  const body: Record<string, unknown> = { content: params.content };
+  if (params.route) body.route = params.route;
+  if (params.forceNewSession) body.forceNewSession = true;
+  return requestJson<PostAssistantMessageResponse>('/api/ai-desk/assistant/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function cancelAssistantRun(params: {
+  runId?: string;
+  csrfToken: string;
+}): Promise<CancelAssistantResponse> {
+  return requestJson<CancelAssistantResponse>('/api/ai-desk/assistant/cancel', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(params.runId ? { runId: params.runId } : {}),
+  });
+}
+
+export function selectAssistantRoute(params: {
+  route: string;
+  csrfToken: string;
+}): Promise<SelectAssistantRouteResponse> {
+  return requestJson<SelectAssistantRouteResponse>('/api/ai-desk/assistant/route', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({ route: params.route }),
+  });
+}
+
+export function compactAssistantSession(params: {
+  clearMessages?: boolean;
+  csrfToken: string;
+}): Promise<CompactAssistantResponse> {
+  return requestJson<CompactAssistantResponse>('/api/ai-desk/assistant/compact', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({ clearMessages: Boolean(params.clearMessages) }),
+  });
+}
+
+export function saveAssistantBoard(params: {
+  content: string;
+  csrfToken: string;
+}): Promise<PutAssistantBoardResponse> {
+  return requestJson<PutAssistantBoardResponse>('/api/ai-desk/assistant/board', {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({ content: params.content }),
   });
 }
 

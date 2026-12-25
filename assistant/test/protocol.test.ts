@@ -1,22 +1,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ASSISTANT_BOARD_KEY,
+  ASSISTANT_SESSION_KEY,
+  DEFAULT_ASSISTANT_ROUTE,
+  DEFAULT_ASSISTANT_ROUTES,
   DEFAULT_MEMORY_CATEGORY,
   FILES_MANIFEST_KEY,
   MANIFEST_KEY,
+  MAX_ASSISTANT_BOARD_CHARS,
+  MAX_ASSISTANT_MESSAGES,
+  MAX_ASSISTANT_MESSAGE_CHARS,
   MAX_MEMORY_CONTENT_BYTES,
   MEMORY_ID_RE,
   MEMORY_MANIFEST_KEY,
   PLAN_COLUMNS,
   PLAN_STATUSES,
   advanceManifestUpdateTime,
+  buildAiDeskAssistantPath,
+  buildAiDeskAssistantUrl,
   buildAiDeskFilePath,
   buildAiDeskFileUrl,
   buildAiDeskItemPath,
   buildAiDeskItemUrl,
   buildAiDeskMemoryPath,
   buildAiDeskMemoryUrl,
+  createEmptyAssistantBoard,
+  createEmptyAssistantSession,
   getAiVisibleManifestItems,
+  getAssistantRouteLabel,
   getFileGroups,
   getValidFileManifestItems,
   getValidManifestItems,
@@ -24,6 +36,7 @@ import {
   hasValidPlanColumns,
   isDocPayload,
   isItemArchived,
+  isKnownAssistantRoute,
   isNotebookKind,
   isPlanItem,
   isPlanStatus,
@@ -456,4 +469,93 @@ test('归档字段归一化（archived / archived_at）、plan 防归档与 upda
     advanceManifestUpdateTime('2099-01-01T00:00:00.000Z', nowMs),
     '2099-01-01T00:00:01.000Z',
   );
+});
+
+test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析', () => {
+  assert.equal(ASSISTANT_SESSION_KEY, 'assistant_session.json');
+  assert.equal(ASSISTANT_BOARD_KEY, 'assistant_board.json');
+  assert.equal(DEFAULT_ASSISTANT_ROUTE, 'opencode:deepseek/deepseek-flash');
+  assert.equal(MAX_ASSISTANT_MESSAGES, 200);
+  assert.equal(MAX_ASSISTANT_MESSAGE_CHARS, 32_000);
+  assert.equal(MAX_ASSISTANT_BOARD_CHARS, 8_000);
+
+  assert.equal(DEFAULT_ASSISTANT_ROUTES.length, 10);
+  assert.equal(DEFAULT_ASSISTANT_ROUTES[0].id, DEFAULT_ASSISTANT_ROUTE);
+  assert.equal(DEFAULT_ASSISTANT_ROUTES[0].default, true);
+  assert.equal(DEFAULT_ASSISTANT_ROUTES[0].verified, true);
+  assert.deepEqual(
+    DEFAULT_ASSISTANT_ROUTES.map((r) => r.id),
+    [
+      'opencode:deepseek/deepseek-flash',
+      'opencode:deepseek/deepseek-v4-pro',
+      'agy:gemini-4-neon-medium',
+      'agy:gemini-4-neon-high',
+      'agy:gemini-4-carbon-medium',
+      'agy:gemini-4-carbon-high',
+      'agy:gemini-helium-medium',
+      'claude:sonnet',
+      'claude:opus',
+      'codex:default',
+    ],
+  );
+
+  assert.equal(getAssistantRouteLabel('agy:gemini-4-neon-medium'), 'Gemini Neon (agy CLI)');
+  assert.equal(
+    getAssistantRouteLabel('custom:model-x', [
+      { id: 'custom:model-x', cli: 'custom', model: 'model-x', label: 'Custom X', provider: 'Custom' },
+    ]),
+    'Custom X',
+  );
+  assert.equal(isKnownAssistantRoute('opencode:deepseek/deepseek-flash'), true);
+  assert.equal(isKnownAssistantRoute('agy:gemini-helium-medium'), true);
+  assert.equal(isKnownAssistantRoute('unknown:bad'), false);
+  assert.equal(
+    isKnownAssistantRoute('custom:model-x', [
+      { id: 'custom:model-x', cli: 'custom', model: 'model-x', label: 'Custom X', provider: 'Custom' },
+    ]),
+    true,
+  );
+
+  const emptySession = createEmptyAssistantSession('2026-12-26T00:00:00.000Z');
+  assert.deepEqual(emptySession, {
+    version: 1,
+    updatedAt: '2026-12-26T00:00:00.000Z',
+    selectedRoute: DEFAULT_ASSISTANT_ROUTE,
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: [],
+  });
+  const emptyBoard = createEmptyAssistantBoard('2026-12-26T00:00:00.000Z');
+  assert.deepEqual(emptyBoard, {
+    version: 1,
+    updatedAt: '2026-12-26T00:00:00.000Z',
+    content: '',
+  });
+
+  assert.equal(buildAiDeskAssistantPath(), '/ai-desk/assistant');
+  assert.equal(buildAiDeskAssistantUrl(), 'https://visuhive.com/ai-desk/assistant');
+  assert.equal(
+    buildAiDeskAssistantUrl('https://dev.visuhive.com/ai-desk/'),
+    'https://dev.visuhive.com/ai-desk/assistant',
+  );
+
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/assistant'), {
+    view: 'assistant',
+    itemId: null,
+    canonicalPath: '/ai-desk/assistant',
+    needsNormalize: false,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/assistant/'), {
+    view: 'assistant',
+    itemId: null,
+    canonicalPath: '/ai-desk/assistant',
+    needsNormalize: true,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/assistant', '?item=plan'), {
+    view: 'assistant',
+    itemId: null,
+    canonicalPath: '/ai-desk/assistant',
+    needsNormalize: true,
+  });
 });
