@@ -602,7 +602,107 @@ test('E2E-8: 手机视口记事本新建分组、移动分组、重命名、归�
   }
 });
 
-test('E2E-9: 归档箱永久删除二次确认（取消保留、确认删除）、管理弹窗删除、已归档详情页删除跳转与 plan 保护', async () => {
+test('E2E-9: 手机视口（390×844）打开条目历史抽屉、查看文档/表格 Diff 高亮、原文预览与一键无损恢复', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  try {
+    // 1. 先通过 BFF 接口写入多版文档与表格（含显式摘要）
+    const cookie = `vh_session=${world.sessionToken}`;
+    const bootRes = await fetch(`${world.bffOrigin}/api/ai-desk/bootstrap`, { headers: { cookie } });
+    const boot = await bootRes.json();
+    const headers = {
+      cookie,
+      origin: world.bffOrigin,
+      'content-type': 'application/json',
+      'x-csrf-token': boot.csrfToken,
+    };
+
+    const docRes = await fetch(`${world.bffOrigin}/api/ai-desk/items/notebook.md`, { headers: { cookie } });
+    const docData = await docRes.json();
+    const originalText = docData.item.payload.text;
+
+    await fetch(`${world.bffOrigin}/api/ai-desk/items/notebook.md`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        baseVersion: docData.item.version,
+        payload: { text: `${originalText}\n\n第二版追加内容：新增移动端历史对比` },
+        summary: '补充移动端历史说明',
+      }),
+    });
+
+    const tableRes = await fetch(`${world.bffOrigin}/api/ai-desk/items/plan`, { headers: { cookie } });
+    const tableData = await tableRes.json();
+    await fetch(`${world.bffOrigin}/api/ai-desk/items/plan`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        baseVersion: tableData.item.version,
+        payload: {
+          cols: tableData.item.payload.cols,
+          rows: [
+            ['进行中', '准备第一阶段上线清单', '10:00', '更新后备注'],
+            ...tableData.item.payload.rows.slice(1),
+          ],
+        },
+      }),
+    });
+
+    // 2. 在 390×844 视口打开文档详情页并点击「历史」按钮
+    await page.goto(`${world.bffOrigin}/ai-desk/item/notebook.md`, { waitUntil: 'networkidle' });
+    await page.getByText('第二版追加内容：新增移动端历史对比').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '历史', exact: true }).click();
+
+    const drawer = page.getByTestId('history-drawer');
+    await drawer.waitFor({ state: 'visible' });
+    await drawer.getByText('补充移动端历史说明').waitFor({ state: 'visible' });
+
+    // 确认默认选中上一版并展示 Unified Diff 高亮
+    const docDiff = drawer.getByTestId('doc-diff-view');
+    await docDiff.waitFor({ state: 'visible' });
+    await docDiff.getByText('第二版追加内容：新增移动端历史对比').waitFor({ state: 'visible' });
+
+    // 检查 390px 视口无水平溢出
+    const overflowDoc = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    assert.equal(overflowDoc, false, '历史抽屉在 390x844 视口不应水平溢出');
+
+    // 切换至「原文预览」
+    await drawer.getByRole('tab', { name: '原文预览' }).click();
+    await drawer.locator('.markdown-body').waitFor({ state: 'visible' });
+
+    // 一键「恢复到此版本」并确认
+    await drawer.getByRole('button', { name: '恢复到此版本' }).click();
+    await drawer.getByRole('button', { name: '确认恢复' }).click();
+
+    // 抽屉关闭，页面刷新为 v3 且恢复回第 1 版原文
+    await drawer.waitFor({ state: 'hidden' });
+    await page.locator('.version-pill', { hasText: 'v3' }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('第二版追加内容：新增移动端历史对比').count(), 0);
+
+    // 3. 验证表格历史单元格 Diff 高亮对比
+    await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: '历史', exact: true }).click();
+    await drawer.waitFor({ state: 'visible' });
+    const tableDiff = drawer.getByTestId('table-diff-view');
+    await tableDiff.waitFor({ state: 'visible' });
+    await tableDiff.getByText('对齐契约').waitFor({ state: 'visible' });
+    await tableDiff.getByText('更新后备注').waitFor({ state: 'visible' });
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await drawer.waitFor({ state: 'hidden' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）、管理弹窗删除、已归档详情页删除跳转与 plan 保护', async () => {
   const world = await startAiDeskWorld({ staticDir: DIST_DIR });
   // 预置三条已归档条目分别验证：归档箱行内删除、管理弹窗删除、详情页删除
   const m = world.vault.readDecrypted('notebook.json');

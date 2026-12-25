@@ -49,6 +49,15 @@ import {
   unsealBlobChunk,
 } from '../../mcp/blob-crypto.mjs';
 import {
+  computePayloadDiff,
+  historyKey,
+  listMergedHistory,
+  loadHistoryLedger,
+  recordHistoryWrite,
+  resolveVersionPayload,
+  sanitizeSummary,
+} from '../../mcp/history.mjs';
+import {
   VaultConflictError,
   VaultHttpError,
   VaultUnreadableError,
@@ -1586,15 +1595,26 @@ export function createAiDeskServer(options = {}) {
       }
 
       const cleanPayload = validateAndSanitizePutPayload(itemMeta.kind, body.payload);
+      let explicitSummary = '';
+      if (body.summary !== undefined && body.summary !== null) {
+        if (typeof body.summary !== 'string') {
+          throw new HttpError(400, 'bad-summary', 'summary 必须是字符串。');
+        }
+        explicitSummary = sanitizeSummary(body.summary);
+      }
 
-      // 保留原条目明文中的额外顶层键（对齐 mcp/notebook-tools.mjs 写表做法）
+      // 保留原条目明文中的额外顶层键（对齐 mcp/notebook-tools.mjs 写表做法），并记录写入前快照供历史摘要对比
       let payloadToSeal = cleanPayload;
+      let prevPayload = null;
       if (baseVersion > 0) {
         try {
           const currentRaw = await vault.get(auth.accessToken, itemId);
           if (currentRaw.data != null && currentRaw.version === baseVersion) {
             const currentPlain = vault.unsealPayload(currentRaw.data, cryptCtx(auth, itemId));
             if (isPlainObject(currentPlain)) {
+              prevPayload = itemMeta.kind === 'doc'
+                ? normalizeDocPayload(currentPlain)
+                : normalizeTablePayload(currentPlain);
               payloadToSeal = { ...currentPlain, ...cleanPayload };
             }
           }
@@ -1607,6 +1627,26 @@ export function createAiDeskServer(options = {}) {
       const sealed = vault.sealPayload(payloadToSeal, cryptCtx(auth, itemId));
       // 重要：修改既有条目内容仅 PUT /api/vault/items/<id>，严禁改写 notebook.json 及其 update_time
       const putRes = await vault.put(auth.accessToken, itemId, baseVersion, sealed);
+
+      const effectiveUpdatedAt = putRes.updatedAt ?? now();
+      const effectiveWriter = putRes.writer ?? {
+        kind: 'notebook',
+        ...(auth.loginId ? { loginId: auth.loginId } : {}),
+        name: 'AI Desk Web',
+      };
+
+      // 同步追加写入加密增量历史账本 hist_<id>（绝不阻断已成功的主条目写入）
+      await recordHistoryWrite(makeBffHistoryStore(auth), {
+        itemId,
+        kind: itemMeta.kind,
+        newVersion: putRes.version,
+        payload: cleanPayload,
+        prevVersion: baseVersion,
+        prevPayload,
+        updatedAt: effectiveUpdatedAt,
+        writer: effectiveWriter,
+        summary: explicitSummary,
+      }).catch(() => {});
 
       let head = putRes.head;
       if (head === null || head === undefined) {
@@ -1631,8 +1671,346 @@ export function createAiDeskServer(options = {}) {
           archived: itemMeta.archived,
           archivedAt: itemMeta.archivedAt,
           version: putRes.version,
-          updatedAt: putRes.updatedAt ?? Date.now(),
-          writer: putRes.writer ?? { kind: 'notebook', name: 'AI Desk Web' },
+          updatedAt: effectiveUpdatedAt,
+          writer: effectiveWriter,
+          payload: cleanPayload,
+        },
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  function makeBffHistoryStore(auth) {
+    return {
+      async read(key) {
+        const raw = await vault.get(auth.accessToken, key);
+        if (raw.data == null) {
+          return { version: raw.version, exists: false, payload: null };
+        }
+        return {
+          version: raw.version,
+          exists: true,
+          payload: vault.unsealPayload(raw.data, cryptCtx(auth, key)),
+        };
+      },
+      async write(key, baseVersion, payload) {
+        const sealed = vault.sealPayload(payload, cryptCtx(auth, key));
+        return vault.put(auth.accessToken, key, baseVersion, sealed);
+      },
+      async versions(key) {
+        return vault.listVersions(auth.accessToken, key);
+      },
+      async version(key, n) {
+        const raw = await vault.getVersion(auth.accessToken, key, n);
+        if (!raw) return null;
+        if (raw.deleted || raw.data == null) {
+          return {
+            version: raw.version,
+            updatedAt: raw.updatedAt,
+            deleted: Boolean(raw.deleted),
+            writer: raw.writer,
+            payload: null,
+          };
+        }
+        return {
+          version: raw.version,
+          updatedAt: raw.updatedAt,
+          deleted: false,
+          writer: raw.writer,
+          payload: vault.unsealPayload(raw.data, cryptCtx(auth, key)),
+        };
+      },
+      isConflict: (err) => err instanceof VaultConflictError,
+    };
+  }
+
+  function formatHistoryWho(writer) {
+    if (!writer || typeof writer !== 'object') return '未记录';
+    const name = typeof writer.name === 'string' ? writer.name.trim() : '';
+    if (writer.kind === 'mcp') return name ? `在线 MCP · ${name}` : '在线 MCP';
+    if (writer.kind === 'notebook') return name || '桌面/网页客户端';
+    return name || '未记录';
+  }
+
+  async function requireManifestItemMeta(auth, itemId) {
+    const manifestRes = await readManifestSafe(auth);
+    if (!manifestRes.exists || !manifestRes.manifest) {
+      throw new HttpError(404, 'not-found', '找不到这一项内容。');
+    }
+    const { items } = buildManifestItemsAndGroups(manifestRes.manifest, []);
+    const itemMeta = items.find((i) => i.id === itemId);
+    if (!itemMeta) {
+      throw new HttpError(404, 'not-found', '找不到这一项内容。');
+    }
+    return itemMeta;
+  }
+
+  async function handleGetItemHistory(req, res, rawItemId, urlObj) {
+    const sessionToken = requireSessionToken(req);
+    const itemId = decodeItemIdParam(rawItemId);
+    const rawLimit = urlObj.searchParams.get('limit');
+    let limit = 100;
+    if (rawLimit !== null && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new HttpError(400, 'bad-limit', 'limit 必须是正整数。');
+      }
+      limit = Math.max(1, Math.min(300, Number(rawLimit)));
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const itemMeta = await requireManifestItemMeta(auth, itemId);
+      const { versions } = await listMergedHistory(makeBffHistoryStore(auth), itemId, itemMeta.kind);
+      return {
+        ok: true,
+        id: itemId,
+        kind: itemMeta.kind,
+        title: itemMeta.title,
+        total: versions.length,
+        versions: versions.slice(0, limit).map((v) => ({
+          version: v.version,
+          updatedAt: v.updatedAt,
+          writer: v.writer,
+          who: formatHistoryWho(v.writer),
+          summary: v.summary,
+          deleted: v.deleted,
+          source: v.source,
+        })),
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleGetItemVersion(req, res, rawItemId, rawVersion) {
+    const sessionToken = requireSessionToken(req);
+    const itemId = decodeItemIdParam(rawItemId);
+    if (!/^\d+$/.test(String(rawVersion || '')) || Number(rawVersion) < 1) {
+      throw new HttpError(400, 'bad-version', '版本号必须是正整数。');
+    }
+    const versionNum = Number(rawVersion);
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const itemMeta = await requireManifestItemMeta(auth, itemId);
+      const resolved = await resolveVersionPayload(makeBffHistoryStore(auth), itemId, itemMeta.kind, versionNum);
+      if (!resolved) {
+        throw new HttpError(404, 'no-version', `找不到第 ${versionNum} 版。`);
+      }
+      if (resolved.kindMismatch) {
+        throw new HttpError(422, 'bad-version-payload', `第 ${versionNum} 版的数据格式与当前条目类型不匹配。`);
+      }
+      return {
+        ok: true,
+        id: itemId,
+        kind: itemMeta.kind,
+        version: resolved.version,
+        updatedAt: resolved.updatedAt,
+        writer: resolved.writer,
+        who: formatHistoryWho(resolved.writer),
+        summary: resolved.summary,
+        deleted: resolved.deleted,
+        source: resolved.source,
+        payload: resolved.payload,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleGetItemDiff(req, res, rawItemId, urlObj) {
+    const sessionToken = requireSessionToken(req);
+    const itemId = decodeItemIdParam(rawItemId);
+    const rawFrom = urlObj.searchParams.get('from');
+    const rawTo = urlObj.searchParams.get('to');
+    const rawContext = urlObj.searchParams.get('context');
+
+    if (!rawFrom || !/^\d+$/.test(rawFrom) || Number(rawFrom) < 1) {
+      throw new HttpError(400, 'bad-version', '参数 from 必须是正整数版本号。');
+    }
+    const fromVersion = Number(rawFrom);
+    let toVersionArg = null;
+    if (rawTo !== null && rawTo !== '') {
+      if (!/^\d+$/.test(rawTo) || Number(rawTo) < 1) {
+        throw new HttpError(400, 'bad-version', '参数 to 必须是正整数版本号。');
+      }
+      toVersionArg = Number(rawTo);
+    }
+    let contextLines = 3;
+    if (rawContext !== null && rawContext !== '') {
+      if (!/^\d+$/.test(rawContext)) {
+        throw new HttpError(400, 'bad-context', '参数 context 必须是非负整数。');
+      }
+      contextLines = Math.max(0, Math.min(20, Number(rawContext)));
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const itemMeta = await requireManifestItemMeta(auth, itemId);
+      const store = makeBffHistoryStore(auth);
+      const { ledger } = await loadHistoryLedger(store, itemId, itemMeta.kind);
+
+      const fromRes = await resolveVersionPayload(store, itemId, itemMeta.kind, fromVersion, { ledger });
+      if (!fromRes) {
+        throw new HttpError(404, 'no-version', `找不到第 ${fromVersion} 版。`);
+      }
+      if (fromRes.deleted || fromRes.payload == null) {
+        throw new HttpError(400, 'deleted-version', `第 ${fromVersion} 版是删除记录，无法对比。`);
+      }
+
+      let toVersion;
+      let toPayload;
+      if (toVersionArg === null) {
+        const curRaw = await vault.get(auth.accessToken, itemId);
+        if (curRaw.data == null || curRaw.deleted) {
+          throw new HttpError(404, 'not-found', '当前条目尚未写入内容或已删除。');
+        }
+        const curPlain = vault.unsealPayload(curRaw.data, cryptCtx(auth, itemId));
+        toVersion = curRaw.version;
+        toPayload = itemMeta.kind === 'doc'
+          ? normalizeDocPayload(curPlain)
+          : normalizeTablePayload(curPlain);
+      } else {
+        const toRes = await resolveVersionPayload(store, itemId, itemMeta.kind, toVersionArg, { ledger });
+        if (!toRes) {
+          throw new HttpError(404, 'no-version', `找不到第 ${toVersionArg} 版。`);
+        }
+        if (toRes.deleted || toRes.payload == null) {
+          throw new HttpError(400, 'deleted-version', `第 ${toVersionArg} 版是删除记录，无法对比。`);
+        }
+        toVersion = toRes.version;
+        toPayload = toRes.payload;
+      }
+
+      const diff = computePayloadDiff(itemMeta.kind, fromRes.payload, toPayload, {
+        fromVersion,
+        toVersion,
+        contextLines,
+      });
+
+      return {
+        ok: true,
+        id: itemId,
+        kind: itemMeta.kind,
+        fromVersion,
+        toVersion,
+        diff,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleRestoreItem(req, res, rawItemId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const itemId = decodeItemIdParam(rawItemId);
+    const body = await readJsonBodyWithLimit(req, 256 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const targetVersion = body.targetVersion;
+    if (typeof targetVersion !== 'number' || !Number.isInteger(targetVersion) || targetVersion < 1) {
+      throw new HttpError(400, 'bad-version', 'targetVersion 必须是正整数。');
+    }
+
+    let requestedBaseVersion;
+    if (body.baseVersion !== undefined) {
+      if (typeof body.baseVersion !== 'number' || !Number.isInteger(body.baseVersion) || body.baseVersion < 0) {
+        throw new HttpError(400, 'bad-version', 'baseVersion 必须是非负整数。');
+      }
+      requestedBaseVersion = body.baseVersion;
+    }
+
+    let explicitSummary = '';
+    if (body.summary !== undefined && body.summary !== null) {
+      if (typeof body.summary !== 'string') {
+        throw new HttpError(400, 'bad-summary', 'summary 必须是字符串。');
+      }
+      explicitSummary = sanitizeSummary(body.summary);
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const itemMeta = await requireManifestItemMeta(auth, itemId);
+      const store = makeBffHistoryStore(auth);
+
+      const resolved = await resolveVersionPayload(store, itemId, itemMeta.kind, targetVersion);
+      if (!resolved) {
+        throw new HttpError(404, 'no-version', `找不到第 ${targetVersion} 版，无法恢复。`);
+      }
+      if (resolved.deleted || resolved.payload == null) {
+        throw new HttpError(400, 'deleted-version', `第 ${targetVersion} 版是删除记录，不能恢复到删除墓碑。`);
+      }
+      if (resolved.kindMismatch) {
+        throw new HttpError(400, 'bad-payload', `第 ${targetVersion} 版的数据结构与当前条目类型不匹配，无法恢复。`);
+      }
+
+      const cleanPayload = validateAndSanitizePutPayload(itemMeta.kind, resolved.payload);
+      const currentRaw = await vault.get(auth.accessToken, itemId);
+      const effectiveBaseVersion = requestedBaseVersion !== undefined ? requestedBaseVersion : currentRaw.version;
+      if (requestedBaseVersion !== undefined && currentRaw.version !== requestedBaseVersion) {
+        throw new VaultConflictError(currentRaw.version, '该内容刚在其他设备更新，请刷新后再恢复。');
+      }
+
+      let prevPayload = null;
+      if (currentRaw.data != null) {
+        try {
+          const curPlain = vault.unsealPayload(currentRaw.data, cryptCtx(auth, itemId));
+          prevPayload = itemMeta.kind === 'doc'
+            ? normalizeDocPayload(curPlain)
+            : normalizeTablePayload(curPlain);
+        } catch {
+          prevPayload = null;
+        }
+      }
+
+      const sealed = vault.sealPayload(cleanPayload, cryptCtx(auth, itemId));
+      const putRes = await vault.put(auth.accessToken, itemId, effectiveBaseVersion, sealed);
+
+      const effectiveUpdatedAt = putRes.updatedAt ?? now();
+      const effectiveWriter = putRes.writer ?? {
+        kind: 'notebook',
+        ...(auth.loginId ? { loginId: auth.loginId } : {}),
+        name: 'AI Desk Web',
+      };
+      const restoreSummary = explicitSummary || `回滚至第 ${targetVersion} 版`;
+
+      await recordHistoryWrite(store, {
+        itemId,
+        kind: itemMeta.kind,
+        newVersion: putRes.version,
+        payload: cleanPayload,
+        prevVersion: currentRaw.version,
+        prevPayload,
+        updatedAt: effectiveUpdatedAt,
+        writer: effectiveWriter,
+        summary: restoreSummary,
+      }).catch(() => {});
+
+      let head = putRes.head;
+      if (head === null || head === undefined) {
+        try {
+          const latestList = await vault.list(auth.accessToken);
+          head = latestList.head;
+        } catch {
+          head = putRes.version;
+        }
+      }
+
+      return {
+        ok: true,
+        head,
+        restoredFrom: targetVersion,
+        item: {
+          id: itemMeta.id,
+          title: itemMeta.title,
+          kind: itemMeta.kind,
+          group: itemMeta.group,
+          groupTitle: itemMeta.groupTitle,
+          access: itemMeta.access,
+          archived: itemMeta.archived,
+          archivedAt: itemMeta.archivedAt,
+          version: putRes.version,
+          updatedAt: effectiveUpdatedAt,
+          writer: effectiveWriter,
           payload: cleanPayload,
         },
       };
@@ -1853,15 +2231,17 @@ export function createAiDeskServer(options = {}) {
         return { changed: true, result: { id: itemId } };
       });
 
-      // 清单墓碑写入成功后，尽力删除底层 Vault 中的条目正文键（忽略 404），防止幽灵复活
+      // 清单墓碑写入成功后，尽力删除底层 Vault 中的条目正文键及伴随历史账本键 hist_<id>（忽略 404），防止幽灵复活与孤立密文残留
       let finalHead = updated.head;
-      try {
-        const delRes = await vault.delete(auth.accessToken, itemId);
-        if (delRes?.head !== null && delRes?.head !== undefined) {
-          finalHead = Math.max(finalHead, delRes.head);
+      for (const vaultKey of [itemId, historyKey(itemId)]) {
+        try {
+          const delRes = await vault.delete(auth.accessToken, vaultKey);
+          if (delRes?.head !== null && delRes?.head !== undefined) {
+            finalHead = Math.max(finalHead, delRes.head);
+          }
+        } catch (err) {
+          log(`[aidesk-bff] best-effort delete vault key failed for ${vaultKey}: ${err?.name || 'Error'}`);
         }
-      } catch (err) {
-        log(`[aidesk-bff] best-effort delete item payload failed for ${itemId}: ${err?.name || 'Error'}`);
       }
 
       return {
@@ -2885,6 +3265,38 @@ export function createAiDeskServer(options = {}) {
           { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' },
           { allow: 'POST' },
         );
+      }
+
+      const itemHistoryMatch = /^\/api\/ai-desk\/items\/([^/]+)\/history$/.exec(pathname);
+      if (itemHistoryMatch) {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        }
+        return await handleGetItemHistory(req, res, itemHistoryMatch[1], urlObj);
+      }
+
+      const itemVersionMatch = /^\/api\/ai-desk\/items\/([^/]+)\/versions\/([^/]+)$/.exec(pathname);
+      if (itemVersionMatch) {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        }
+        return await handleGetItemVersion(req, res, itemVersionMatch[1], itemVersionMatch[2]);
+      }
+
+      const itemDiffMatch = /^\/api\/ai-desk\/items\/([^/]+)\/diff$/.exec(pathname);
+      if (itemDiffMatch) {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        }
+        return await handleGetItemDiff(req, res, itemDiffMatch[1], urlObj);
+      }
+
+      const itemRestoreMatch = /^\/api\/ai-desk\/items\/([^/]+)\/restore$/.exec(pathname);
+      if (itemRestoreMatch) {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleRestoreItem(req, res, itemRestoreMatch[1]);
       }
 
       const itemMatch = /^\/api\/ai-desk\/items\/([^/]+)$/.exec(pathname);

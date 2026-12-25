@@ -1388,7 +1388,122 @@ test('PATCH /api/ai-desk/items/:id 与 POST /api/ai-desk/groups：归档/恢复�
   }
 });
 
-test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理 Vault 正文、拒绝 plan、404、CSRF 防护与并发 CAS 409 重试', async () => {
+test('Web BFF 记事本历史、跨 50 版无损 Diff 与恢复（含 CSRF / CAS 409 校验）', async () => {
+  const world = await startAiDeskWorld();
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie },
+    });
+    assert.equal(boot.status, 200);
+    const csrfToken = boot.json.csrfToken;
+    const writeHeaders = {
+      cookie,
+      origin: world.bffOrigin,
+      'content-type': 'application/json',
+      'x-csrf-token': csrfToken,
+    };
+
+    const initialDoc = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md', {
+      headers: { cookie },
+    });
+    assert.equal(initialDoc.status, 200);
+    const v1Text = initialDoc.json.item.payload.text;
+    const expectedTexts = new Map([[1, v1Text]]);
+
+    // 连续 64 次 PUT 更新，使版本推进至 v65（突破 Fake Vault 50 版上限）
+    let curVer = initialDoc.json.item.version;
+    for (let step = 2; step <= 65; step += 1) {
+      const nextText = `${v1Text}\n\n迭代记录 step-${step}`;
+      const putRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md', {
+        method: 'PUT',
+        headers: writeHeaders,
+        body: JSON.stringify({
+          baseVersion: curVer,
+          payload: { text: nextText },
+          ...(step === 15 ? { summary: '第 15 版显式里程碑摘要' } : {}),
+        }),
+      });
+      assert.equal(putRes.status, 200, `PUT v${step} failed`);
+      curVer = putRes.json.item.version;
+      expectedTexts.set(curVer, nextText);
+    }
+    assert.equal(curVer, 65);
+    assert.equal(world.vault.itemVersions.get('notebook.md').length, 50, 'Fake Vault 应严格只留最近 50 版');
+    assert.equal(world.vault.itemVersions.get('notebook.md')[0].version, 16);
+
+    // 1. GET /history 返回全部 65 版，含显式与自动摘要
+    const histRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/history?limit=100', {
+      headers: { cookie },
+    });
+    assert.equal(histRes.status, 200);
+    assert.equal(histRes.json.total, 65);
+    assert.equal(histRes.json.versions[0].version, 65);
+    assert.equal(histRes.json.versions.at(-1).version, 1);
+    const v15Entry = histRes.json.versions.find((v) => v.version === 15);
+    assert.equal(v15Entry.summary, '第 15 版显式里程碑摘要');
+
+    // 2. GET /versions/1 与 /versions/15（已被 Vault 裁剪）经 hist_<id> 无损还原
+    const v1Res = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/versions/1', {
+      headers: { cookie },
+    });
+    assert.equal(v1Res.status, 200);
+    assert.equal(v1Res.json.source, 'ledger');
+    assert.equal(v1Res.json.payload.text, expectedTexts.get(1));
+
+    const v15Res = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/versions/15', {
+      headers: { cookie },
+    });
+    assert.equal(v15Res.status, 200);
+    assert.equal(v15Res.json.payload.text, expectedTexts.get(15));
+
+    // 3. GET /diff?from=1&to=65 返回结构化 Unified Diff
+    const diffRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/diff?from=1&to=65', {
+      headers: { cookie },
+    });
+    assert.equal(diffRes.status, 200);
+    assert.equal(diffRes.json.diff.kind, 'doc');
+    assert.equal(diffRes.json.diff.identical, false);
+    assert.match(diffRes.json.diff.unified, /\+迭代记录 step-65/);
+
+    // 4. POST /restore 无 CSRF 被拒绝 403，过期 baseVersion 返回 409 Conflict
+    const noCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/restore', {
+      method: 'POST',
+      headers: { cookie, origin: world.bffOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ targetVersion: 1, baseVersion: 65 }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const staleCas = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/restore', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ targetVersion: 1, baseVersion: 10 }),
+    });
+    assert.equal(staleCas.status, 409);
+    assert.equal(staleCas.json.currentVersion, 65);
+
+    // 5. 合法 POST /restore 将已被 Vault 裁掉的 v1 无损恢复为新版本 v66
+    const restoreRes = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/restore', {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ targetVersion: 1, baseVersion: 65 }),
+    });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.json.restoredFrom, 1);
+    assert.equal(restoreRes.json.item.version, 66);
+    assert.equal(restoreRes.json.item.payload.text, expectedTexts.get(1));
+
+    const histAfter = await apiJson(world.bffOrigin, '/api/ai-desk/items/notebook.md/history?limit=5', {
+      headers: { cookie },
+    });
+    assert.equal(histAfter.json.versions[0].version, 66);
+    assert.equal(histAfter.json.versions[0].summary, '回滚至第 1 版');
+  } finally {
+    await world.close();
+  }
+});
+
+test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理 Vault 正文与伴随历史账本 hist_<id>、拒绝 plan、404、CSRF 防护与并发 CAS 409 重试', async () => {
   const world = await startAiDeskWorld();
   try {
     const cookie = `vh_session=${world.sessionToken}`;
@@ -1403,6 +1518,19 @@ test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理
       'sec-fetch-site': 'same-origin',
       'x-csrf-token': csrfToken,
     };
+
+    // 先对 doc_readonly 做一次 PUT 更新以生成真实伴随历史账本 hist_doc_readonly
+    const putRo = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
+      method: 'PUT',
+      headers: { ...deleteHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        baseVersion: world.vault.getMeta('doc_readonly').version,
+        payload: { text: '# 团队规范\n\n已修订，准备归档后永久删除。' },
+        summary: '归档前修订',
+      }),
+    });
+    assert.equal(putRo.status, 200);
+    assert.ok(world.vault.readDecrypted('hist_doc_readonly'), 'PUT 后应存在伴随历史账本 hist_doc_readonly');
 
     // 设置未来 update_time 以验证单调推进（+1000ms）
     const initManifest = world.vault.readDecrypted('notebook.json');
@@ -1469,7 +1597,7 @@ test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理
       assert.equal(rMissing.json.code, 'not-found');
     }
 
-    // 4. 成功删除已归档的 read 条目：写入 deleted 墓碑、从 items 移除、推进 update_time、清理底层 Vault 键
+    // 4. 成功删除已归档的 read 条目：写入 deleted 墓碑、从 items 移除、推进 update_time、同时清理主条目键与伴随历史账本键 hist_<id>
     const verBefore = world.vault.getMeta('notebook.json').version;
     const delRo = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
       method: 'DELETE',
@@ -1489,6 +1617,8 @@ test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理
     assert.equal(mAfterRo.deleted.filter((id) => id === 'doc_readonly').length, 1);
     assert.equal(world.vault.readDecrypted('doc_readonly'), null);
     assert.equal(world.vault.getMeta('doc_readonly')?.deleted, true);
+    assert.equal(world.vault.readDecrypted('hist_doc_readonly'), null, '伴随历史账本 hist_doc_readonly 应被一并清理');
+    assert.equal(world.vault.getMeta('hist_doc_readonly')?.deleted, true, 'hist_doc_readonly 应标记 deleted');
 
     // 再次删除同一条目返回 404
     const delRoAgain = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_readonly', {
@@ -1497,7 +1627,8 @@ test('DELETE /api/ai-desk/items/:id：永久删除写入 deleted 墓碑、清理
     });
     assert.equal(delRoAgain.status, 404);
 
-    // 5. 允许删除 secret 条目与未写入底层 Vault 的空表（忽略底层 Vault 404）
+    // 5. 允许删除 secret 条目（无 hist_ 键时忽略 404）与未写入底层 Vault 的空表（忽略主条目与 hist_ 404）
+    assert.equal(world.vault.getMeta('hist_doc_secret'), null);
     const delSecret = await apiJson(world.bffOrigin, '/api/ai-desk/items/doc_secret', {
       method: 'DELETE',
       headers: deleteHeaders,

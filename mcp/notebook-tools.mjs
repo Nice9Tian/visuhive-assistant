@@ -1,8 +1,17 @@
-// 个人端 AI 记事本 MCP 工具（3 个只读工具 + 两阶段原子批量写入处理器 notebookBatchHandler）。
-// 清单 notebook.json 里每项的 access：write（缺省）能读能写；read 能列能读、写一律拒绝；secret 当它不存在（列表、读、写、搜索都看不到）。
+// 个人端 AI 记事本 MCP 工具（5 个只读工具 + 两阶段原子批量写入处理器 notebookBatchHandler）。
+// 清单 notebook.json 里每项的 access：write（缺省）能读能写；read 能列能读、写一律拒绝；secret 当它不存在（列表、读、写、搜索、历史、对比都看不到）。
 // 内容形状同 extension/table/main.py：表 {cols, rows}，文档 {text}，清单 {update_time, items, groups, deleted, deleted_groups}。
 import { randomBytes } from 'node:crypto';
 import { AuthError, ToolError, UpstreamError, defineTool } from 'visuhive-mcp';
+import {
+  computePayloadDiff,
+  formatDiffMarkdown,
+  listMergedHistory,
+  loadHistoryLedger,
+  recordHistoryWrite,
+  resolveVersionPayload,
+  sanitizeSummary,
+} from './history.mjs';
 import { Conflict, Unreadable, VaultError } from './vault.mjs';
 
 export const MANIFEST = 'notebook.json';
@@ -245,6 +254,52 @@ async function mapLimit(list, n, fn) {
   return out;
 }
 
+function makeHistoryStore(vault) {
+  return {
+    read: (key) => vault.read(key),
+    write: (key, baseVersion, payload) => vault.write(key, baseVersion, payload),
+    versions: (key) => (typeof vault.versions === 'function' ? vault.versions(key) : Promise.resolve([])),
+    version: (key, n) => (typeof vault.version === 'function' ? vault.version(key, n) : Promise.resolve(null)),
+    isConflict: (err) => err instanceof Conflict,
+  };
+}
+
+function formatHistoryWriter(writer) {
+  if (!writer || typeof writer !== 'object') return '未记录';
+  const name = typeof writer.name === 'string' ? writer.name.trim() : '';
+  if (writer.kind === 'mcp') return name ? `在线 MCP · ${name}` : '在线 MCP';
+  if (writer.kind === 'notebook') return name || '桌面/网页客户端';
+  return name || '未记录';
+}
+
+function formatHistoryTime(updatedAt) {
+  if (updatedAt === null || updatedAt === undefined || updatedAt === '') return '—';
+  let ms = NaN;
+  if (typeof updatedAt === 'number' && Number.isFinite(updatedAt)) {
+    ms = updatedAt < 1e11 ? updatedAt * 1000 : updatedAt;
+  } else if (typeof updatedAt === 'string') {
+    const trimmed = updatedAt.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      ms = num < 1e11 ? num * 1000 : num;
+    } else {
+      ms = Date.parse(trimmed.replace(' ', 'T'));
+    }
+  }
+  if (!Number.isFinite(ms)) return String(updatedAt);
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}Z`;
+}
+
+function isValidPayloadForItemKind(itemKind, payload) {
+  if (!isPlainObject(payload)) return false;
+  if (itemKind === 'doc') {
+    return typeof payload.text === 'string' && !Array.isArray(payload.rows);
+  }
+  return Array.isArray(payload.cols) && Array.isArray(payload.rows);
+}
+
 // ---------------------------------------------------------------- 3 个只读工具
 
 const idParam = { type: 'string', description: '记事本里一项的 id（visuhive_notebook_list 里的 id 列）或唯一标题' };
@@ -445,6 +500,125 @@ export const visuhiveNotebookSearchTool = defineTool({
   },
 });
 
+export const visuhiveNotebookHistoryTool = defineTool({
+  name: 'visuhive_notebook_history',
+  title: 'VisuHive Notebook History',
+  description:
+    '查看记事本某一项的历史版本列表（合并客户端加密增量账本 hist_<id> 与保险箱版本记录，支持超过 50 版后的早期历史查询）。'
+    + '返回统一整数版本号（v1, v2, ...）、修改时间、写入来源与加密变更摘要；保密条目视同不存在。',
+  mode: 'read',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: idParam,
+      limit: { type: 'integer', minimum: 1, maximum: 200, description: '可选：最多返回的版本条数（默认 30，范围 1..200）' },
+    },
+    required: ['id'],
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const limit = args.limit ?? 30;
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const item = findItem(m, args.id);
+      const store = makeHistoryStore(vault);
+      const { versions } = await listMergedHistory(store, String(item.id), item.kind);
+      const headLine = header(m, item, ctx?.aideskPublicBase);
+      if (!versions.length) {
+        return `${headLine}\n\n暂无历史版本记录。`;
+      }
+      const shown = versions.slice(0, limit);
+      const lines = [
+        headLine,
+        '',
+        '| 版本 | 时间 | 修改来源 | 变更摘要 |',
+        '| --- | --- | --- | --- |',
+      ];
+      for (const v of shown) {
+        const verTag = v.deleted ? `v${v.version}（已删除）` : `v${v.version}`;
+        lines.push(
+          `| ${verTag} | ${mdCell(formatHistoryTime(v.updatedAt))} | ${mdCell(formatHistoryWriter(v.writer))} | ${mdCell(v.summary || '历史同步快照')} |`,
+        );
+      }
+      if (versions.length > limit) {
+        lines.push('', `共 ${versions.length} 个历史版本（已显示最近 ${limit} 版）。`);
+      }
+      return lines.join('\n');
+    });
+  },
+});
+
+export const visuhiveNotebookDiffTool = defineTool({
+  name: 'visuhive_notebook_diff',
+  title: 'VisuHive Notebook Diff',
+  description:
+    '对比记事本某一项两个历史版本的内容差异（Markdown 文档输出标准 Unified Diff，表格/计划表输出表头及逐行/逐单元格差异）。'
+    + '自动从加密增量账本 hist_<id> 或保险箱还原版本（超过 50 版也可无损对比）；省略 to_version 时默认对比当前最新版 HEAD；保密条目视同不存在。',
+  mode: 'read',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: idParam,
+      from_version: { type: 'integer', minimum: 1, description: '起始整数版本号（如 1）' },
+      to_version: { type: 'integer', minimum: 1, description: '可选：目标整数版本号；省略时默认对比当前最新版本 HEAD' },
+      context_lines: { type: 'integer', minimum: 0, maximum: 20, description: '可选：Markdown Unified Diff 上下文行数（默认 3，范围 0..20）' },
+    },
+    required: ['id', 'from_version'],
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const fromVer = args.from_version;
+      const toVerArg = args.to_version;
+      const contextLines = args.context_lines ?? 3;
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const item = findItem(m, args.id);
+      const id = String(item.id);
+      const store = makeHistoryStore(vault);
+      const { ledger } = await loadHistoryLedger(store, id, item.kind);
+
+      const fromRes = await resolveVersionPayload(store, id, item.kind, fromVer, { ledger });
+      if (!fromRes) {
+        throw new ToolError(`找不到第 ${fromVer} 版（可能不存在或已被保险箱裁剪且无历史账本记录）。`);
+      }
+      if (fromRes.deleted || fromRes.payload == null) {
+        throw new ToolError(`第 ${fromVer} 版是删除记录，没有内容可供对比。`);
+      }
+
+      let toVer;
+      let toPayload;
+      if (toVerArg === undefined) {
+        const cur = await vault.read(id);
+        if (!cur.exists || cur.payload == null) {
+          throw new ToolError('当前条目尚未写入内容或已删除，无法对比。');
+        }
+        toVer = cur.version;
+        toPayload = cur.payload;
+      } else {
+        const toRes = await resolveVersionPayload(store, id, item.kind, toVerArg, { ledger });
+        if (!toRes) {
+          throw new ToolError(`找不到第 ${toVerArg} 版（可能不存在或已被保险箱裁剪且无历史账本记录）。`);
+        }
+        if (toRes.deleted || toRes.payload == null) {
+          throw new ToolError(`第 ${toVerArg} 版是删除记录，没有内容可供对比。`);
+        }
+        toVer = toRes.version;
+        toPayload = toRes.payload;
+      }
+
+      const diff = computePayloadDiff(item.kind, fromRes.payload, toPayload, {
+        fromVersion: fromVer,
+        toVersion: toVer,
+        contextLines,
+      });
+      const headLine = header(m, item, ctx?.aideskPublicBase);
+      return `${headLine}\n对比版本：v${fromVer} → v${toVer}\n\n${formatDiffMarkdown(item.kind, diff)}`;
+    });
+  },
+});
+
 // ---------------------------------------------------------------- 两阶段批量写入处理器（notebookBatchHandler）
 
 /** 解析文档中某个 Markdown 标题对应的章节字符范围 [start, end]（忽略围栏代码块内的 # 行）。 */
@@ -568,9 +742,11 @@ async function allocateDocId(vault, takenIds, fail) {
   fail('没能生成不重复的新文档 id，请稍后重试。');
 }
 
-async function prepareNotebookBatch(entries, ctx) {
+async function prepareNotebookBatch(entries, ctx, extra) {
   return runWithVaultErrors(async () => {
     const vault = requireVault(ctx);
+    const historyStore = makeHistoryStore(vault);
+    const batchSummary = sanitizeSummary(extra?.summary ?? ctx?.batchSummary ?? '');
     const manifestSnap = await loadManifest(vault);
     const workingManifest = structuredClone(manifestSnap.payload);
     if (!Array.isArray(workingManifest.items)) workingManifest.items = [];
@@ -631,7 +807,25 @@ async function prepareNotebookBatch(entries, ctx) {
     const createdIdSet = new Set();
     const refMap = new Map(); // ref_id -> generatedDocId
     const manifestMutations = []; // [{ op, ... }] 仅当存在清单元数据变更时记录并在 Phase 2 重演
+    const itemKinds = new Map(); // id -> 'doc' | 'sheet' | 'plan'
+    const itemSummaries = new Map(); // id -> explicit summary
+    const itemFallbackActions = new Map(); // id -> fallback summary (e.g. rollback)
     const stepPlans = [];
+
+    const recordOpSummary = (id, op, fallbackAction = '') => {
+      if (op.summary !== undefined && op.summary !== null) {
+        if (typeof op.summary !== 'string') {
+          throw new ToolError('参数 summary 必须是字符串。');
+        }
+        const clean = sanitizeSummary(op.summary);
+        if (clean) itemSummaries.set(id, clean);
+      } else if (batchSummary && !itemSummaries.has(id)) {
+        itemSummaries.set(id, batchSummary);
+      }
+      if (fallbackAction) {
+        itemFallbackActions.set(id, fallbackAction);
+      }
+    };
 
     for (const { index, op } of entries) {
       const opName = String(op.op ?? '').trim();
@@ -726,6 +920,8 @@ async function prepareNotebookBatch(entries, ctx) {
         const groupTitle = groups.find((g) => g.id === group)?.title ?? group;
         workingManifest.items.push(manifestEntry);
         workingPayloads.set(id, { text: content });
+        itemKinds.set(id, 'doc');
+        recordOpSummary(id, op);
         createdIdSet.add(id);
         if (refId) refMap.set(refId, id);
         createdDocs.push({ id, refId, entry: manifestEntry, groupTitle, baseVersion });
@@ -741,6 +937,8 @@ async function prepareNotebookBatch(entries, ctx) {
         if (item.kind !== 'doc') fail(`「${item.title || id}」是${KINDS[item.kind]}，doc_write 只能用于 Markdown 文档。`);
         await ensureLoaded(id);
         workingPayloads.set(id, { text: op.content });
+        itemKinds.set(id, item.kind);
+        recordOpSummary(id, op);
         if (!isCreated) dirtyExisting.add(id);
         const url = itemUrl(id, ctx?.aideskPublicBase);
         stepPlans.push({
@@ -756,6 +954,8 @@ async function prepareNotebookBatch(entries, ctx) {
         const old = docText(workingPayloads.get(id));
         const next = (old.trim() ? `${old.replace(/\n+$/, '')}\n\n` : '') + op.text;
         workingPayloads.set(id, { text: next });
+        itemKinds.set(id, item.kind);
+        recordOpSummary(id, op);
         if (!isCreated) dirtyExisting.add(id);
         const url = itemUrl(id, ctx?.aideskPublicBase);
         stepPlans.push({
@@ -792,6 +992,8 @@ async function prepareNotebookBatch(entries, ctx) {
         const absPos = secStart + hits[0];
         const next = text.slice(0, absPos) + op.new_text + text.slice(absPos + op.old_text.length);
         workingPayloads.set(id, { text: next });
+        itemKinds.set(id, item.kind);
+        recordOpSummary(id, op);
         if (!isCreated) dirtyExisting.add(id);
         const url = itemUrl(id, ctx?.aideskPublicBase);
         stepPlans.push({
@@ -864,6 +1066,8 @@ async function prepareNotebookBatch(entries, ctx) {
         while (rowArr.length < t.cols.length) rowArr.push('');
         for (const u of updates) rowArr[u.colIdx] = u.val;
         workingPayloads.set(id, { ...(isPlainObject(currentPayload) ? currentPayload : {}), cols: t.cols, rows: t.rows });
+        itemKinds.set(id, item.kind);
+        recordOpSummary(id, op);
         dirtyExisting.add(id);
 
         const url = itemUrl(id, ctx?.aideskPublicBase);
@@ -906,6 +1110,8 @@ async function prepareNotebookBatch(entries, ctx) {
         t.rows.push(...parsedRows);
         const endRow = t.rows.length;
         workingPayloads.set(id, { ...(isPlainObject(currentPayload) ? currentPayload : {}), cols: t.cols, rows: t.rows });
+        itemKinds.set(id, item.kind);
+        recordOpSummary(id, op);
         dirtyExisting.add(id);
 
         const url = itemUrl(id, ctx?.aideskPublicBase);
@@ -913,6 +1119,48 @@ async function prepareNotebookBatch(entries, ctx) {
           index,
           summary: `向「${item.title || id}」追加 ${parsedRows.length} 行（第 ${startRow}${endRow > startRow ? `–${endRow}` : ''} 行） ${url}`,
           data: { id, start_row: startRow, end_row: endRow, count: parsedRows.length, url },
+        });
+      } else if (opName === 'item_rollback') {
+        if (typeof op.target_version !== 'number' || !Number.isInteger(op.target_version) || op.target_version < 1) {
+          fail('item_rollback 缺少正整数参数 target_version。');
+        }
+        const targetVersion = op.target_version;
+        const { item, id, isCreated } = resolveTarget(op.id);
+        if (isCreated) {
+          fail('新建文档尚无历史版本可回滚。');
+        }
+        await ensureLoaded(id);
+        const resolved = await resolveVersionPayload(historyStore, id, item.kind, targetVersion);
+        if (!resolved) {
+          fail(`找不到第 ${targetVersion} 版（可能不存在或已被保险箱裁剪且无历史账本记录）。`);
+        }
+        if (resolved.kindMismatch) {
+          fail(`第 ${targetVersion} 版的数据结构与当前条目类型（${KINDS[item.kind]}）不匹配，拒绝回滚。`);
+        }
+        if (resolved.deleted || resolved.payload == null) {
+          fail(`第 ${targetVersion} 版是删除记录，不能回滚到删除墓碑。`);
+        }
+        if (!isValidPayloadForItemKind(item.kind, resolved.payload)) {
+          fail(`第 ${targetVersion} 版的数据结构与当前条目类型（${KINDS[item.kind]}）不匹配，拒绝回滚。`);
+        }
+        const rollbackPayload = item.kind === 'doc'
+          ? { text: docText(resolved.payload) }
+          : { cols: [...tableOf(resolved.payload).cols], rows: tableOf(resolved.payload).rows.map((r) => [...r]) };
+        const rollbackSummary = `回滚至第 ${targetVersion} 版`;
+        workingPayloads.set(id, rollbackPayload);
+        itemKinds.set(id, item.kind);
+        if (op.summary !== undefined && op.summary !== null) {
+          recordOpSummary(id, op, rollbackSummary);
+        } else {
+          itemSummaries.set(id, batchSummary || rollbackSummary);
+          itemFallbackActions.set(id, rollbackSummary);
+        }
+        dirtyExisting.add(id);
+        const url = itemUrl(id, ctx?.aideskPublicBase);
+        stepPlans.push({
+          index,
+          summary: `回滚「${item.title || id}」（id=${id}）至第 ${targetVersion} 版 ${url}`,
+          data: { id, target_version: targetVersion, url },
         });
       } else if (opName === 'item_archive') {
         const { item, id } = resolveTarget(op.id, { checkUnreadable: false });
@@ -1081,12 +1329,16 @@ async function prepareNotebookBatch(entries, ctx) {
 
     return {
       entries,
+      extra,
       manifestSnap,
       originals,
       workingPayloads,
       dirtyExisting: [...dirtyExisting],
       createdDocs,
       manifestMutations,
+      itemKinds,
+      itemSummaries,
+      itemFallbackActions,
       stepPlans,
     };
   });
@@ -1194,28 +1446,34 @@ async function commitManifestWithRetry(vault, manifestSnap, createdDocs, manifes
 async function commitNotebookBatch(prepared, ctx, attempt = 0) {
   return runWithVaultErrors(async () => {
     const vault = requireVault(ctx);
+    const historyStore = makeHistoryStore(vault);
     const {
       entries,
+      extra,
       manifestSnap,
       originals,
       workingPayloads,
       dirtyExisting,
       createdDocs,
       manifestMutations,
+      itemKinds,
+      itemSummaries,
+      itemFallbackActions,
       stepPlans,
     } = prepared;
 
-    const writtenCreated = [];
-    const writtenExisting = []; // [{ id, newVersion, originalPayload }]
+    const writtenCreated = []; // [{ id, newVersion, payload }]
+    const writtenExisting = []; // [{ id, newVersion, originalVersion, originalPayload, payload }]
 
     // 1. 写入新建文档（每个新建 id 仅写一次最终合并内容）
     for (const doc of createdDocs) {
       try {
-        await vault.write(doc.id, doc.baseVersion, workingPayloads.get(doc.id));
-        writtenCreated.push(doc.id);
+        const nextPayload = workingPayloads.get(doc.id);
+        const res = await vault.write(doc.id, doc.baseVersion, nextPayload);
+        writtenCreated.push({ id: doc.id, newVersion: res.version, payload: nextPayload });
       } catch (e) {
         if (e instanceof Conflict && writtenCreated.length === 0 && attempt === 0) {
-          const reprepared = await prepareNotebookBatch(entries, ctx);
+          const reprepared = await prepareNotebookBatch(entries, ctx, extra);
           return commitNotebookBatch(reprepared, ctx, 1);
         }
         if (e instanceof Conflict) {
@@ -1230,14 +1488,21 @@ async function commitNotebookBatch(prepared, ctx, attempt = 0) {
     // 2. 按条目归并写入被修改的既有文档/表格（每个 id 仅写一次）
     for (const id of dirtyExisting) {
       const orig = originals.get(id);
+      const nextPayload = workingPayloads.get(id);
       try {
-        const res = await vault.write(id, orig.version, workingPayloads.get(id));
-        writtenExisting.push({ id, newVersion: res.version, originalPayload: orig.payload });
+        const res = await vault.write(id, orig.version, nextPayload);
+        writtenExisting.push({
+          id,
+          newVersion: res.version,
+          originalVersion: orig.version,
+          originalPayload: orig.payload,
+          payload: nextPayload,
+        });
       } catch (e) {
         if (e instanceof Conflict) {
           // 尚无任何条目落盘：自动整批重跑一次 prepare -> commit
           if (writtenCreated.length === 0 && writtenExisting.length === 0 && attempt === 0) {
-            const reprepared = await prepareNotebookBatch(entries, ctx);
+            const reprepared = await prepareNotebookBatch(entries, ctx, extra);
             return commitNotebookBatch(reprepared, ctx, 1);
           }
           // 中途冲突：对前面已成功改写的既有条目执行最佳努力补偿回滚
@@ -1264,7 +1529,39 @@ async function commitNotebookBatch(prepared, ctx, attempt = 0) {
       }
     }
 
-    // 3. 若有新建文档或清单元数据修改，最后更新 notebook.json 清单（撞 409 重读最新清单并重演）
+    // 3. 同步追加加密增量历史账本 hist_<id>（在主条目全部落盘成功之后、更新清单之前；带 CAS 重试且绝不影响主条目写入）
+    const nowTs = Date.now();
+    const writer = vault.writer ?? { kind: 'mcp' };
+    for (const created of writtenCreated) {
+      await recordHistoryWrite(historyStore, {
+        itemId: created.id,
+        kind: itemKinds.get(created.id) || 'doc',
+        newVersion: created.newVersion,
+        payload: created.payload,
+        prevVersion: 0,
+        prevPayload: null,
+        updatedAt: nowTs,
+        writer,
+        summary: itemSummaries.get(created.id) || '',
+        fallbackAction: itemFallbackActions.get(created.id) || '',
+      }).catch(() => {});
+    }
+    for (const updated of writtenExisting) {
+      await recordHistoryWrite(historyStore, {
+        itemId: updated.id,
+        kind: itemKinds.get(updated.id) || 'doc',
+        newVersion: updated.newVersion,
+        payload: updated.payload,
+        prevVersion: updated.originalVersion,
+        prevPayload: updated.originalPayload,
+        updatedAt: nowTs,
+        writer,
+        summary: itemSummaries.get(updated.id) || '',
+        fallbackAction: itemFallbackActions.get(updated.id) || '',
+      }).catch(() => {});
+    }
+
+    // 4. 若有新建文档或清单元数据修改，最后更新 notebook.json 清单（撞 409 重读最新清单并重演）
     if (createdDocs.length > 0 || manifestMutations.length > 0) {
       await commitManifestWithRetry(vault, manifestSnap, createdDocs, manifestMutations);
     }
@@ -1287,11 +1584,21 @@ export const notebookBatchHandler = {
     'item_move_group',
     'item_rename',
     'group_create',
+    'item_rollback',
   ],
   opProperties: {
     new_title: {
       type: 'string',
       description: '重命名后的新标题（item_rename 使用，非空且不超过 40 字符）',
+    },
+    target_version: {
+      type: 'integer',
+      minimum: 1,
+      description: '要回滚到的目标整数版本号（item_rollback 使用）',
+    },
+    summary: {
+      type: 'string',
+      description: '可选：本次修改的加密变更摘要（最多 120 字；不填则自动生成）',
     },
     rows: {
       type: 'array',
@@ -1303,7 +1610,7 @@ export const notebookBatchHandler = {
     },
   },
   description:
-    'VisuHive AI 记事本批量原子写入（doc_create / doc_write / doc_append / doc_patch / table_update_row / table_append_rows / item_archive / item_unarchive / item_move_group / item_rename / group_create）',
+    'VisuHive AI 记事本批量原子写入（doc_create / doc_write / doc_append / doc_patch / table_update_row / table_append_rows / item_archive / item_unarchive / item_move_group / item_rename / group_create / item_rollback）',
   isVisible: hasNotebookAuth,
   prepare: prepareNotebookBatch,
   commit: commitNotebookBatch,

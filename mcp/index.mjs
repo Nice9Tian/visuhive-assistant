@@ -6,6 +6,8 @@ import {
   visuhiveNotebookListTool,
   visuhiveNotebookReadTool,
   visuhiveNotebookSearchTool,
+  visuhiveNotebookHistoryTool,
+  visuhiveNotebookDiffTool,
   notebookBatchHandler,
 } from './notebook-tools.mjs';
 import {
@@ -22,7 +24,8 @@ import {
 export const ASSISTANT_INSTRUCTIONS =
   '这是用户自己的记事本 / 笔记、加密文件与独立 AI 长期记忆空间（VisuHive AI Desk）。'
   + '用户说「我的记事本」「我的笔记」「我记的」时指普通记事本：先用 visuhive_notebook_list 查看清单拿到 id，再用 visuhive_notebook_read 阅读；'
-  + '所有记事本修改统一打包在一次 visuhive_batch_write 调用的 operations 数组中提交（服务端先全量校验、后统一落盘），标了只读的条目不能改。'
+  + '查看修改历史或对比差异用 visuhive_notebook_history 与 visuhive_notebook_diff（支持跨超过 50 版的早期历史无损还原）；'
+  + '所有记事本修改（含回滚 item_rollback，支持可选 summary 变更摘要）统一打包在一次 visuhive_batch_write 调用的 operations 数组中提交（服务端先全量校验、后统一落盘），标了只读的条目不能改。'
   + '用户说「记住」「写到记忆里」「查一下你记得的」「长期记忆」时，必须使用独立的 visuhive_memory_* 工具（visuhive_memory_list / visuhive_memory_read / visuhive_memory_write / visuhive_memory_delete），不要将 AI 长期记忆混写入普通记事本（visuhive_notebook_*）。'
   + '新会话需要加载用户长期记忆时，可直接调用无参的 visuhive_memory_read({}) 一次性读取全部置顶核心记忆与其余记忆索引。'
   + '大文件（PPT、PDF、图片、压缩包等）可用 visuhive_file_list 查看清单与空间配额、用 visuhive_file_delete 删除（本机 CLI 桥还提供 visuhive_file_upload / visuhive_file_download / visuhive_notebook_export）。'
@@ -60,6 +63,8 @@ export function createAssistantPlugin(options = {}) {
       visuhiveNotebookListTool,
       visuhiveNotebookReadTool,
       visuhiveNotebookSearchTool,
+      visuhiveNotebookHistoryTool,
+      visuhiveNotebookDiffTool,
       visuhiveFileListTool,
       visuhiveFileDeleteTool,
       visuhiveMemoryListTool,
@@ -77,8 +82,45 @@ export {
   visuhiveNotebookListTool,
   visuhiveNotebookReadTool,
   visuhiveNotebookSearchTool,
+  visuhiveNotebookHistoryTool,
+  visuhiveNotebookDiffTool,
   notebookBatchHandler,
 } from './notebook-tools.mjs';
+export {
+  HISTORY_FORMAT,
+  HISTORY_KEY_PREFIX,
+  CHECKPOINT_INTERVAL,
+  RECENT_FULL_WINDOW,
+  MAX_TOTAL_COMMITS,
+  MAX_SUMMARY_LEN,
+  LEGACY_BACKFILL_SUMMARY,
+  historyKey,
+  isHistoryKey,
+  historyKindOf,
+  sanitizeSummary,
+  splitLinesKeepEnds,
+  createDocDelta,
+  applyDocDelta,
+  createTableDelta,
+  applyTableDelta,
+  createPayloadDelta,
+  applyPayloadDelta,
+  createEmptyLedger,
+  normalizeLedger,
+  reconstructVersion,
+  appendCommitToLedger,
+  pruneLedger,
+  mergeLedgers,
+  computeDocDiff,
+  computeTableDiff,
+  computePayloadDiff,
+  formatDiffMarkdown,
+  generateChangeSummary,
+  loadHistoryLedger,
+  listMergedHistory,
+  resolveVersionPayload,
+  recordHistoryWrite,
+} from './history.mjs';
 export {
   FILES_MANIFEST_KEY,
   fileUrl,

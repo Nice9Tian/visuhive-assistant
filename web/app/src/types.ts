@@ -143,3 +143,117 @@ export interface MemoryDraft {
 export type ActiveTab = 'list' | 'view';
 export type ListSection = 'notebook' | 'files' | 'memory';
 export type ViewMode = 'item' | 'file' | 'memory';
+
+export interface ItemHistoryEntry {
+  version: number;
+  updatedAt: number | string | null;
+  writer: WriterInfo | null;
+  who: string;
+  summary: string;
+  deleted: boolean;
+  source: 'ledger' | 'vault';
+}
+
+export interface ItemHistoryResponse {
+  ok: true;
+  id: string;
+  kind: NotebookKind;
+  title: string;
+  total: number;
+  versions: ItemHistoryEntry[];
+}
+
+export interface ItemVersionResponse {
+  ok: true;
+  id: string;
+  kind: NotebookKind;
+  version: number;
+  updatedAt: number | string | null;
+  writer: WriterInfo | null;
+  who: string;
+  summary: string;
+  deleted: boolean;
+  source: 'ledger' | 'vault';
+  payload: NotebookItemPayload | null;
+}
+
+export interface DocDiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export interface DocDiffHunk {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  header: string;
+  lines: DocDiffLine[];
+}
+
+export interface DocDiffResult {
+  kind: 'doc';
+  fromVersion: number;
+  toVersion: number;
+  identical: boolean;
+  stats: { added: number; removed: number };
+  hunks: DocDiffHunk[];
+  unified: string;
+}
+
+export interface TableCellDiff {
+  colIndex: number;
+  colName: string;
+  oldVal: string;
+  newVal: string;
+}
+
+export type TableDiffChange =
+  | { type: 'added'; newRow: number; values: string[] }
+  | { type: 'removed'; oldRow: number; values: string[] }
+  | {
+      type: 'modified';
+      oldRow: number;
+      newRow: number;
+      oldValues: string[];
+      newValues: string[];
+      cells: TableCellDiff[];
+    };
+
+export interface TableDiffResult {
+  kind: 'table';
+  fromVersion: number;
+  toVersion: number;
+  identical: boolean;
+  colsChanged: boolean;
+  oldCols: string[];
+  newCols: string[];
+  stats: {
+    addedRows: number;
+    removedRows: number;
+    modifiedRows: number;
+    changedCells: number;
+  };
+  changes: TableDiffChange[];
+  summaryText: string;
+}
+
+export type ItemDiffResult = DocDiffResult | TableDiffResult;
+
+export interface ItemDiffResponse {
+  ok: true;
+  id: string;
+  kind: NotebookKind;
+  fromVersion: number;
+  toVersion: number;
+  diff: ItemDiffResult;
+}
+
+export interface RestoreItemResponse {
+  ok: true;
+  head: number;
+  restoredFrom: number;
+  item: LoadedItem;
+}

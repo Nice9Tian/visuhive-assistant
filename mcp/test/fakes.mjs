@@ -67,9 +67,19 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
     });
   });
 
-  const items = new Map(); // key -> { version, data, deleted }
+  const MAX_VAULT_VERSIONS = 50;
+  const items = new Map(); // key -> { version, data, deleted, updatedAt, writer }
+  const itemVersions = new Map(); // key -> [{ version, size, updatedAt, deleted, writer, data }] (strictly last 50)
   const blobs = new Map(); // blobId -> { blobId, sizePlain, sizeEnc, chunkCount, createdAt, data: Buffer }
   const uploads = new Map(); // uploadId -> { uploadId, blobId, replaceBlobId, totalPlain, totalEnc, chunkCount, nextChunk, frames: Buffer[] }
+  const recordVaultVersion = (key, entry) => {
+    const list = itemVersions.get(key) || [];
+    list.push(entry);
+    if (list.length > MAX_VAULT_VERSIONS) {
+      list.splice(0, list.length - MAX_VAULT_VERSIONS);
+    }
+    itemVersions.set(key, list);
+  };
   const blobUsage = () => {
     let usedBytes = 0;
     for (const b of blobs.values()) usedBytes += b.sizeEnc;
@@ -83,17 +93,43 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
 
   const vault = {
     items,
+    itemVersions,
     blobs,
     uploads,
     /** 在 PUT 落地之前插一手（模拟别的设备刚写过）。 */
     beforePut: null,
-    seed(key, payload) {
+    seed(key, payload, { writer = { kind: 'notebook', name: 'Desktop' }, updatedAt = Date.now() } = {}) {
       const cur = items.get(key);
       const version = (cur?.version ?? 0) + 1;
+      const data = seal(payload, { dataKey: dataKey.key, keyId: dataKey.keyId, accountId: account.id, itemKey: key });
       items.set(key, {
         version,
         deleted: false,
-        data: seal(payload, { dataKey: dataKey.key, keyId: dataKey.keyId, accountId: account.id, itemKey: key }),
+        data,
+        updatedAt,
+        writer,
+      });
+      recordVaultVersion(key, {
+        version,
+        size: Buffer.byteLength(data, 'utf8'),
+        updatedAt,
+        deleted: false,
+        writer,
+        data,
+      });
+      return version;
+    },
+    seedDeleted(key, { writer = null, updatedAt = Date.now() } = {}) {
+      const cur = items.get(key);
+      const version = (cur?.version ?? 0) + 1;
+      items.set(key, { version, deleted: true, data: null, updatedAt, writer });
+      recordVaultVersion(key, {
+        version,
+        size: 0,
+        updatedAt,
+        deleted: true,
+        writer,
+        data: null,
       });
       return version;
     },
@@ -266,6 +302,27 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
       }
     }
 
+    const verMatch = /^\/api\/vault\/items\/([^/?]+)\/versions(?:\/(\d+))?$/.exec(pathname);
+    if (verMatch && req.method === 'GET') {
+      const key = decodeURIComponent(verMatch[1]);
+      const verStr = verMatch[2];
+      const rows = itemVersions.get(key) || [];
+      if (!verStr) {
+        stats.vaultCalls.push(`GET ${key}/versions`);
+        return reply(res, 200, {
+          ok: true,
+          versions: [...rows].reverse().map(({ data: _omit, ...meta }) => meta),
+        });
+      }
+      const ver = Number(verStr);
+      stats.vaultCalls.push(`GET ${key}/versions/${ver}`);
+      const hit = rows.find((r) => r.version === ver);
+      if (!hit) {
+        return reply(res, 404, { ok: false, code: 'no-version', message: 'no-version' });
+      }
+      return reply(res, 200, { ok: true, item: { key, ...hit } });
+    }
+
     const m = /^\/api\/vault\/items\/([^/?]+)$/.exec(pathname);
     if (!m) return reply(res, 404, { ok: false, code: 'not-found' });
     const key = decodeURIComponent(m[1]);
@@ -280,7 +337,7 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
           current: cur ? { version: cur.version, deleted: true } : null,
         });
       }
-      return reply(res, 200, { ok: true, item: { key, version: cur.version, deleted: false, data: cur.data } });
+      return reply(res, 200, { ok: true, item: { key, version: cur.version, deleted: false, data: cur.data, updatedAt: cur.updatedAt, writer: cur.writer } });
     }
     if (req.method === 'PUT') {
       if (!/^application\/json/.test(String(req.headers['content-type']))) return reply(res, 415, { ok: false, code: 'bad-type' });
@@ -296,8 +353,18 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
         });
       }
       const version = (now?.version ?? 0) + 1;
-      items.set(key, { version, data, deleted: false });
-      return reply(res, 200, { ok: true, item: { key, version, deleted: false } });
+      const updatedAt = Date.now();
+      const writer = { kind: 'mcp', loginId: 'login_mcp_1', name: 'Gemini' };
+      items.set(key, { version, data, deleted: false, updatedAt, writer });
+      recordVaultVersion(key, {
+        version,
+        size: Buffer.byteLength(String(data ?? ''), 'utf8'),
+        updatedAt,
+        deleted: false,
+        writer,
+        data,
+      });
+      return reply(res, 200, { ok: true, item: { key, version, deleted: false, updatedAt, writer } });
     }
     if (req.method === 'DELETE') {
       if (!cur || cur.deleted) {
@@ -309,8 +376,11 @@ export async function startWorld({ perMinute = 120, includeStatic = true } = {})
         });
       }
       const version = cur.version + 1;
-      items.set(key, { version, data: null, deleted: true });
-      return reply(res, 200, { ok: true, item: { key, version, deleted: true } });
+      const updatedAt = Date.now();
+      const writer = { kind: 'mcp', loginId: 'login_mcp_1', name: 'Gemini' };
+      items.set(key, { version, data: null, deleted: true, updatedAt, writer });
+      recordVaultVersion(key, { version, size: 0, updatedAt, deleted: true, writer, data: null });
+      return reply(res, 200, { ok: true, item: { key, version, deleted: true, updatedAt, writer } });
     }
     return reply(res, 405, { ok: false, code: 'method' });
   });
