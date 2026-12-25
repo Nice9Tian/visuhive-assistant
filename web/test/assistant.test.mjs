@@ -1,0 +1,642 @@
+// AI Desk Assistant 全链路服务端测试：
+// 覆盖 Vault 零明文加密、多租户严格隔离、401/CSRF 403 拦截、Runner 长轮询唤醒、
+// SSE 实时流式增量、路由切换、态势板持久化、上下文压缩/清空与中途取消/兜底超时。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  ASSISTANT_BOARD_KEY,
+  ASSISTANT_SESSION_KEY,
+  DEFAULT_ASSISTANT_ROUTE,
+  DEFAULT_ASSISTANT_ROUTES,
+} from '../../assistant/src/protocol/index.ts';
+import { startAiDeskWorld } from './helpers.mjs';
+
+async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
+  const res = await fetch(`${origin}${pathname}`, {
+    method,
+    headers,
+    body,
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    headers: res.headers,
+    text,
+    json: text ? JSON.parse(text) : null,
+  };
+}
+
+function browserWriteHeaders(origin, sessionToken, csrfToken) {
+  return {
+    cookie: `vh_session=${sessionToken}`,
+    origin,
+    'sec-fetch-site': 'same-origin',
+    'content-type': 'application/json',
+    'x-csrf-token': csrfToken,
+  };
+}
+
+function runnerHeaders(mcpKey) {
+  return {
+    authorization: `Bearer ${mcpKey}`,
+    'content-type': 'application/json',
+  };
+}
+
+/** 建立 SSE 连接并提供按事件名等待帧的工具函数。 */
+async function openSseStream(origin, sessionToken) {
+  const ac = new AbortController();
+  const res = await fetch(`${origin}/api/ai-desk/assistant/stream`, {
+    headers: { cookie: `vh_session=${sessionToken}`, accept: 'text/event-stream' },
+    signal: ac.signal,
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') || '', /^text\/event-stream/i);
+  assert.equal(res.headers.get('x-accel-buffering'), 'no');
+
+  const events = [];
+  const waiters = [];
+  let buffer = '';
+
+  const pump = (async () => {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx;
+        while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+          const block = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          if (!block.trim() || block.startsWith(':')) continue;
+          let eventName = 'message';
+          const dataLines = [];
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length > 0) {
+            const parsed = JSON.parse(dataLines.join('\n'));
+            const evt = { event: eventName, data: parsed };
+            events.push(evt);
+            for (let i = waiters.length - 1; i >= 0; i--) {
+              const w = waiters[i];
+              if (w.pred(evt)) {
+                waiters.splice(i, 1);
+                clearTimeout(w.timer);
+                w.resolve(evt);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // 关闭时中断属正常行为
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  })();
+
+  function waitForEvent(pred, timeoutMs = 4000) {
+    const existing = events.find(pred);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.timer === timer);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`等待 SSE 事件超时（${timeoutMs}ms），已收到事件：${events.map((e) => e.event).join(',')}`));
+      }, timeoutMs);
+      waiters.push({ pred, resolve, timer });
+    });
+  }
+
+  return {
+    events,
+    waitForEvent,
+    async close() {
+      ac.abort();
+      await pump.catch(() => {});
+    },
+  };
+}
+
+test('Assistant 鉴权与 CSRF 防护：未登录 401、无效 Bearer 401、缺 CSRF 或跨 Origin 403', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  try {
+    // 浏览器接口无 Cookie -> 401
+    const unauthState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state');
+    assert.equal(unauthState.status, 401);
+    assert.equal(unauthState.json.code, 'not-logged-in');
+
+    const unauthStream = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/stream`);
+    assert.equal(unauthStream.status, 401);
+
+    // Runner 接口无/假 Bearer -> 401
+    for (const ep of ['runner/poll', 'runner/event', 'runner/complete']) {
+      const badRunner = await apiJson(world.bffOrigin, `/api/ai-desk/assistant/${ep}`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer mcpk_invalid_key_1234567890',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ runId: 'run_x', type: 'ping', status: 'done' }),
+      });
+      assert.equal(badRunner.status, 401);
+      assert.equal(badRunner.json.code, 'bad-key');
+    }
+
+    // 浏览器写接口缺 CSRF / 跨 Origin -> 403
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie: `vh_session=${world.sessionToken}` },
+    });
+    const csrfToken = boot.json.csrfToken;
+
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: {
+        cookie: `vh_session=${world.sessionToken}`,
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+        'x-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({ content: 'hi' }),
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.json.code, 'bad-origin');
+
+    for (const [method, ep, payload] of [
+      ['POST', '/api/ai-desk/assistant/messages', { content: 'hi' }],
+      ['POST', '/api/ai-desk/assistant/cancel', {}],
+      ['POST', '/api/ai-desk/assistant/route', { route: DEFAULT_ASSISTANT_ROUTE }],
+      ['POST', '/api/ai-desk/assistant/compact', { clearMessages: true }],
+      ['PUT', '/api/ai-desk/assistant/board', { content: 'board' }],
+    ]) {
+      const badCsrf = await apiJson(world.bffOrigin, ep, {
+        method,
+        headers: {
+          cookie: `vh_session=${world.sessionToken}`,
+          origin: world.bffOrigin,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'x-csrf-token': 'wrong-csrf-token',
+        },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badCsrf.status, 403, `${method} ${ep} 应拦截错误 CSRF`);
+      assert.equal(badCsrf.json.code, 'bad-csrf');
+    }
+  } finally {
+    await world.close();
+  }
+});
+
+test('Assistant 全链路：空态 404 兜底、长轮询秒级唤醒、SSE 增量、Vault 零明文加密、路由切换、态势板与持久化', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  let sse;
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrfToken = boot.json.csrfToken;
+    const writeHdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, csrfToken);
+
+    // 1. 首次读取空 Vault：返回空结构与 10 条内置路由，不提前写盘
+    const initState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    assert.equal(initState.status, 200);
+    assert.equal(initState.json.session.selectedRoute, DEFAULT_ASSISTANT_ROUTE);
+    assert.deepEqual(initState.json.session.messages, []);
+    assert.equal(initState.json.board.content, '');
+    assert.equal(initState.json.routes.length, DEFAULT_ASSISTANT_ROUTES.length);
+    assert.equal(initState.json.runner.online, false);
+    assert.equal(world.vault.getMeta(ASSISTANT_SESSION_KEY), null);
+    assert.equal(world.vault.getMeta(ASSISTANT_BOARD_KEY), null);
+
+    // 2. 打开浏览器 SSE 流，立即收到 init 事件
+    sse = await openSseStream(world.bffOrigin, world.sessionToken);
+    const initEvt = await sse.waitForEvent((e) => e.event === 'init');
+    assert.equal(initEvt.data.runner.online, false);
+
+    // 3. 启动 Runner 长轮询（挂起等待 15 秒），上报 Gemini 额度
+    const pollPromise = apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({
+        timeoutMs: 15_000,
+        runnerInfo: {
+          defaultRoute: DEFAULT_ASSISTANT_ROUTE,
+          quotas: { gemini: { weeklyPct: 32, fiveHourPct: 72 } },
+          activeRunId: null,
+        },
+      }),
+    });
+
+    // SSE 应立即收到 runner_status 在线推送
+    const runnerOnlineEvt = await sse.waitForEvent(
+      (e) => e.event === 'runner_status' && e.data.runner?.online === true,
+    );
+    assert.deepEqual(runnerOnlineEvt.data.runner.quotas, { gemini: { weeklyPct: 32, fiveHourPct: 72 } });
+
+    // 4. 浏览器发送一条含机密短语的消息 -> 应毫秒级唤醒挂起中的 /runner/poll
+    const secretPhrase = '绝密实验方案_ALPHA_987654';
+    const t0 = Date.now();
+    const postRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: `请帮我分析 ${secretPhrase}` }),
+    });
+    assert.equal(postRes.status, 201);
+    const { runId, userMessage, assistantMessage } = postRes.json;
+    assert.ok(runId.startsWith('run_'));
+    assert.equal(userMessage.role, 'user');
+    assert.equal(assistantMessage.role, 'assistant');
+    assert.equal(assistantMessage.status, 'pending');
+
+    // Runner 应在极短时间内收到刚入队的 turn 任务
+    const pollRes = await pollPromise;
+    assert.ok(Date.now() - t0 < 3000, '长轮询应被秒级唤醒');
+    assert.equal(pollRes.status, 200);
+    assert.equal(pollRes.json.ok, true);
+    assert.equal(pollRes.json.job.kind, 'turn');
+    assert.equal(pollRes.json.job.runId, runId);
+    assert.equal(pollRes.json.job.assistantMessageId, assistantMessage.id);
+    assert.equal(pollRes.json.job.route, DEFAULT_ASSISTANT_ROUTE);
+    assert.equal(pollRes.json.job.forceNewSession, false);
+    assert.equal(pollRes.json.job.userMessage.id, userMessage.id);
+    assert.equal(pollRes.json.job.userMessage.content, `请帮我分析 ${secretPhrase}`);
+    assert.equal(pollRes.json.job.session.selectedRoute, DEFAULT_ASSISTANT_ROUTE);
+    assert.equal(pollRes.json.job.board.content, '');
+
+    // 并发再发一条消息应返回 409 run-in-progress
+    const dupRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '并发测试消息' }),
+    });
+    assert.equal(dupRes.status, 409);
+    assert.equal(dupRes.json.code, 'run-in-progress');
+
+    // 5. Runner 推送 status + delta 流式块 -> 浏览器 SSE 实时收到
+    const ev1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId, type: 'tool', detail: '正在检索个人记事本…' }),
+    });
+    assert.equal(ev1.status, 200);
+    assert.deepEqual(ev1.json, { ok: true, cancelRequested: false });
+
+    const ev2 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId, type: 'delta', text: '分析结论：' }),
+    });
+    assert.equal(ev2.json.cancelRequested, false);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId, type: 'delta', text: '采用 $E=mc^2$ 模型。' }),
+    });
+
+    const deltaEvt = await sse.waitForEvent(
+      (e) => e.event === 'delta' && e.data.content === '分析结论：采用 $E=mc^2$ 模型。',
+    );
+    assert.equal(deltaEvt.data.runId, runId);
+    assert.equal(deltaEvt.data.assistantMessageId, assistantMessage.id);
+
+    // 模拟手机锁屏刷新 GET /state：内存中流式文本实时叠加不丢失
+    const midState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    const midMsg = midState.json.session.messages.find((m) => m.id === assistantMessage.id);
+    assert.equal(midMsg.status, 'running');
+    assert.equal(midMsg.content, '分析结论：采用 $E=mc^2$ 模型。');
+    assert.equal(midMsg.statusDetail, '正在检索个人记事本…');
+
+    // 6. Runner 调 /runner/complete（含 cliSessionUpdate 与 boardUpdate）
+    const boardSecret = '态势板机密目标_BOARD_778899';
+    const compRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({
+        runId,
+        kind: 'turn',
+        status: 'done',
+        content: '分析结论：采用 $E=mc^2$ 模型，建议立即推进。',
+        error: null,
+        routeUsed: DEFAULT_ASSISTANT_ROUTE,
+        routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+        cliSessionUpdate: {
+          route: DEFAULT_ASSISTANT_ROUTE,
+          sessionId: 'ses_deepseek_001',
+          lastActiveAt: '2026-12-26T00:10:00.000Z',
+          turnCount: 1,
+          lastSeenMessageId: assistantMessage.id,
+        },
+        boardUpdate: `## 当前态势\n- ${boardSecret}`,
+        usage: { inputTokens: 120, outputTokens: 48 },
+      }),
+    });
+    assert.equal(compRes.status, 200);
+    assert.deepEqual(compRes.json, { ok: true });
+
+    const completeEvt = await sse.waitForEvent((e) => e.event === 'complete' && e.data.runId === runId);
+    assert.equal(completeEvt.data.status, 'done');
+    assert.equal(completeEvt.data.board.content, `## 当前态势\n- ${boardSecret}`);
+
+    // 7. Vault 零明文加密校验：Vault 中落盘密文绝不含任何聊天或态势板明文
+    const rawSessionCipher = JSON.stringify(world.vault.getMeta(ASSISTANT_SESSION_KEY).data);
+    const rawBoardCipher = JSON.stringify(world.vault.getMeta(ASSISTANT_BOARD_KEY).data);
+    assert.ok(!rawSessionCipher.includes(secretPhrase), 'assistant_session.json 密文不得泄露用户明文');
+    assert.ok(!rawSessionCipher.includes('分析结论'), 'assistant_session.json 密文不得泄露助手回复明文');
+    assert.ok(!rawBoardCipher.includes(boardSecret), 'assistant_board.json 密文不得泄露态势板明文');
+
+    // 8. 路由切换（DeepSeek -> agy Neon -> Carbon -> Helium）与非法路由拦截
+    for (const targetRoute of [
+      'agy:gemini-4-neon-medium',
+      'agy:gemini-4-carbon-high',
+      'agy:gemini-helium-medium',
+    ]) {
+      const rSwitch = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/route', {
+        method: 'POST',
+        headers: writeHdrs,
+        body: JSON.stringify({ route: targetRoute }),
+      });
+      assert.equal(rSwitch.status, 200);
+      assert.deepEqual(rSwitch.json, { ok: true, selectedRoute: targetRoute });
+    }
+
+    const badRoute = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/route', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ route: 'nonexistent:model' }),
+    });
+    assert.equal(badRoute.status, 400);
+    assert.equal(badRoute.json.code, 'bad-route');
+
+    // 9. 刷新 GET /state 验证全部持久化一致
+    const refreshed = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    assert.equal(refreshed.json.session.selectedRoute, 'agy:gemini-helium-medium');
+    assert.equal(refreshed.json.session.messages.length, 2);
+    assert.equal(refreshed.json.session.messages[1].status, 'done');
+    assert.equal(refreshed.json.session.cliSessions[DEFAULT_ASSISTANT_ROUTE].sessionId, 'ses_deepseek_001');
+    assert.equal(refreshed.json.board.content, `## 当前态势\n- ${boardSecret}`);
+  } finally {
+    await sse?.close();
+    await world.close();
+  }
+});
+
+test('Assistant 取消生成（运行中毫秒级通知、pending 原地取消、离线 10s 兜底）与上下文压缩/清空保留态势板', async () => {
+  const world = await startAiDeskWorld({
+    seedDefault: false,
+    bffOptions: { assistantCancelFallbackMs: 120 },
+  });
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const writeHdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, boot.json.csrfToken);
+
+    // 场景 A：Runner 正在执行 -> 浏览器 cancel -> /runner/event 立即拿到 cancelRequested: true
+    const m1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '写一篇长文' }),
+    });
+    const run1 = m1.json.runId;
+    const claim1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(claim1.json.job.runId, run1);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: run1, type: 'delta', text: '已生成前半段内容…' }),
+    });
+
+    const cancel1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/cancel', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ runId: run1 }),
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.json.cancelRequested, true);
+
+    // Runner 立即在 /runner/event 收到 cancelRequested: true
+    const evAfterCancel = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: run1, type: 'ping' }),
+    });
+    assert.equal(evAfterCancel.status, 200);
+    assert.equal(evAfterCancel.json.cancelRequested, true);
+
+    // Runner 杀掉子进程并回报 canceled（content 为空时自动保留已流式接收的部分文本）
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: run1, kind: 'turn', status: 'canceled', content: '' }),
+    });
+    const st1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    const msg1 = st1.json.session.messages.find((m) => m.runId === run1 && m.role === 'assistant');
+    assert.equal(msg1.status, 'canceled');
+    assert.equal(msg1.content, '已生成前半段内容…');
+
+    // 场景 B：尚在 pending 未被 Runner 取走 -> 直接原地置 canceled，后续 poll 返回 null
+    const m2 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '待取走的提问' }),
+    });
+    const cancel2 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/cancel', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ runId: m2.json.runId }),
+    });
+    assert.equal(cancel2.json.status, 'canceled');
+    const pollEmpty = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(pollEmpty.json.job, null);
+
+    // 场景 C：Runner 认领后失联未调 /complete -> cancel 触发兜底超时自动置 canceled
+    const m3 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '测试失联兜底' }),
+    });
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/cancel', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ runId: m3.json.runId }),
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    const st3 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    const msg3 = st3.json.session.messages.find((m) => m.runId === m3.json.runId && m.role === 'assistant');
+    assert.equal(msg3.status, 'canceled');
+
+    // 场景 D：保存态势板 + 后台 compact 压缩（重置 cliSessions）+ 清空对话保留态势板
+    const boardSave = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/board', {
+      method: 'PUT',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '长期目标：完成多 CLI 桥接' }),
+    });
+    assert.equal(boardSave.status, 200);
+    assert.equal(boardSave.json.board.content, '长期目标：完成多 CLI 桥接');
+
+    // 超过 8000 字符拒绝
+    const boardTooBig = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/board', {
+      method: 'PUT',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: 'a'.repeat(8001) }),
+    });
+    assert.equal(boardTooBig.status, 400);
+
+    // 后台压缩
+    const compactReq = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/compact', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ clearMessages: false }),
+    });
+    assert.equal(compactReq.status, 200);
+    assert.ok(compactReq.json.runId.startsWith('compact_'));
+
+    const compactPoll = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(compactPoll.json.job.kind, 'compact');
+    assert.equal(compactPoll.json.job.runId, compactReq.json.runId);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({
+        runId: compactReq.json.runId,
+        kind: 'compact',
+        status: 'done',
+        compactUpdate: {
+          compactSummary: '已完成前期讨论与取消测试。',
+          compactCursor: 6,
+          resetCliSessions: true,
+        },
+      }),
+    });
+
+    const stAfterCompact = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    assert.equal(stAfterCompact.json.session.compactSummary, '已完成前期讨论与取消测试。');
+    assert.equal(stAfterCompact.json.session.compactCursor, 6);
+    assert.deepEqual(stAfterCompact.json.session.cliSessions, {});
+
+    // 清空对话记录：保留 Board
+    const clearRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/compact', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ clearMessages: true }),
+    });
+    assert.equal(clearRes.status, 200);
+    const stCleared = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    assert.deepEqual(stCleared.json.session.messages, []);
+    assert.equal(stCleared.json.session.compactSummary, '');
+    assert.equal(stCleared.json.session.compactCursor, 0);
+    assert.equal(stCleared.json.board.content, '长期目标：完成多 CLI 桥接');
+  } finally {
+    await world.close();
+  }
+});
+
+test('Assistant 多租户严格隔离：A/B 账号的轮询等待器、SSE 流、活跃任务与 Vault 互不干扰', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  const bob = world.addAccount({ id: 'acc_tenant_b', name: 'Bob' });
+  let sseA;
+  let sseB;
+  try {
+    const bootA = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie: `vh_session=${world.sessionToken}` },
+    });
+    const bootB = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie: `vh_session=${bob.sessionToken}` },
+    });
+    const hdrsA = browserWriteHeaders(world.bffOrigin, world.sessionToken, bootA.json.csrfToken);
+    const hdrsB = browserWriteHeaders(world.bffOrigin, bob.sessionToken, bootB.json.csrfToken);
+
+    sseA = await openSseStream(world.bffOrigin, world.sessionToken);
+    sseB = await openSseStream(world.bffOrigin, bob.sessionToken);
+    await sseA.waitForEvent((e) => e.event === 'init');
+    await sseB.waitForEvent((e) => e.event === 'init');
+
+    // Bob 的 Runner 在长轮询；Alice 的消息绝不能唤醒 Bob 的 Runner！
+    const bobPollPromise = apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(bob.mcpKey),
+      body: JSON.stringify({ timeoutMs: 250 }),
+    });
+
+    // Alice 发送消息并保存态势板
+    const aliceMsg = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: hdrsA,
+      body: JSON.stringify({ content: 'Alice 私有消息' }),
+    });
+    const aliceRunId = aliceMsg.json.runId;
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/board', {
+      method: 'PUT',
+      headers: hdrsA,
+      body: JSON.stringify({ content: 'Alice 私有态势板' }),
+    });
+
+    // Bob 的长轮询超时返回 null，不会拿到 Alice 的任务
+    const bobPollRes = await bobPollPromise;
+    assert.equal(bobPollRes.status, 200);
+    assert.equal(bobPollRes.json.job, null);
+
+    // Alice 的 Runner 领走 Alice 的任务并推 delta
+    const aliceClaim = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(aliceClaim.json.job.runId, aliceRunId);
+
+    // Bob 企图用 Alice 的 runId 取消 Alice 的任务：必须无效！
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/cancel', {
+      method: 'POST',
+      headers: hdrsB,
+      body: JSON.stringify({ runId: aliceRunId }),
+    });
+
+    const aliceEv = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: aliceRunId, type: 'delta', text: 'Alice 专属回复' }),
+    });
+    assert.equal(aliceEv.json.cancelRequested, false, 'Bob 绝不能取消 Alice 的运行任务');
+
+    await sseA.waitForEvent((e) => e.event === 'delta' && e.data.content === 'Alice 专属回复');
+
+    // Bob 的 SSE 中绝不含 Alice 的任何消息或 delta，Bob 的 /state 也是完全空白的
+    assert.equal(
+      sseB.events.some((e) => JSON.stringify(e).includes('Alice')),
+      false,
+      'Bob 的 SSE 流不得收到 Alice 的任何事件',
+    );
+    const bobState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', {
+      headers: { cookie: `vh_session=${bob.sessionToken}` },
+    });
+    assert.deepEqual(bobState.json.session.messages, []);
+    assert.equal(bobState.json.board.content, '');
+  } finally {
+    await sseA?.close();
+    await sseB?.close();
+    await world.close();
+  }
+});

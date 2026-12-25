@@ -115,10 +115,10 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
     // --- 旅程 2：Gemini 深链直达查看与纯文本 CSV 改表 ---
     await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'networkidle' });
 
-    // 底部导航栏仅有且只有「列表」和「查看」两项，且当前直接激活「查看」
+    // 底部导航栏包含「列表」「查看」「Assistant」三项，且当前直接激活「查看」
     const navButtons = page.locator('nav.bottom-nav button');
-    assert.equal(await navButtons.count(), 2);
-    assert.deepEqual(await navButtons.allInnerTexts(), ['列表', '查看']);
+    assert.equal(await navButtons.count(), 3);
+    assert.deepEqual(await navButtons.allInnerTexts(), ['列表', '查看', 'Assistant']);
     assert.equal(await navButtons.nth(1).getAttribute('aria-current'), 'page');
 
     // 直接渲染完整计划表与状态胶囊
@@ -794,6 +794,170 @@ test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）
     await page.waitForURL((u) => u.pathname === '/ai-desk/item/plan');
     await page.locator('.item-meta-strip').waitFor({ state: 'visible' });
     assert.equal(await page.locator('.item-meta-actions').getByRole('button', { name: /删除/ }).count(), 0);
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输出 + KaTeX、IME 防误触、中途停止、态势板编辑与 /ai-desk/assistant 刷新直达', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+
+  // 1. 未登录直接访问 /ai-desk/assistant -> 重定向 /login?next=%2Fai-desk%2Fassistant
+  const anon = await createMobileContext(world, { authenticated: false });
+  try {
+    await anon.page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'domcontentloaded' });
+    await anon.page.waitForURL((u) => u.pathname === '/login', { timeout: 10_000 });
+    const loginUrl = new URL(anon.page.url());
+    assert.equal(loginUrl.searchParams.get('next'), '/ai-desk/assistant');
+  } finally {
+    await anon.context.close();
+  }
+
+  // 2. 已登录手机视口（390x844）：底栏切换 Assistant -> Runner 在线与额度 -> 切换模型 -> SSE 流式输出 + KaTeX -> 态势板 -> 停止生成 -> 刷新直达
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  async function runnerPost(ep, payload) {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/${ep}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${world.mcpKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+
+    // 点击底部导航「Assistant」按钮，地址栏同步为 /ai-desk/assistant
+    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    await assistantNavBtn.waitFor({ state: 'visible' });
+    await assistantNavBtn.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    assert.equal(await assistantNavBtn.getAttribute('aria-current'), 'page');
+
+    // 初始显示 Runner 离线 & 默认选中 DeepSeek V4 Flash (OpenCode)
+    await page.locator('.runner-badge.is-offline', { hasText: 'Runner 离线' }).waitFor({ state: 'visible' });
+    const routeSelect = page.locator('#assistant-route-select');
+    assert.equal(await routeSelect.inputValue(), 'opencode:deepseek/deepseek-flash');
+
+    // 390px 视口无水平溢出
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    assert.equal(overflow, false, '390x844 视口 Assistant 页面不应出现水平溢出');
+
+    // 模拟 Runner 上线并挂起长轮询（携带 Gemini 额度）
+    const poll1Promise = runnerPost('runner/poll', {
+      timeoutMs: 15_000,
+      runnerInfo: {
+        quotas: { gemini: { weeklyPct: 32, fiveHourPct: 72 } },
+        activeRunId: null,
+      },
+    });
+    await page.locator('.runner-badge.is-online', { hasText: 'Runner 在线' }).waitFor({ state: 'visible' });
+    await page.locator('.quota-pill', { hasText: 'Gemini 周 32% · 5h 72%' }).waitFor({ state: 'visible' });
+
+    // 切换模型至 Antigravity agy CLI (Gemini Neon)
+    await routeSelect.selectOption('agy:gemini-4-neon-medium');
+    await page.getByText(/已切换至 Gemini Neon/).waitFor({ state: 'visible' });
+
+    // 校验 IME 组合输入期间按 Enter 不误触发送
+    const msgInput = page.locator('#assistant-message-input');
+    await msgInput.fill('测试中文输入法');
+    await msgInput.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ni' }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+    });
+    await page.waitForTimeout(150);
+    // 确认未触发发送（输入框文本仍在且未生成消息气泡）
+    assert.equal(await msgInput.inputValue(), '测试中文输入法');
+    assert.equal(await page.locator('.assistant-msg').count(), 0);
+
+    // 正常发送提问
+    await msgInput.fill('请用公式解释质能方程');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+
+    // Runner 立即被唤醒拿到任务（route 为刚切换的 agy:gemini-4-neon-medium）
+    const poll1 = await poll1Promise;
+    assert.equal(poll1.ok, true);
+    assert.equal(poll1.job.kind, 'turn');
+    assert.equal(poll1.job.route, 'agy:gemini-4-neon-medium');
+    const run1Id = poll1.job.runId;
+
+    // Runner 推送状态与含 KaTeX 的流式增量
+    await runnerPost('runner/event', {
+      runId: run1Id,
+      type: 'tool',
+      detail: '正在通过 Gemini Neon (agy CLI) 思考…',
+    });
+    await page.getByText('正在通过 Gemini Neon (agy CLI) 思考…').first().waitFor({ state: 'visible' });
+
+    await runnerPost('runner/event', {
+      runId: run1Id,
+      type: 'delta',
+      text: '## 质能方程\n\n爱因斯坦公式为 $E=mc^2$。',
+    });
+    await page.locator('.assistant-bubble--assistant .katex').first().waitFor({ state: 'visible' });
+    await page.locator('.assistant-model-tag', { hasText: 'Gemini Neon (agy CLI)' }).waitFor({ state: 'visible' });
+
+    // Runner 完结并附带态势板更新
+    await runnerPost('runner/complete', {
+      runId: run1Id,
+      kind: 'turn',
+      status: 'done',
+      content: '## 质能方程\n\n爱因斯坦公式为 $E=mc^2$。',
+      routeUsed: 'agy:gemini-4-neon-medium',
+      routeLabel: 'Gemini Neon (agy CLI)',
+      boardUpdate: '当前主题：相对论公式整理',
+    });
+    await page.locator('.assistant-state-tag--running').waitFor({ state: 'hidden' });
+
+    // 打开态势板弹窗：能看到 Runner 更新的 Board，手动编辑保存并验证密文落盘
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    const boardTextarea = page.locator('#assistant-board-input');
+    await boardTextarea.waitFor({ state: 'visible' });
+    assert.equal(await boardTextarea.inputValue(), '当前主题：相对论公式整理');
+    await boardTextarea.fill('当前主题：相对论与量子力学整理');
+    await page.getByRole('button', { name: '保存态势板' }).click();
+    await boardTextarea.waitFor({ state: 'hidden' });
+    assert.equal(world.vault.readDecrypted('assistant_board.json').content, '当前主题：相对论与量子力学整理');
+
+    // 第二轮提问 + 中途点击「停止生成」-> Runner 收到 cancelRequested: true
+    await msgInput.fill('展开推导广义相对论');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const poll2 = await runnerPost('runner/poll', { timeoutMs: 2000 });
+    const run2Id = poll2.job.runId;
+    await runnerPost('runner/event', { runId: run2Id, type: 'delta', text: '正在推导度规张量…' });
+    await page.getByText('正在推导度规张量…').waitFor({ state: 'visible' });
+
+    await page.getByRole('button', { name: '停止生成' }).click();
+    const cancelCheck = await runnerPost('runner/event', { runId: run2Id, type: 'ping' });
+    assert.equal(cancelCheck.cancelRequested, true);
+    await runnerPost('runner/complete', {
+      runId: run2Id,
+      kind: 'turn',
+      status: 'canceled',
+      content: '',
+    });
+    await page.locator('.assistant-state-tag--canceled', { hasText: '已停止' }).waitFor({ state: 'visible' });
+
+    // 直接刷新 /ai-desk/assistant：直达 Assistant 视图且模型路由、消息与态势板完整恢复
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    await page.locator('.assistant-bubble--assistant .katex').first().waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#assistant-route-select').inputValue(), 'agy:gemini-4-neon-medium');
+    await page.getByText('正在推导度规张量…').waitFor({ state: 'visible' });
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);

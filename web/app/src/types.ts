@@ -1,4 +1,10 @@
 import type {
+  AssistantBoardDoc,
+  AssistantMessage,
+  AssistantMessageStatus,
+  AssistantRouteInfo,
+  AssistantRunnerStatus,
+  AssistantSessionDoc,
   BlobUsageInfo,
   FileManifestItem,
   MemoryItemPayload,
@@ -9,7 +15,18 @@ import type {
   NotebookKind,
 } from '@visuhive/assistant';
 
-export type { BlobUsageInfo, FileManifestItem, MemoryItemPayload, MemoryManifestItem };
+export type {
+  AssistantBoardDoc,
+  AssistantMessage,
+  AssistantMessageStatus,
+  AssistantRouteInfo,
+  AssistantRunnerStatus,
+  AssistantSessionDoc,
+  BlobUsageInfo,
+  FileManifestItem,
+  MemoryItemPayload,
+  MemoryManifestItem,
+};
 
 export interface AccountInfo {
   id: string;
@@ -140,7 +157,46 @@ export interface MemoryDraft {
   content: string;
 }
 
-export type ActiveTab = 'list' | 'view';
+export interface AssistantStateResponse {
+  ok: true;
+  session: AssistantSessionDoc;
+  board: AssistantBoardDoc;
+  routes: AssistantRouteInfo[];
+  runner: AssistantRunnerStatus;
+}
+
+export interface PostAssistantMessageResponse {
+  ok: true;
+  runId: string;
+  userMessage: AssistantMessage;
+  assistantMessage: AssistantMessage;
+}
+
+export interface CancelAssistantResponse {
+  ok: true;
+  runId: string | null;
+  status: 'canceling' | 'canceled' | 'idle';
+  cancelRequested: boolean;
+}
+
+export interface SelectAssistantRouteResponse {
+  ok: true;
+  selectedRoute: string;
+}
+
+export interface CompactAssistantResponse {
+  ok: true;
+  runId?: string;
+  cleared?: boolean;
+  session?: AssistantSessionDoc;
+}
+
+export interface PutAssistantBoardResponse {
+  ok: true;
+  board: AssistantBoardDoc;
+}
+
+export type ActiveTab = 'list' | 'view' | 'assistant';
 export type ListSection = 'notebook' | 'files' | 'memory';
 export type ViewMode = 'item' | 'file' | 'memory';
 

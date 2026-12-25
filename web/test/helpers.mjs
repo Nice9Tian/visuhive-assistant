@@ -88,26 +88,41 @@ export async function startAiDeskWorld({
   now,
   seedDefault = true,
   internalSecret = makeTestSecret(),
+  bffOptions = {},
 } = {}) {
   const account = { id: 'acc_phase1_01', name: 'Alice' };
   const dataKey = { keyId: 'dk_v1', key: randomBytes(32) };
   const sessionToken = makeSessionToken('alice');
   const mcpKey = `mcpk_${randomBytes(24).toString('base64url')}`;
 
-  // sessionTokenHash -> { revoked, account, childLoginId }
+  // accountId -> { items: Map, head: number }
+  const accountVaultStores = new Map();
+  function getVaultStore(accountId) {
+    let store = accountVaultStores.get(accountId);
+    if (!store) {
+      store = { items: new Map(), head: 0 };
+      accountVaultStores.set(accountId, store);
+    }
+    return store;
+  }
+  const primaryStore = getVaultStore(account.id);
+
+  // sessionTokenHash -> { revoked, account, childLoginId, dataKey }
   const sessions = new Map();
   sessions.set(sha256Hex(sessionToken), {
     revoked: false,
     account,
+    dataKey,
     childLoginId: 'login_aidesk_child_1',
   });
 
-  // mcpKey -> { keyId, keyName, account, revoked }
+  // mcpKey -> { keyId, keyName, account, dataKey, revoked }
   const mcpSecrets = new Map();
   mcpSecrets.set(mcpKey, {
     keyId: 'login_mcp_1',
     keyName: 'Local Bridge',
     account,
+    dataKey,
     revoked: false,
   });
 
@@ -124,9 +139,8 @@ export async function startAiDeskWorld({
 
   const MAX_VAULT_VERSIONS = 50;
   let clock = typeof now === 'function' ? now : () => Date.now();
-  let vaultHead = 0;
-  // key -> { version, data, deleted, updatedAt, writer }
-  const vaultItems = new Map();
+  // 主账号视图别名（保持向后兼容）
+  const vaultItems = primaryStore.items;
   // key -> [{ version, size, updatedAt, deleted, writer, data }] (strictly last 50)
   const vaultItemVersions = new Map();
   const recordVaultVersion = (key, entry) => {
@@ -197,6 +211,7 @@ export async function startAiDeskWorld({
         revoked: false,
       });
 
+      const dk = sess.dataKey || dataKey;
       return reply(res, 200, {
         ok: true,
         account: sess.account,
@@ -204,8 +219,8 @@ export async function startAiDeskWorld({
         accessToken: tok,
         accessExpiresAt: expiresAt,
         dataKey: {
-          keyId: dataKey.keyId,
-          key: dataKey.key.toString('base64url'),
+          keyId: dk.keyId,
+          key: dk.key.toString('base64url'),
         },
       });
     }
@@ -242,6 +257,7 @@ export async function startAiDeskWorld({
         revoked: false,
       });
       // 对齐真实 VisuHive/account（docs/mcp-contract.md）：200 响应不含 ok:true
+      const dk = sec.dataKey || dataKey;
       return reply(res, 200, {
         account: sec.account,
         keyId: sec.keyId,
@@ -249,8 +265,8 @@ export async function startAiDeskWorld({
         accessToken: tok,
         accessExpiresAt: sec.isoExpiresAt ? new Date(expiresAt).toISOString() : expiresAt,
         dataKey: {
-          keyId: dataKey.keyId,
-          key: dataKey.key.toString('base64url'),
+          keyId: dk.keyId,
+          key: dk.key.toString('base64url'),
         },
       });
     }
@@ -301,12 +317,12 @@ export async function startAiDeskWorld({
     blobs: vaultBlobs,
     blobUploads: vaultBlobUploads,
     get head() {
-      return vaultHead;
+      return primaryStore.head;
     },
     seed(key, payload, { writer = { kind: 'notebook', name: 'Desktop' }, updatedAt = clock() } = {}) {
       const prev = vaultItems.get(key);
       const version = (prev?.version ?? 0) + 1;
-      vaultHead += 1;
+      primaryStore.head += 1;
       const data = seal(payload, {
         dataKey: dataKey.key,
         keyId: dataKey.keyId,
@@ -328,7 +344,7 @@ export async function startAiDeskWorld({
         writer,
         data,
       });
-      return { version, head: vaultHead };
+      return { version, head: primaryStore.head };
     },
     seedBlob(blobId, plainBuf) {
       const buf = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(plainBuf);
@@ -481,15 +497,17 @@ export async function startAiDeskWorld({
 
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
+    const acctStore = getVaultStore(me.account.id);
+    const acctItems = acctStore.items;
 
     if (req.method === 'GET' && pathname === '/api/vault/items') {
       const ifHeadRaw = urlObj.searchParams.get('ifHead');
       stats.vaultCalls.push(`LIST ifHead=${ifHeadRaw ?? ''}`);
-      if (ifHeadRaw !== null && Number(ifHeadRaw) === vaultHead) {
-        return reply(res, 200, { ok: true, changed: false, head: vaultHead });
+      if (ifHeadRaw !== null && Number(ifHeadRaw) === acctStore.head) {
+        return reply(res, 200, { ok: true, changed: false, head: acctStore.head });
       }
       const list = [];
-      for (const [key, entry] of vaultItems.entries()) {
+      for (const [key, entry] of acctItems.entries()) {
         list.push({
           key,
           version: entry.version,
@@ -498,7 +516,7 @@ export async function startAiDeskWorld({
           writer: entry.writer,
         });
       }
-      return reply(res, 200, { ok: true, changed: true, head: vaultHead, items: list });
+      return reply(res, 200, { ok: true, changed: true, head: acctStore.head, items: list });
     }
 
     // ---- Blob 接口模拟（逐字对齐 VisuHive/vault 契约） ----
@@ -682,7 +700,7 @@ export async function startAiDeskWorld({
     const key = decodeURIComponent(itemMatch[1]);
     stats.vaultCalls.push(`${req.method} ${key}`);
 
-    const cur = vaultItems.get(key);
+    const cur = acctItems.get(key);
     if (req.method === 'GET') {
       if (!cur || cur.deleted) {
         return reply(res, 404, {
@@ -694,7 +712,7 @@ export async function startAiDeskWorld({
       }
       return reply(res, 200, {
         ok: true,
-        head: vaultHead,
+        head: acctStore.head,
         item: {
           key,
           version: cur.version,
@@ -721,10 +739,10 @@ export async function startAiDeskWorld({
         });
       }
       const nextVersion = currentVersion + 1;
-      vaultHead += 1;
+      acctStore.head += 1;
       const updatedAt = clock();
       const writer = { kind: me.kind, loginId: me.loginId, name: me.deviceName };
-      vaultItems.set(key, {
+      acctItems.set(key, {
         version: nextVersion,
         data,
         deleted: false,
@@ -741,7 +759,7 @@ export async function startAiDeskWorld({
       });
       return reply(res, 200, {
         ok: true,
-        head: vaultHead,
+        head: acctStore.head,
         item: {
           key,
           version: nextVersion,
@@ -762,10 +780,10 @@ export async function startAiDeskWorld({
         });
       }
       const nextVersion = cur.version + 1;
-      vaultHead += 1;
+      acctStore.head += 1;
       const updatedAt = clock();
       const writer = { kind: me.kind, loginId: me.loginId, name: me.deviceName };
-      vaultItems.set(key, {
+      acctItems.set(key, {
         version: nextVersion,
         data: null,
         deleted: true,
@@ -782,7 +800,7 @@ export async function startAiDeskWorld({
       });
       return reply(res, 200, {
         ok: true,
-        head: vaultHead,
+        head: acctStore.head,
         item: {
           key,
           version: nextVersion,
@@ -847,6 +865,7 @@ export async function startAiDeskWorld({
       staticDir,
       now: () => clock(),
       log: (m) => logs.push(m),
+      ...bffOptions,
     });
     const addr = await bff.listen(0, '127.0.0.1');
     bffOrigin = `http://127.0.0.1:${addr.port}`;
@@ -864,8 +883,52 @@ export async function startAiDeskWorld({
       staticDir,
       now: () => clock(),
       log: (m) => logs.push(m),
+      ...bffOptions,
     });
     await bff.listen(port, '127.0.0.1');
+  }
+
+  function addAccount({ id = `acc_${randomBytes(4).toString('hex')}`, name = 'Bob' } = {}) {
+    const acc = { id, name };
+    const dk = { keyId: `dk_${id}`, key: randomBytes(32) };
+    const sessTok = makeSessionToken(id);
+    const mKey = `mcpk_${randomBytes(24).toString('base64url')}`;
+    const store = getVaultStore(acc.id);
+    sessions.set(sha256Hex(sessTok), {
+      revoked: false,
+      account: acc,
+      dataKey: dk,
+      childLoginId: `login_aidesk_${id}`,
+    });
+    mcpSecrets.set(mKey, {
+      keyId: `login_mcp_${id}`,
+      keyName: `Runner ${name}`,
+      account: acc,
+      dataKey: dk,
+      revoked: false,
+    });
+    return {
+      account: acc,
+      dataKey: dk,
+      sessionToken: sessTok,
+      mcpKey: mKey,
+      vault: {
+        items: store.items,
+        getMeta(k) {
+          return store.items.get(k) || null;
+        },
+        readDecrypted(k) {
+          const entry = store.items.get(k);
+          if (!entry || entry.deleted || entry.data == null) return null;
+          return unseal(entry.data, {
+            dataKey: dk.key,
+            keyId: dk.keyId,
+            accountId: acc.id,
+            itemKey: k,
+          });
+        },
+      },
+    };
   }
 
   return {
@@ -884,6 +947,7 @@ export async function startAiDeskWorld({
     bffOrigin,
     accountOrigin: accountListen.origin,
     vaultOrigin: vaultListen.origin,
+    addAccount,
     setClock(fn) {
       clock = fn;
     },
