@@ -16,6 +16,16 @@ class VaultRemote:
         self.log = log
         self.account_id = session.account["id"]
 
+    def writer_info(self) -> dict:
+        out = {"kind": "notebook"}
+        login_id = getattr(self.session, "login_id", None)
+        device_name = getattr(self.session, "device_name", None)
+        if isinstance(login_id, str) and login_id.strip():
+            out["loginId"] = login_id.strip()
+        if isinstance(device_name, str) and device_name.strip():
+            out["name"] = device_name.strip()
+        return out
+
     def _call(self, fn, *args):
         """带上访问凭证调一次；保险箱说凭证不认（别处刚退出、刚过期），换一组再试一次。"""
         try:

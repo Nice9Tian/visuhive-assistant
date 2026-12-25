@@ -47,6 +47,7 @@ import type {
   MemoryDraft,
   MemoryItemPayload,
   MemoryManifestItem,
+  RestoreItemResponse,
   ViewMode,
 } from './types.ts';
 
@@ -805,6 +806,25 @@ export function App() {
     flashStatus('已加载云端最新版');
   }, [flashStatus, loadItemById, loadedItem, resetEditState]);
 
+  const handleRestoredItem = useCallback((res: RestoreItemResponse) => {
+    setLoadedItem(res.item);
+    setHead((prev) => Math.max(prev, res.head));
+    setItems((prev) =>
+      prev.map((entry) =>
+        entry.id === res.item.id
+          ? {
+              ...entry,
+              version: res.item.version,
+              updatedAt: res.item.updatedAt,
+              writer: res.item.writer,
+            }
+          : entry,
+      ),
+    );
+    resetEditState();
+    flashStatus(`已恢复到 v${res.restoredFrom}`);
+  }, [flashStatus, resetEditState]);
+
   const handleEnterMemoryEdit = useCallback(() => {
     if (!loadedMemory) return;
     const initial = memoryToDraft(loadedMemory);
@@ -1101,6 +1121,7 @@ export function App() {
           <ItemView
             item={loadedItem}
             groups={groups}
+            csrfToken={csrfToken}
             requestedItemId={selectedItemId}
             loading={itemLoading}
             loadError={itemLoadError}
@@ -1120,6 +1141,7 @@ export function App() {
             onSaveAndView={() => void handleSaveAndView()}
             onChangeDraft={handleChangeDraft}
             onDiscardAndReloadLatest={handleDiscardAndReloadLatest}
+            onRestoredItem={handleRestoredItem}
             onPatchItemMeta={handlePatchItemMeta}
           />
         )}

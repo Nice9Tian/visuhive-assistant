@@ -228,3 +228,143 @@ class MainCommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class Pruned50VaultHttp:
+    """模拟真实 Vault：支持 GET/PUT items 以及严格只留最近 50 版的 /versions 和 /versions/<n>。"""
+
+    MAX_VERSIONS = 50
+
+    def __init__(self):
+        self.head = 0
+        self.items = {}      # key -> {"version", "deleted", "data", "updatedAt", "writer"}
+        self.versions = {}   # key -> list of last 50 {"version", "size", "updatedAt", "deleted", "writer", "data"}
+
+    def handler(self, request: httpx.Request):
+        ok = lambda data: httpx.Response(200, json={"ok": True, **data})
+        path = request.url.raw_path.decode().split("?")[0]
+        if path == "/api/vault/items" and request.method == "GET":
+            metas = [{"key": k, "version": v["version"], "deleted": v["deleted"]} for k, v in self.items.items()]
+            return ok({"changed": True, "head": self.head, "items": metas})
+
+        parts = [unquote(p) for p in path.split("/")]
+        if len(parts) == 5 and parts[:4] == ["", "api", "vault", "items"]:
+            key = parts[4]
+            cur = self.items.get(key)
+            if request.method == "GET":
+                if not cur or cur["deleted"]:
+                    return httpx.Response(404, json={"ok": False, "code": "no-item", "current": cur})
+                return ok({"item": {"key": key, **cur}})
+            if request.method == "PUT":
+                body = json.loads(request.content.decode("utf-8"))
+                base_ver = int(body["baseVersion"])
+                cur_ver = cur["version"] if cur else 0
+                if cur_ver != base_ver:
+                    return httpx.Response(409, json={"ok": False, "code": "conflict", "current": {"version": cur_ver}})
+                nxt = cur_ver + 1
+                self.head += 1
+                row = {
+                    "version": nxt,
+                    "size": len(body["data"]),
+                    "updatedAt": 1_764_550_000_000 + nxt * 60_000,
+                    "deleted": False,
+                    "writer": {"kind": "notebook", "loginId": "login_here", "name": "WinAuto · PC"},
+                    "data": body["data"],
+                }
+                self.items[key] = row
+                hist = self.versions.setdefault(key, [])
+                hist.append(row)
+                if len(hist) > self.MAX_VERSIONS:
+                    del hist[:-self.MAX_VERSIONS]
+                return ok({"item": {"key": key, "version": nxt, "updatedAt": row["updatedAt"]}})
+
+        if len(parts) in (6, 7) and parts[:4] == ["", "api", "vault", "items"] and parts[5] == "versions":
+            key = parts[4]
+            rows = self.versions.get(key, [])
+            if len(parts) == 6:
+                return ok({"versions": [{k: v for k, v in r.items() if k != "data"} for r in reversed(rows)]})
+            ver = int(parts[6])
+            hit = next((r for r in rows if r["version"] == ver), None)
+            if hit is None:
+                return httpx.Response(404, json={"ok": False, "code": "no-version", "message": "no-version"})
+            return ok({"item": {"key": key, **hit}})
+
+        return httpx.Response(404, json={"ok": False, "code": "not-found"})
+
+
+class HistoryOver50RegressionTests(unittest.TestCase):
+    """桌面端连续同步写入 65 版突破 Vault 50 版裁剪后，vh_history.listing/preview/restore 仍 100% 无损还原。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.server = Pruned50VaultHttp()
+        self.api = client.Api("https://vh.test", transport=httpx.MockTransport(self.server.handler))
+        self.session = FakeSession()
+        self.session.device_name = "WinAuto · PC"
+        self.remote = VaultRemote(self.session, self.api, log=lambda *a: None)
+        self.engine = SyncEngine(
+            Path(self.tmp.name) / "sync.json",
+            remote_factory=lambda: self.remote,
+            log=lambda *a: None,
+            debounce=0,
+        )
+
+    def test_65_consecutive_doc_writes_survive_50_version_vault_pruning(self):
+        doc = Box({"text": "# 桌面文档\n固定头\n步进=1\n固定尾"})
+        self.engine.register("doc_long", doc)
+        expected = {}
+        for v in range(1, 66):
+            text = f"# 桌面文档\n固定头\n步进={v}\n固定尾"
+            doc.value = {"text": text}
+            self.assertTrue(self.engine.sync_now(), self.engine.status)
+            expected[v] = text
+
+        # 确认 Vault 严格裁掉了前 15 版（v1..v15 直接调 remote.version 必报 404）
+        self.assertEqual(len(self.server.versions["doc_long"]), 50)
+        self.assertEqual(self.server.versions["doc_long"][0]["version"], 16)
+        with self.assertRaises(client.ApiError) as ctx:
+            self.remote.version("doc_long", 1)
+        self.assertEqual(ctx.exception.status, 404)
+
+        # listing 融合 hist_doc_long，返回全部 65 版且附带变更摘要
+        listed = history.listing(self.remote, "doc_long", "login_here")
+        self.assertEqual(len(listed["versions"]), 65)
+        self.assertEqual(listed["versions"][0]["version"], 65)
+        self.assertEqual(listed["versions"][-1]["version"], 1)
+        self.assertIn("新建文档", listed["versions"][-1]["summary"])
+        self.assertIn("局部修改", listed["versions"][0]["summary"])
+
+        # preview 可 100% 逐字无损还原已被 Vault 裁掉的 v1、v15、v21
+        for v in (1, 15, 21, 65):
+            prev = history.preview(self.remote, "doc_long", v, "login_here")
+            self.assertEqual(prev["kind"], "doc")
+            self.assertEqual(prev["text"], expected[v])
+
+        # restore 可无损恢复 v1 并作为新版本 v66 写回（含「回滚至第 1 版」摘要）
+        res = history.restore(self.remote, self.engine, "doc_long", 1)
+        self.assertEqual(res["version"], 1)
+        self.assertEqual(doc.value, {"text": expected[1]})
+        self.assertTrue(self.engine.sync_now(), self.engine.status)
+        self.assertEqual(self.server.items["doc_long"]["version"], 66)
+        listed_after = history.listing(self.remote, "doc_long", "login_here")
+        self.assertEqual(listed_after["versions"][0]["version"], 66)
+        self.assertEqual(listed_after["versions"][0]["summary"], "回滚至第 1 版")
+
+    def test_65_consecutive_table_writes_survive_50_version_vault_pruning(self):
+        tbl = Box({"cols": ["状态", "任务", "备注"], "rows": [["待办", "任务A", "初始"]]})
+        self.engine.register("plan_long", tbl)
+        expected = {}
+        for v in range(1, 66):
+            payload = {"cols": ["状态", "任务", "备注"], "rows": [["待办", "任务A", f"备注-{v}"]]}
+            tbl.value = payload
+            self.assertTrue(self.engine.sync_now(), self.engine.status)
+            expected[v] = payload
+
+        self.assertEqual(len(self.server.versions["plan_long"]), 50)
+        for v in (1, 15, 21):
+            prev = history.preview(self.remote, "plan_long", v, "login_here")
+            self.assertEqual(prev["kind"], "table")
+            self.assertEqual(prev["cols"], expected[v]["cols"])
+            self.assertEqual(prev["rows"], expected[v]["rows"])

@@ -26,6 +26,7 @@ import threading
 import time
 import traceback
 
+import vh_history
 from vh_client import Conflict
 from vh_crypto import digest
 
@@ -52,6 +53,7 @@ class SyncEngine:
         self._adapters: dict = shared.setdefault("adapters", {})
         self._owners: dict = shared.setdefault("owners", {})
         self._reg_lock = shared.setdefault("lock", threading.RLock())
+        self._pending_summaries: dict[str, str] = shared.setdefault("pending_summaries", {})
         self._run_lock = threading.Lock()      # 同一时刻只跑一轮
         self._wake = threading.Event()
         self._due = None                       # 下一轮最晚什么时候跑（clock 的时间）
@@ -94,6 +96,18 @@ class SyncEngine:
     def registered(self):
         with self._reg_lock:
             return dict(self._adapters)
+
+    def set_next_summary(self, key: str, summary: str):
+        """为下一次推送设置显式变更摘要（如恢复历史版本时写入「回滚至第 V 版」）。"""
+        clean = vh_history.sanitize_summary(summary)
+        if not clean:
+            return
+        with self._reg_lock:
+            self._pending_summaries[key] = clean
+
+    def _consume_next_summary(self, key: str) -> str:
+        with self._reg_lock:
+            return self._pending_summaries.pop(key, "")
 
     # ---------------------------------------------------------------- 什么时候跑
 
@@ -257,18 +271,32 @@ class SyncEngine:
         after = adapter.export()
         if digest(after) == remote_digest:
             return self._remember(key, version, remote_digest)
-        self._push(remote, key, adapter, after, version)
+        self._push(remote, key, adapter, after, version, prev_payload=remote_payload)
 
-    def _push(self, remote, key, adapter, payload, base_version):
+    def _push(self, remote, key, adapter, payload, base_version, prev_payload=None):
+        pending_summary = self._consume_next_summary(key)
         for _ in range(PUSH_TRIES):
             try:
                 version = remote.store(key, base_version, payload)
+                try:
+                    vh_history.record_write(
+                        remote,
+                        key=key,
+                        new_version=version,
+                        payload=payload,
+                        prev_version=base_version,
+                        prev_payload=prev_payload,
+                        summary=pending_summary,
+                    )
+                except Exception:  # noqa: BLE001 历史账本写入失败绝不阻断主条目同步
+                    pass
                 return self._remember(key, version, digest(payload))
             except Conflict:
                 # 传的这一刻别的设备刚写过：拿它的那份回来，再合一次
                 version, deleted, remote_payload = remote.fetch(key)
                 if remote_payload is None:
                     base_version = version
+                    prev_payload = None
                     continue
                 remote_digest = digest(remote_payload)
                 if remote_digest == digest(payload):
@@ -280,6 +308,7 @@ class SyncEngine:
                 if digest(payload) == remote_digest:
                     return self._remember(key, version, remote_digest)
                 base_version = version
+                prev_payload = remote_payload
         raise RuntimeError(f"{key}：连着几次都和别的设备撞上，下一轮再试")
 
     def _remember(self, key, version, item_digest):

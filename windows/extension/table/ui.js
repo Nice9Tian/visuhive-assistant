@@ -1778,8 +1778,10 @@ function renderHistoryList() {
     const time = element("span", "notebook-history-time", v.time || `第 ${v.version} 版`);
     if (index === 0) time.append(element("span", "notebook-history-current", "当前"));
     const who = element("span", "notebook-history-who", v.deleted ? `${v.who} · 删除` : v.who);
-    b.title = `第 ${v.version} 版 · ${v.who}${v.deleted ? " · 这一版是删除记录" : ""}`;
+    const summaryText = typeof v.summary === "string" ? v.summary.trim() : "";
+    b.title = `第 ${v.version} 版 · ${v.who}${summaryText ? ` · ${summaryText}` : ""}${v.deleted ? " · 这一版是删除记录" : ""}`;
     b.append(time, who);
+    if (summaryText) b.append(element("span", "notebook-history-summary", summaryText));
     b.addEventListener("click", () => selectHistoryVersion(v.version));
     return b;
   }));

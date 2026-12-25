@@ -7,13 +7,15 @@ import {
   type TablePayload,
 } from '@visuhive/assistant';
 import { formatUpdatedAt, formatWriter } from '../api.ts';
-import type { LoadedItem } from '../types.ts';
+import type { LoadedItem, RestoreItemResponse } from '../types.ts';
+import { HistoryDrawer } from './HistoryDrawer.tsx';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { TableViewer } from './TableViewer.tsx';
 
 interface ItemViewProps {
   item: LoadedItem | null;
   groups: NotebookGroup[];
+  csrfToken: string;
   requestedItemId: string | null;
   loading: boolean;
   loadError: string | null;
@@ -31,6 +33,7 @@ interface ItemViewProps {
   onSaveAndView: () => void;
   onChangeDraft: (text: string) => void;
   onDiscardAndReloadLatest: () => void;
+  onRestoredItem: (res: RestoreItemResponse) => void;
   onPatchItemMeta: (
     id: string,
     patch: { archived?: boolean; group?: string; title?: string },
@@ -56,6 +59,7 @@ function getEditorHelperText(kind: NotebookKind): string {
 export function ItemView({
   item,
   groups,
+  csrfToken,
   requestedItemId,
   loading,
   loadError,
@@ -73,10 +77,12 @@ export function ItemView({
   onSaveAndView,
   onChangeDraft,
   onDiscardAndReloadLatest,
+  onRestoredItem,
   onPatchItemMeta,
 }: ItemViewProps) {
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editGroup, setEditGroup] = useState('');
   const [metaError, setMetaError] = useState<string | null>(null);
@@ -191,14 +197,24 @@ export function ItemView({
 
         <div className="top-bar__actions">
           {item && !isEditing && (
-            <button
-              type="button"
-              className="btn btn--primary btn--compact"
-              onClick={onEnterEdit}
-              disabled={loading}
-            >
-              切换到编辑模式
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn--secondary btn--compact"
+                onClick={() => setHistoryOpen(true)}
+                disabled={loading}
+              >
+                历史
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary btn--compact"
+                onClick={onEnterEdit}
+                disabled={loading}
+              >
+                切换到编辑模式
+              </button>
+            </>
           )}
           {item && isEditing && (
             <>
@@ -335,6 +351,18 @@ export function ItemView({
                 <MarkdownViewer payload={item.payload as DocPayload} />
               ) : (
                 <TableViewer kind={item.kind} payload={item.payload as TablePayload} />
+              )}
+
+              {historyOpen && (
+                <HistoryDrawer
+                  item={item}
+                  csrfToken={csrfToken}
+                  onClose={() => setHistoryOpen(false)}
+                  onRestored={(res) => {
+                    setHistoryOpen(false);
+                    onRestoredItem(res);
+                  }}
+                />
               )}
 
               {manageOpen && (
