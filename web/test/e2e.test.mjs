@@ -1296,7 +1296,7 @@ test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授�
     const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
     await assistantNavBtn.click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
-    await page.locator('.assistant-msg').nth(21).waitFor({ state: 'visible' });
+    await page.locator('.assistant-msg').nth(19).waitFor({ state: 'visible' });
 
     const afterEnter = await measureAssistantGeometry();
     assert.ok(
@@ -1433,7 +1433,259 @@ test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授�
   }
 });
 
-test('E2E-14: 行内 KaTeX 公式在桌面与手机视口下不产生横纵滚动条、不裁切且不触发页面横向溢出（文档 / 记忆 / Assistant）', async () => {
+test('E2E-14: Assistant 消息分页加载、顶部“加载更多”图标按钮、滚动锚定与新消息贴底', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+
+  // 预置 46 条消息（23 轮），超过默认单页 20 条上限（将分成 20 + 20 + 6 三页）
+  const seededMessages = [];
+  const baseTs = Date.now() - 90 * 60_000;
+  for (let i = 1; i <= 23; i += 1) {
+    const runId = `run_pg_${i}`;
+    const userTs = new Date(baseTs + i * 20_000).toISOString();
+    const asstTs = new Date(baseTs + i * 20_000 + 6_000).toISOString();
+    seededMessages.push({
+      id: `msg_pg_u_${i}`,
+      runId,
+      role: 'user',
+      content: `分页测试第 ${i} 轮提问：记录历史阶段进展与关键结论（U-${i}）。`,
+      route: 'opencode:deepseek/deepseek-flash',
+      routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+      status: 'done',
+      createdAt: userTs,
+    });
+    seededMessages.push({
+      id: `msg_pg_a_${i}`,
+      runId,
+      role: 'assistant',
+      content: [
+        `### 第 ${i} 轮回复摘要（A-${i}）`,
+        '',
+        `- 本轮归档关键事项 ${i}A，确保首屏只渲染最新分页以减轻 Markdown 渲染开销。`,
+        `- 向上滚动到顶部后显示加载更多图标按钮，点击后锚定视口位置不跳底。`,
+      ].join('\n'),
+      route: 'opencode:deepseek/deepseek-flash',
+      routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+      status: 'done',
+      createdAt: asstTs,
+      completedAt: asstTs,
+    });
+  }
+  world.vault.seed('assistant_session.json', {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    selectedRoute: 'opencode:deepseek/deepseek-flash',
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: seededMessages,
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  const historyRequests = [];
+  page.on('request', (req) => {
+    if (req.method() === 'GET' && req.url().includes('/api/ai-desk/assistant/messages')) {
+      historyRequests.push(req.url());
+    }
+  });
+
+  async function runnerPost(ep, payload) {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/${ep}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${world.mcpKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+
+  async function scrollTimelineTo(top) {
+    await page.evaluate((targetTop) => {
+      const el = document.querySelector('.assistant-timeline');
+      if (!el) return;
+      el.scrollTop = targetTop;
+      el.dispatchEvent(new Event('scroll'));
+    }, top);
+  }
+
+  try {
+    // 1. 首屏进入 Assistant：仅渲染最新 20 条（msg_pg_u_14 .. msg_pg_a_23），贴底且不显示顶部加载更多按钮，也不请求历史分页接口
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await page.locator('.assistant-msg').nth(19).waitFor({ state: 'visible' });
+
+    const initialIds = await page.locator('.assistant-msg').evaluateAll((els) =>
+      els.map((el) => el.getAttribute('data-msg-id')),
+    );
+    assert.equal(initialIds.length, 20, '首屏应仅渲染最新一页 20 条消息');
+    assert.equal(initialIds[0], 'msg_pg_u_14');
+    assert.equal(initialIds[19], 'msg_pg_a_23');
+    assert.equal(historyRequests.length, 0, '首屏不在顶部时不应自动触发 GET /messages');
+
+    const loadMoreBtn = page.getByTestId('assistant-load-more-btn');
+    assert.equal(await loadMoreBtn.count(), 0, '在底部查看最新对话时不显示“加载更多”按钮');
+
+    // 向上滚到中间位置（未到顶）仍不显示按钮、不触发加载
+    await scrollTimelineTo(400);
+    assert.equal(await loadMoreBtn.count(), 0, '未滚到最顶部时不应显示“加载更多”按钮');
+    assert.equal(historyRequests.length, 0);
+
+    // 2. 滚到最顶部 -> 显示带 SVG 图标的“加载更多”按钮
+    await scrollTimelineTo(0);
+    await loadMoreBtn.waitFor({ state: 'visible' });
+    assert.match(await loadMoreBtn.innerText(), /加载更多/);
+    assert.equal(await loadMoreBtn.locator('svg').count(), 1, '“加载更多”按钮应包含 SVG 图标');
+
+    // 3. 点击一次“加载更多”前记录当前最早消息（msg_pg_u_14）的屏幕位置；点击后加载 20 条并锚定视口不跳底也不跳顶
+    const beforeAnchor = await page.evaluate(() => {
+      const timeline = document.querySelector('.assistant-timeline');
+      const anchorEl = document.querySelector('[data-msg-id="msg_pg_u_14"]');
+      return {
+        scrollTop: timeline.scrollTop,
+        scrollHeight: timeline.scrollHeight,
+        anchorTop: anchorEl.getBoundingClientRect().top,
+      };
+    });
+
+    await loadMoreBtn.click();
+    await page.waitForFunction(() => document.querySelectorAll('.assistant-msg').length === 40);
+
+    const afterFirstLoad = await page.evaluate(() => {
+      const timeline = document.querySelector('.assistant-timeline');
+      const anchorEl = document.querySelector('[data-msg-id="msg_pg_u_14"]');
+      return {
+        scrollTop: timeline.scrollTop,
+        scrollHeight: timeline.scrollHeight,
+        bottomGap: timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight,
+        anchorTop: anchorEl.getBoundingClientRect().top,
+        firstId: document.querySelector('.assistant-msg')?.getAttribute('data-msg-id'),
+      };
+    });
+    assert.equal(afterFirstLoad.firstId, 'msg_pg_u_4');
+    assert.ok(afterFirstLoad.scrollHeight > beforeAnchor.scrollHeight + 200);
+    assert.ok(
+      Math.abs(afterFirstLoad.anchorTop - beforeAnchor.anchorTop) <= 4,
+      `前插历史后锚点消息应停留在原视口位置（前 ${beforeAnchor.anchorTop}px，后 ${afterFirstLoad.anchorTop}px）`,
+    );
+    assert.ok(afterFirstLoad.scrollTop > 100, '加载历史后不应跳回 scrollTop=0');
+    assert.ok(afterFirstLoad.bottomGap > 100, '加载历史后不应强行跳到底部');
+    assert.equal(await loadMoreBtn.count(), 0, '锚定后已离开顶部，按钮应自动隐藏');
+
+    // 4. 模拟切屏后切回（visibilitychange 静默刷新 GET /state）：已展开的 40 条历史消息不被最新 20 条覆盖冲掉
+    const stateRefreshPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/ai-desk/assistant/state') && res.status() === 200,
+    );
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await stateRefreshPromise;
+    await page.waitForTimeout(80);
+    assert.equal(
+      await page.locator('.assistant-msg').count(),
+      40,
+      '切屏静默刷新后应保留用户已展开的 40 条历史消息',
+    );
+
+    // 5. 再次滚到最顶部并点击“加载更多”加载剩余最后 6 条 -> 全部加载完后按钮彻底隐藏
+    await scrollTimelineTo(0);
+    await loadMoreBtn.waitFor({ state: 'visible' });
+
+    const beforeSecondAnchor = await page.evaluate(() => {
+      const anchorEl = document.querySelector('[data-msg-id="msg_pg_u_4"]');
+      return { anchorTop: anchorEl.getBoundingClientRect().top };
+    });
+
+    await loadMoreBtn.click();
+    await page.waitForFunction(() => document.querySelectorAll('.assistant-msg').length === 46);
+
+    const afterSecondLoad = await page.evaluate(() => {
+      const timeline = document.querySelector('.assistant-timeline');
+      const anchorEl = document.querySelector('[data-msg-id="msg_pg_u_4"]');
+      return {
+        scrollTop: timeline.scrollTop,
+        bottomGap: timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight,
+        anchorTop: anchorEl.getBoundingClientRect().top,
+        firstId: document.querySelector('.assistant-msg')?.getAttribute('data-msg-id'),
+      };
+    });
+    assert.equal(afterSecondLoad.firstId, 'msg_pg_u_1');
+    assert.ok(
+      Math.abs(afterSecondLoad.anchorTop - beforeSecondAnchor.anchorTop) <= 4,
+      `最后一页加载后锚点消息位置应保持稳定（前 ${beforeSecondAnchor.anchorTop}px，后 ${afterSecondLoad.anchorTop}px）`,
+    );
+    assert.ok(afterSecondLoad.bottomGap > 100, '加载完最后一页后仍不应强行跳到底部');
+
+    // 滚到最顶确认已无更多历史 -> 按钮不再出现
+    await scrollTimelineTo(0);
+    await page.waitForTimeout(80);
+    assert.equal(await loadMoreBtn.count(), 0, '全部历史加载完成后顶部不应再显示“加载更多”按钮');
+    assert.equal(await page.locator('.assistant-load-more-slot').count(), 0);
+
+    // 6. 发送新消息并流式输出 -> 应恢复正常贴底，视口不溢出
+    const pollPromise = runnerPost('runner/poll', {
+      timeoutMs: 15_000,
+      runnerInfo: { activeRunId: null },
+    });
+    await page.locator('#assistant-message-input').fill('请汇总分页加载测试结果');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+
+    const poll = await pollPromise;
+    assert.equal(poll.ok, true);
+    const runId = poll.job.runId;
+    assert.equal(poll.job.session.messages.length, 48, 'Runner 仍应收到全部 48 条完整消息');
+
+    await runnerPost('runner/event', {
+      runId,
+      type: 'delta',
+      text: '分页加载与流式贴底均工作正常。',
+    });
+    await page.getByText('分页加载与流式贴底均工作正常。').waitFor({ state: 'visible' });
+
+    const pinnedGeom = await page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const timeline = document.querySelector('.assistant-timeline');
+              const composer = document.querySelector('.assistant-composer');
+              const nav = document.querySelector('.bottom-nav');
+              resolve({
+                scrollY: window.scrollY,
+                msgCount: document.querySelectorAll('.assistant-msg').length,
+                bottomGap: timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight,
+                composerBottom: composer.getBoundingClientRect().bottom,
+                navTop: nav.getBoundingClientRect().top,
+              });
+            });
+          });
+        }),
+    );
+    assert.equal(pinnedGeom.scrollY, 0);
+    assert.equal(pinnedGeom.msgCount, 48);
+    assert.ok(pinnedGeom.bottomGap <= 2, `发送新消息与流式输出应精准贴底，当前误差 ${pinnedGeom.bottomGap}px`);
+    assert.ok(pinnedGeom.composerBottom <= pinnedGeom.navTop + 1);
+
+    await runnerPost('runner/complete', {
+      runId,
+      kind: 'turn',
+      status: 'done',
+      content: '分页加载与流式贴底均工作正常。',
+    });
+    await page.locator('.assistant-stop-row').waitFor({ state: 'hidden' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-15: 行内 KaTeX 公式在桌面与手机视口下不产生横纵滚动条、不裁切且不触发页面横向溢出（文档 / 记忆 / Assistant）', async () => {
   const world = await startAiDeskWorld({ staticDir: DIST_DIR });
 
   const mathMarkdown = [
