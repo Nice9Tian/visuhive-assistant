@@ -150,6 +150,8 @@ function upsertMessages(prev: AssistantMessage[], incoming: AssistantMessage[]):
   return next;
 }
 
+const AUTO_SCROLL_BOTTOM_THRESHOLD = 72;
+
 export function AssistantView({
   account,
   csrfToken,
@@ -196,9 +198,10 @@ export function AssistantView({
 
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const timelineInnerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const routesRef = useRef(routes);
   routesRef.current = routes;
 
@@ -475,17 +478,71 @@ export function AssistantView({
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [loadState]);
 
-  // 流式输出自动滚到底部（用户手动向上滚动查看历史时不强行打断）
+  // 从已向下滚动的其他页签切入时归零外层窗口滚动
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, []);
+
+  const scrollTimelineToBottom = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  // 流式输出与状态更新时仅在内部容器贴底（用户手动向上滚动查看历史时不强行打断）
   useEffect(() => {
     if (!autoScrollRef.current) return;
-    timelineEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-  }, [messages]);
+    scrollTimelineToBottom();
+  }, [messages, loading, isGenerating, compactStatusText, loadError, actionError, scrollTimelineToBottom]);
+
+  // 监听时间线容器与内容区尺寸变化（停止栏显隐、输入框多行增高、顶栏授权卡、KaTeX/代码块撑高）
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const timelineEl = timelineRef.current;
+    const innerEl = timelineInnerRef.current;
+    if (!timelineEl && !innerEl) return;
+
+    let rafId: number | null = null;
+    const syncBottom = () => {
+      if (!autoScrollRef.current) return;
+      scrollTimelineToBottom();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (autoScrollRef.current) {
+          scrollTimelineToBottom();
+        }
+      });
+    };
+
+    const observer = new ResizeObserver(syncBottom);
+    if (timelineEl) observer.observe(timelineEl);
+    if (innerEl) observer.observe(innerEl);
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [scrollTimelineToBottom]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    autoScrollRef.current = distanceFromBottom < 80;
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    if (distanceFromBottom < AUTO_SCROLL_BOTTOM_THRESHOLD) {
+      autoScrollRef.current = true;
+    } else if (currentTop < prevTop) {
+      autoScrollRef.current = false;
+    }
   }, []);
 
   // 输入框自适应高度
@@ -531,6 +588,7 @@ export function AssistantView({
     setSending(true);
     setActionError(null);
     autoScrollRef.current = true;
+    scrollTimelineToBottom();
     try {
       const res = await postAssistantMessage({
         content: trimmed,
@@ -545,7 +603,7 @@ export function AssistantView({
     } finally {
       setSending(false);
     }
-  }, [csrfToken, inputText, isGenerating, selectedRoute, sending]);
+  }, [csrfToken, inputText, isGenerating, scrollTimelineToBottom, selectedRoute, sending]);
 
   const handleCancel = useCallback(async () => {
     if (canceling || !activeAssistantMsg) return;
@@ -735,7 +793,7 @@ export function AssistantView({
         className="assistant-timeline"
         onScroll={handleTimelineScroll}
       >
-        <div className="assistant-timeline__inner">
+        <div ref={timelineInnerRef} className="assistant-timeline__inner">
           {loadError && (
             <div className="alert-banner alert-banner--error" role="alert">
               <span>{loadError}</span>
@@ -866,7 +924,6 @@ export function AssistantView({
               })}
             </div>
           )}
-          <div ref={timelineEndRef} />
         </div>
       </div>
 

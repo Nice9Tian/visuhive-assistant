@@ -115,10 +115,28 @@ button {
   padding-bottom: calc(var(--nav-height) + env(safe-area-inset-bottom));
 }
 
+.app-root--assistant {
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100vh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+
 .app-main {
   flex: 1;
   display: flex;
   flex-direction: column;
+}
+
+.app-root--assistant > .secret-access-bar {
+  flex-shrink: 0;
+}
+
+.app-root--assistant > .app-main {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .page-shell {
@@ -2507,12 +2525,16 @@ button {
 /* ---------------- Assistant 常驻对话视图 ---------------- */
 
 .assistant-shell {
-  height: calc(100dvh - var(--nav-height) - env(safe-area-inset-bottom));
+  flex: 1 1 0%;
+  height: 100%;
+  max-height: 100%;
   min-height: 0;
   overflow: hidden;
 }
 
 .assistant-topbar {
+  position: relative;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -2649,10 +2671,11 @@ button {
 }
 
 .assistant-timeline {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   padding: 14px;
 }
