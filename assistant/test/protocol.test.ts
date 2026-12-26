@@ -2,20 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ASSISTANT_BOARD_KEY,
+  ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
   DEFAULT_MEMORY_CATEGORY,
+  DEFAULT_SCHEDULE_TZ,
   FILES_MANIFEST_KEY,
   MANIFEST_KEY,
   MAX_ASSISTANT_BOARD_CHARS,
   MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
+  MAX_ASSISTANT_SCHEDULES,
   MAX_MEMORY_CONTENT_BYTES,
   MEMORY_ID_RE,
   MEMORY_MANIFEST_KEY,
   PLAN_COLUMNS,
   PLAN_STATUSES,
+  SCHEDULE_ID_RE,
   advanceManifestUpdateTime,
   buildAiDeskAssistantPath,
   buildAiDeskAssistantUrl,
@@ -25,7 +29,11 @@ import {
   buildAiDeskItemUrl,
   buildAiDeskMemoryPath,
   buildAiDeskMemoryUrl,
+  buildAiDeskSchedulesPath,
+  buildAiDeskSchedulesUrl,
+  computeNextScheduleRunAt,
   createEmptyAssistantBoard,
+  createEmptyAssistantSchedules,
   createEmptyAssistantSession,
   getAiVisibleManifestItems,
   getAssistantRouteLabel,
@@ -41,8 +49,11 @@ import {
   isPlanItem,
   isPlanStatus,
   isTablePayload,
+  isValidIanaTimeZone,
   isValidMemoryId,
+  isValidScheduleId,
   normalizeAccess,
+  normalizeAssistantScheduleDoc,
   normalizeDocPayload,
   normalizeMemoryCategory,
   normalizeMemoryItemPayload,
@@ -51,9 +62,13 @@ import {
   normalizeTablePayload,
   parseAiDeskLocation,
   parseAiDeskRoute,
+  parseCronExpression,
   parseUpdateTimeMs,
   resolveItemGroupTitle,
   sortMemoryManifestItems,
+  type AssistantMessage,
+  type AssistantScheduleDoc,
+  type AssistantScheduleItem,
   type MemoryItemPayload,
   type MemoryManifest,
   type MemoryManifestItem,
@@ -558,4 +573,263 @@ test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析',
     canonicalPath: '/ai-desk/assistant',
     needsNormalize: true,
   });
+});
+
+test('计划任务协议常量、ID/时区校验、路由解析与 AssistantMessage 定时元信息', () => {
+  assert.equal(ASSISTANT_SCHEDULES_KEY, 'assistant_schedules.json');
+  assert.equal(MAX_ASSISTANT_SCHEDULES, 100);
+  assert.equal(DEFAULT_SCHEDULE_TZ, 'Asia/Tokyo');
+  assert.equal(SCHEDULE_ID_RE.test('sched_a1b2c3d4e5f6'), true);
+
+  assert.equal(isValidScheduleId('sched_abcd'), true);
+  assert.equal(isValidScheduleId('sched_my-task_01'), true);
+  assert.equal(isValidScheduleId('sched_abc'), false); // 过短
+  assert.equal(isValidScheduleId('sched_UPPER'), false);
+  assert.equal(isValidScheduleId('mem_a1b2c3d4'), false);
+  assert.equal(isValidScheduleId(null), false);
+
+  assert.equal(isValidIanaTimeZone('Asia/Tokyo'), true);
+  assert.equal(isValidIanaTimeZone('America/New_York'), true);
+  assert.equal(isValidIanaTimeZone('UTC'), true);
+  assert.equal(isValidIanaTimeZone('Invalid/Zone'), false);
+  assert.equal(isValidIanaTimeZone(''), false);
+
+  const emptyDoc: AssistantScheduleDoc = createEmptyAssistantSchedules('2026-12-26T00:00:00.000Z');
+  assert.deepEqual(emptyDoc, {
+    version: 1,
+    updatedAt: '2026-12-26T00:00:00.000Z',
+    items: [],
+  });
+
+  // 路径与路由
+  assert.equal(buildAiDeskSchedulesPath(), '/ai-desk/schedules');
+  assert.equal(buildAiDeskSchedulesUrl(), 'https://visuhive.com/ai-desk/schedules');
+  assert.equal(
+    buildAiDeskSchedulesUrl('https://dev.visuhive.com'),
+    'https://dev.visuhive.com/ai-desk/schedules',
+  );
+  assert.equal(
+    buildAiDeskSchedulesUrl('https://dev.visuhive.com/ai-desk/'),
+    'https://dev.visuhive.com/ai-desk/schedules',
+  );
+
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/schedules'), {
+    view: 'schedules',
+    itemId: null,
+    canonicalPath: '/ai-desk/schedules',
+    needsNormalize: false,
+  });
+  assert.deepEqual(parseAiDeskRoute('/ai-desk/schedules/'), {
+    view: 'schedules',
+    itemId: null,
+    canonicalPath: '/ai-desk/schedules',
+    needsNormalize: true,
+  });
+
+  // AssistantMessage 兼容可选定时元信息字段
+  const scheduledMsg: AssistantMessage = {
+    id: 'msg_1',
+    runId: 'run_1',
+    role: 'user',
+    content: '[计划任务] 晨会提醒',
+    route: DEFAULT_ASSISTANT_ROUTE,
+    createdAt: '2026-12-26T00:00:00.000Z',
+    triggerSource: 'schedule',
+    scheduleId: 'sched_morning01',
+    scheduleTitle: '晨会提醒',
+  };
+  assert.equal(scheduledMsg.triggerSource, 'schedule');
+  assert.equal(scheduledMsg.scheduleId, 'sched_morning01');
+});
+
+test('computeNextScheduleRunAt：once（带偏移与无偏移按 tz）、interval 与 5 段 Cron（含多语法与跨时区/DST）', () => {
+  // 1. once：带显式时区偏移
+  assert.equal(
+    computeNextScheduleRunAt({
+      triggerType: 'once',
+      at: '2026-12-27T09:00:00+09:00',
+      tz: 'Asia/Tokyo',
+    }),
+    '2026-12-27T00:00:00.000Z',
+  );
+  // once：无时区偏移时按 tz（Asia/Tokyo = UTC+9）解释
+  assert.equal(
+    computeNextScheduleRunAt({
+      triggerType: 'once',
+      at: '2026-12-27 09:30',
+      tz: 'Asia/Tokyo',
+    }),
+    '2026-12-27T00:30:00.000Z',
+  );
+  // once：按 America/New_York 夏令时（EDT = UTC-4）解释
+  assert.equal(
+    computeNextScheduleRunAt({
+      triggerType: 'once',
+      at: '2026-07-01T10:00:00',
+      tz: 'America/New_York',
+    }),
+    '2026-07-01T14:00:00.000Z',
+  );
+  // once：非法日期（2 月 30 日）返回 null
+  assert.equal(
+    computeNextScheduleRunAt({
+      triggerType: 'once',
+      at: '2026-02-30T09:00:00',
+      tz: 'Asia/Tokyo',
+    }),
+    null,
+  );
+
+  // 2. interval：从 fromDate 加 intervalMinutes
+  const base = new Date('2026-12-26T05:00:00.000Z');
+  assert.equal(
+    computeNextScheduleRunAt({ triggerType: 'interval', intervalMinutes: 45, tz: 'Asia/Tokyo' }, base),
+    '2026-12-26T05:45:00.000Z',
+  );
+  assert.equal(
+    computeNextScheduleRunAt({ triggerType: 'interval', intervalMinutes: 0, tz: 'Asia/Tokyo' }, base),
+    null,
+  );
+  assert.equal(
+    computeNextScheduleRunAt({ triggerType: 'interval', intervalMinutes: 43201, tz: 'Asia/Tokyo' }, base),
+    null,
+  );
+
+  // 3. cron：每天 09:00 Asia/Tokyo（即 00:00 UTC）
+  // fromDate = 2026-12-26T00:00:00Z (JST 09:00) -> 应严格向后推到次日 09:00 JST (2026-12-27T00:00:00Z)
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '0 9 * * *', tz: 'Asia/Tokyo' },
+      new Date('2026-12-26T00:00:00.000Z'),
+    ),
+    '2026-12-27T00:00:00.000Z',
+  );
+  // fromDate = 2026-12-25T23:59:30Z (JST 08:59:30) -> 下一次应为 2026-12-26T00:00:00Z
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '0 9 * * *', tz: 'Asia/Tokyo' },
+      new Date('2026-12-25T23:59:30.000Z'),
+    ),
+    '2026-12-26T00:00:00.000Z',
+  );
+
+  // cron：步进 */15 与列表 10,20 与范围 1-5（周一至周五）
+  // 2026-12-26 是周六，下一个工作日 09:15 JST 为周一 2026-12-28 09:15 JST = 2026-12-28T00:15:00Z
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '*/15 9 * * 1-5', tz: 'Asia/Tokyo' },
+      new Date('2026-12-26T01:00:00.000Z'),
+    ),
+    '2026-12-28T00:00:00.000Z',
+  );
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '15,45 9 * * 1-5', tz: 'Asia/Tokyo' },
+      new Date('2026-12-28T00:05:00.000Z'),
+    ),
+    '2026-12-28T00:15:00.000Z',
+  );
+
+  // cron：dow=7 等价周日（2026-12-27 为周日）
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '30 8 * * 7', tz: 'Asia/Tokyo' },
+      new Date('2026-12-26T10:00:00.000Z'),
+    ),
+    '2026-12-26T23:30:00.000Z', // 2026-12-27 08:30 JST
+  );
+
+  // cron：跨夏令时切换（America/New_York 2026-03-08 02:00 跳到 03:00 EDT，UTC-5 -> UTC-4）
+  // 2026-03-08 09:00 EDT = 2026-03-08T13:00:00.000Z
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '0 9 * * *', tz: 'America/New_York' },
+      new Date('2026-03-07T15:00:00.000Z'),
+    ),
+    '2026-03-08T13:00:00.000Z',
+  );
+
+  // cron：非法表达式与不可能匹配（2 月 30 日）返回 null
+  assert.equal(parseCronExpression('0 9 * *'), null);
+  assert.equal(parseCronExpression('60 9 * * *'), null);
+  assert.equal(parseCronExpression('*/0 * * * *'), null);
+  assert.equal(
+    computeNextScheduleRunAt(
+      { triggerType: 'cron', cron: '0 9 30 2 *', tz: 'Asia/Tokyo' },
+      new Date('2026-01-01T00:00:00.000Z'),
+    ),
+    null,
+  );
+});
+
+test('normalizeAssistantScheduleDoc：去重、过滤非法 ID/类型、补全 nextRunAt 与截断字段', () => {
+  const nowIso = '2026-12-26T05:00:00.000Z';
+  const doc = normalizeAssistantScheduleDoc(
+    {
+      version: 1,
+      updatedAt: nowIso,
+      items: [
+        {
+          id: 'sched_valid001',
+          title: '  每日晨报\n汇总  ',
+          triggerType: 'cron',
+          cron: '0   9  *  *  *',
+          tz: 'Asia/Tokyo',
+          prompt: '汇总今日待办',
+          status: 'active',
+          source: 'agent',
+          runCount: 2,
+          lastStatus: 'done',
+          lastResult: 'x'.repeat(600),
+        },
+        // 重复 id 应被忽略
+        {
+          id: 'sched_valid001',
+          title: '重复条目',
+          triggerType: 'interval',
+          intervalMinutes: 10,
+          prompt: 'dup',
+        },
+        // 非法 id 应被忽略
+        {
+          id: 'bad_id',
+          title: '非法',
+          triggerType: 'once',
+          at: '2026-12-27T09:00:00Z',
+          prompt: 'bad',
+        },
+        // 已暂停任务不保留 nextRunAt
+        {
+          id: 'sched_paused01',
+          title: '已暂停任务',
+          triggerType: 'interval',
+          intervalMinutes: 30,
+          tz: 'Invalid/Zone',
+          prompt: 'check',
+          status: 'paused',
+          nextRunAt: '2026-12-26T06:00:00.000Z',
+          source: 'migrated:opencode',
+          sourceRef: 'oc-job-42',
+        },
+      ],
+    },
+    nowIso,
+  );
+
+  assert.equal(doc.items.length, 2);
+  const first: AssistantScheduleItem = doc.items[0];
+  assert.equal(first.id, 'sched_valid001');
+  assert.equal(first.title, '每日晨报 汇总');
+  assert.equal(first.cron, '0 9 * * *');
+  assert.equal(first.nextRunAt, '2026-12-27T00:00:00.000Z');
+  assert.equal(first.lastResult?.length, 500);
+  assert.equal(first.runCount, 2);
+
+  const second: AssistantScheduleItem = doc.items[1];
+  assert.equal(second.id, 'sched_paused01');
+  assert.equal(second.tz, 'Asia/Tokyo'); // 非法时区回退默认
+  assert.equal(second.status, 'paused');
+  assert.equal(second.nextRunAt, null);
+  assert.equal(second.source, 'migrated:opencode');
+  assert.equal(second.sourceRef, 'oc-job-42');
 });

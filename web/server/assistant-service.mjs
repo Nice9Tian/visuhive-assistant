@@ -4,16 +4,31 @@
 import { randomBytes } from 'node:crypto';
 import {
   ASSISTANT_BOARD_KEY,
+  ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
+  DEFAULT_SCHEDULE_TZ,
   MAX_ASSISTANT_BOARD_CHARS,
   MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
+  MAX_ASSISTANT_SCHEDULES,
+  MAX_SCHEDULE_INTERVAL_MINUTES,
+  MAX_SCHEDULE_LAST_RESULT_CHARS,
+  MAX_SCHEDULE_PROMPT_CHARS,
+  MAX_SCHEDULE_TITLE_CHARS,
+  computeNextScheduleRunAt,
   createEmptyAssistantBoard,
+  createEmptyAssistantSchedules,
   createEmptyAssistantSession,
   getAssistantRouteLabel,
+  isAssistantScheduleStatus,
+  isAssistantScheduleTriggerType,
   isKnownAssistantRoute,
+  isValidIanaTimeZone,
+  isValidScheduleId,
+  normalizeAssistantScheduleDoc,
+  parseCronExpression,
 } from '../../assistant/src/protocol/index.ts';
 import { VaultConflictError, VaultUnreadableError } from './vault-client.mjs';
 
@@ -148,6 +163,9 @@ function normalizeSessionDoc(raw, nowIso) {
         content: typeof m.content === 'string' ? m.content : '',
         route: typeof m.route === 'string' && m.route.trim() ? m.route.trim() : selectedRoute,
         createdAt: typeof m.createdAt === 'string' ? m.createdAt : nowIso,
+        ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
+        ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
+        ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
       });
     } else {
       const route = typeof m.route === 'string' && m.route.trim() ? m.route.trim() : selectedRoute;
@@ -168,6 +186,9 @@ function normalizeSessionDoc(raw, nowIso) {
         createdAt: typeof m.createdAt === 'string' ? m.createdAt : nowIso,
         completedAt: typeof m.completedAt === 'string' ? m.completedAt : null,
         ...(typeof m.claimedAt === 'string' ? { claimedAt: m.claimedAt } : {}),
+        ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
+        ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
+        ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
       });
     }
   }
@@ -242,6 +263,7 @@ export function createAssistantService({
         liveRuns: new Map(),
         pendingForceNewSession: new Map(),
         pendingCompactRunId: null,
+        schedulesRevision: 0,
         claimLock: Promise.resolve(),
       };
       accounts.set(accountId, bucket);
@@ -385,6 +407,144 @@ export function createAssistantService({
     throw new HttpError(409, 'conflict', '态势板并发更新冲突，请重试。');
   }
 
+  async function readSchedulesSafe(auth) {
+    const nowIso = new Date(now()).toISOString();
+    const raw = await vault.get(auth.accessToken, ASSISTANT_SCHEDULES_KEY);
+    if (raw.data == null) {
+      return { exists: false, version: raw.version, doc: createEmptyAssistantSchedules(nowIso) };
+    }
+    const decrypted = vault.unsealPayload(raw.data, cryptCtx(auth, ASSISTANT_SCHEDULES_KEY));
+    if (!isPlainObject(decrypted)) {
+      throw new VaultUnreadableError('计划任务文档格式异常。', 'corrupt');
+    }
+    return { exists: true, version: raw.version, doc: normalizeAssistantScheduleDoc(decrypted, nowIso) };
+  }
+
+  async function updateSchedulesWithRetry(auth, mutator, maxAttempts = 4) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const snap = await readSchedulesSafe(auth);
+      const working = structuredClone(snap.doc);
+      const outcome = mutator(working);
+      if (outcome && outcome.skipWrite) {
+        return { version: snap.version, doc: working, ...outcome };
+      }
+      working.version = 1;
+      working.updatedAt = new Date(now()).toISOString();
+      const sealed = vault.sealPayload(working, cryptCtx(auth, ASSISTANT_SCHEDULES_KEY));
+      try {
+        const putRes = await vault.put(auth.accessToken, ASSISTANT_SCHEDULES_KEY, snap.version, sealed);
+        return { version: putRes.version, doc: working, ...(outcome || {}) };
+      } catch (err) {
+        if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new HttpError(409, 'conflict', '计划任务并发更新冲突，请重试。');
+  }
+
+  function generateScheduleId(existingIds) {
+    for (let i = 0; i < 16; i++) {
+      const candidate = `sched_${randomBytes(6).toString('hex')}`;
+      if (!existingIds.has(candidate)) return candidate;
+    }
+    return `sched_${randomBytes(8).toString('hex')}`;
+  }
+
+  function decodeScheduleIdParam(rawSegment) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new HttpError(400, 'bad-schedule-id', '计划任务标识编码不合法。');
+    }
+    if (!isValidScheduleId(decoded)) {
+      throw new HttpError(400, 'bad-schedule-id', '计划任务 ID 格式不合法（应以 sched_ 开头）。');
+    }
+    return decoded;
+  }
+
+  function validateScheduleTriggerInput({ triggerType, at, cron, intervalMinutes, tz }, fromMs) {
+    if (!isAssistantScheduleTriggerType(triggerType)) {
+      throw new HttpError(400, 'bad-trigger-type', 'triggerType 必须为 once、cron 或 interval。');
+    }
+    if (!isValidIanaTimeZone(tz)) {
+      throw new HttpError(400, 'bad-tz', `无效的 IANA 时区：${String(tz)}`);
+    }
+
+    let cleanAt = null;
+    let cleanCron = null;
+    let cleanInterval = null;
+
+    if (triggerType === 'once') {
+      if (typeof at !== 'string' || !at.trim()) {
+        throw new HttpError(400, 'bad-at', '一次性计划任务必须提供 at 时间。');
+      }
+      cleanAt = at.trim();
+    } else if (triggerType === 'cron') {
+      if (typeof cron !== 'string' || !cron.trim()) {
+        throw new HttpError(400, 'bad-cron', 'Cron 计划任务必须提供 5 段 cron 表达式。');
+      }
+      cleanCron = cron.trim().replace(/\s+/g, ' ');
+      if (!parseCronExpression(cleanCron)) {
+        throw new HttpError(400, 'bad-cron', `无效的 5 段 Cron 表达式：${cleanCron}`);
+      }
+    } else {
+      const mins = Number(intervalMinutes);
+      if (!Number.isInteger(mins) || mins < 1 || mins > MAX_SCHEDULE_INTERVAL_MINUTES) {
+        throw new HttpError(400, 'bad-interval', `intervalMinutes 必须为 1..${MAX_SCHEDULE_INTERVAL_MINUTES} 的整数。`);
+      }
+      cleanInterval = mins;
+    }
+
+    const nextRunAt = computeNextScheduleRunAt(
+      { triggerType, at: cleanAt, cron: cleanCron, intervalMinutes: cleanInterval, tz },
+      fromMs,
+    );
+    if (!nextRunAt) {
+      throw new HttpError(400, 'bad-schedule-time', '无法根据当前触发规则计算下次执行时间，请检查输入。');
+    }
+
+    return {
+      at: cleanAt,
+      cron: cleanCron,
+      intervalMinutes: cleanInterval,
+      nextRunAt,
+    };
+  }
+
+  function notifySchedulesChanged(bucket, doc, { wakeRunner = true } = {}) {
+    bucket.schedulesRevision += 1;
+    broadcastSse(bucket, 'schedules_updated', {
+      schedules: doc.items,
+      updatedAt: doc.updatedAt,
+    });
+    if (wakeRunner) {
+      wakePollWaiters(bucket);
+    }
+  }
+
+  async function readActiveSchedulesForRunner(auth) {
+    const snap = await readSchedulesSafe(auth);
+    return snap.doc.items.filter((item) => item.status === 'active');
+  }
+
+  function buildScheduleLastResultSummary(status, content, streamedText, errorText) {
+    if (status === 'done') {
+      const text = typeof content === 'string' && content.trim()
+        ? content
+        : (typeof streamedText === 'string' ? streamedText : '');
+      const compact = text.replace(/\s+/g, ' ').trim();
+      return (compact || '执行完成').slice(0, MAX_SCHEDULE_LAST_RESULT_CHARS);
+    }
+    if (status === 'canceled') {
+      return '已取消';
+    }
+    const err = errorText != null ? String(errorText).replace(/\s+/g, ' ').trim() : '';
+    return (err || '执行失败').slice(0, MAX_SCHEDULE_LAST_RESULT_CHARS);
+  }
+
   async function finalizeTimedOutCancellations(auth, bucket) {
     const nowMs = now();
     const expiredRuns = [];
@@ -513,6 +673,9 @@ export function createAssistantService({
           route: candidate.route || session.selectedRoute || DEFAULT_ASSISTANT_ROUTE,
           routeLabel: candidate.routeLabel || getAssistantRouteLabel(candidate.route, routes),
           statusDetail: candidate.statusDetail,
+          triggerSource: candidate.triggerSource || userMsg?.triggerSource || undefined,
+          scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
+          scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
           userMessage: userMsg
             ? { id: userMsg.id, content: userMsg.content }
             : { id: '', content: '' },
@@ -529,6 +692,8 @@ export function createAssistantService({
           assistantMessageId: claimedTurn.assistantMessageId,
           route: claimedTurn.route,
           routeLabel: claimedTurn.routeLabel,
+          scheduleId: claimedTurn.scheduleId,
+          scheduleTitle: claimedTurn.scheduleTitle,
           forceNewSession,
           claimedAt: nowMs,
           lastEventAt: nowMs,
@@ -559,6 +724,9 @@ export function createAssistantService({
           assistantMessageId: claimedTurn.assistantMessageId,
           route: claimedTurn.route,
           forceNewSession,
+          ...(claimedTurn.triggerSource ? { triggerSource: claimedTurn.triggerSource } : {}),
+          ...(claimedTurn.scheduleId ? { scheduleId: claimedTurn.scheduleId } : {}),
+          ...(claimedTurn.scheduleTitle ? { scheduleTitle: claimedTurn.scheduleTitle } : {}),
           userMessage: claimedTurn.userMessage,
           session: sessionOutcome.session,
           board: boardSnap.board,
@@ -689,13 +857,16 @@ export function createAssistantService({
           });
         }
 
+        const initialSchedulesRev = bucket.schedulesRevision;
         const immediateJob = await tryClaimJob(auth, bucket);
         if (immediateJob) {
-          return { ok: true, job: immediateJob };
+          const schedules = await readActiveSchedulesForRunner(auth);
+          return { ok: true, job: immediateJob, schedules };
         }
 
         if (timeoutMs <= 0 || abortDisconnect || closed) {
-          return { ok: true, job: null };
+          const schedules = await readActiveSchedulesForRunner(auth);
+          return { ok: true, job: null, schedules };
         }
 
         const deadline = now() + timeoutMs;
@@ -732,11 +903,17 @@ export function createAssistantService({
           bucket.runnerState.lastSeenAt = now();
           const wokenJob = await tryClaimJob(auth, bucket);
           if (wokenJob) {
-            return { ok: true, job: wokenJob };
+            const schedules = await readActiveSchedulesForRunner(auth);
+            return { ok: true, job: wokenJob, schedules };
+          }
+          if (bucket.schedulesRevision !== initialSchedulesRev) {
+            const schedules = await readActiveSchedulesForRunner(auth);
+            return { ok: true, job: null, schedules };
           }
         }
 
-        return { ok: true, job: null };
+        const schedules = await readActiveSchedulesForRunner(auth);
+        return { ok: true, job: null, schedules };
       });
 
       if (abortDisconnect || res.destroyed || res.writableEnded) {
@@ -925,6 +1102,31 @@ export function createAssistantService({
         updatedBoard = boardRes.board;
       }
 
+      const linkedScheduleId =
+        sessionRes.updatedMessage?.scheduleId
+        || live?.scheduleId
+        || (isValidScheduleId(body.scheduleId) ? body.scheduleId : null);
+
+      if (linkedScheduleId) {
+        const lastStatus = status === 'done' ? 'done' : 'error';
+        const lastResult = buildScheduleLastResultSummary(status, body.content, live?.streamedText, body.error);
+        const schedRes = await updateSchedulesWithRetry(auth, (doc) => {
+          const item = doc.items.find((it) => it.id === linkedScheduleId);
+          if (!item) return { skipWrite: true };
+          item.lastStatus = lastStatus;
+          item.lastResult = lastResult;
+          if (item.triggerType === 'once' && status === 'error') {
+            item.status = 'failed';
+            item.nextRunAt = null;
+          }
+          item.updatedAt = nowIso;
+          return { updatedSchedule: { ...item } };
+        });
+        if (!schedRes.skipWrite) {
+          notifySchedulesChanged(bucket, schedRes.doc, { wakeRunner: false });
+        }
+      }
+
       clearLiveRun(bucket, runId);
 
       broadcastSse(bucket, 'complete', {
@@ -943,6 +1145,338 @@ export function createAssistantService({
     sendJson(res, 200, result);
   }
 
+  async function handleRunnerScheduleTrigger(req, res) {
+    const body = await readJsonBodyWithLimit(req, 128 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+    const scheduleId = typeof body.scheduleId === 'string' ? body.scheduleId.trim() : '';
+    if (!isValidScheduleId(scheduleId)) {
+      throw new HttpError(400, 'bad-schedule-id', 'scheduleId 必须是合法的计划任务 ID（sched_...）。');
+    }
+
+    let firedMs = now();
+    if (body.firedAt !== undefined && body.firedAt !== null && body.firedAt !== '') {
+      const parsed = typeof body.firedAt === 'number' ? body.firedAt : Date.parse(String(body.firedAt));
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'bad-fired-at', 'firedAt 时间格式不合法。');
+      }
+      firedMs = parsed;
+    }
+
+    const result = await withMcpVaultAuth(req, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      return withClaimLock(bucket, async () => {
+        await finalizeTimedOutCancellations(auth, bucket);
+        const nowMs = now();
+        const nowIso = new Date(nowMs).toISOString();
+        const firedIso = new Date(firedMs).toISOString();
+        bucket.runnerState.lastSeenAt = nowMs;
+
+        const schedSnap = await readSchedulesSafe(auth);
+        const target = schedSnap.doc.items.find((it) => it.id === scheduleId);
+        if (!target) {
+          throw new HttpError(404, 'schedule-not-found', `计划任务不存在：${scheduleId}`);
+        }
+        if (target.status !== 'active') {
+          return { ok: true, skipped: true, reason: 'not_active', schedule: target };
+        }
+
+        // 防重入检查 1：内存 liveRuns
+        for (const live of bucket.liveRuns.values()) {
+          if (live.scheduleId === scheduleId && !live.cancelRequested) {
+            const lastBeat = live.lastEventAt || live.claimedAt || 0;
+            if ((nowMs - lastBeat) <= orphanClaimTimeoutMs) {
+              return { ok: true, skipped: true, reason: 'already_running', schedule: target };
+            }
+          }
+        }
+
+        // 防重入检查 2：Vault 会话中是否已有该 scheduleId 尚未完成的回合
+        const sessionSnapBefore = await readSessionSafe(auth);
+        const alreadyRunningMsg = sessionSnapBefore.session.messages.find((m) => {
+          if (m.role !== 'assistant' || m.scheduleId !== scheduleId) return false;
+          if (m.status === 'pending') return true;
+          if (m.status === 'running') {
+            const live = bucket.liveRuns.get(m.runId);
+            if (live) {
+              if (live.cancelRequested) return false;
+              const lastBeat = live.lastEventAt || live.claimedAt || 0;
+              return (nowMs - lastBeat) <= orphanClaimTimeoutMs;
+            }
+            const refTime = Date.parse(m.claimedAt || m.createdAt || '');
+            return !Number.isFinite(refTime) || (nowMs - refTime) <= orphanClaimTimeoutMs;
+          }
+          return false;
+        });
+        if (alreadyRunningMsg) {
+          return { ok: true, skipped: true, reason: 'already_running', schedule: target };
+        }
+
+        const effectiveRoutes = getEffectiveRoutes(bucket);
+        const runId = `run_${randomBytes(8).toString('hex')}`;
+        const userMsgId = `msg_${randomBytes(8).toString('hex')}`;
+        const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
+        const userContent = `[计划任务] ${target.title}\n${target.prompt}`;
+
+        const sessionOutcome = await updateSessionWithRetry(auth, (session) => {
+          const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
+            ? target.route
+            : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
+                ? session.selectedRoute
+                : DEFAULT_ASSISTANT_ROUTE);
+          const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
+          const statusDetail = `正在执行计划任务「${target.title}」…`;
+
+          const userMessage = {
+            id: userMsgId,
+            runId,
+            role: 'user',
+            content: userContent,
+            route,
+            createdAt: firedIso,
+            triggerSource: 'schedule',
+            scheduleId: target.id,
+            scheduleTitle: target.title,
+          };
+          const assistantMessage = {
+            id: assistantMsgId,
+            runId,
+            role: 'assistant',
+            content: '',
+            route,
+            routeLabel,
+            status: 'running',
+            statusDetail,
+            error: null,
+            usage: null,
+            createdAt: firedIso,
+            completedAt: null,
+            claimedAt: nowIso,
+            triggerSource: 'schedule',
+            scheduleId: target.id,
+            scheduleTitle: target.title,
+          };
+          session.messages.push(userMessage, assistantMessage);
+          return { userMessage, assistantMessage, route, routeLabel, statusDetail };
+        });
+
+        const schedOutcome = await updateSchedulesWithRetry(auth, (doc) => {
+          const item = doc.items.find((it) => it.id === scheduleId);
+          if (!item) return { skipWrite: true, updatedSchedule: target };
+          item.runCount = (Number(item.runCount) || 0) + 1;
+          item.lastRunAt = firedIso;
+          item.updatedAt = nowIso;
+          if (item.triggerType === 'once') {
+            item.status = 'done';
+            item.nextRunAt = null;
+          } else {
+            const baseMs = Math.max(nowMs, firedMs);
+            item.nextRunAt = computeNextScheduleRunAt(item, baseMs);
+          }
+          return { updatedSchedule: { ...item } };
+        });
+
+        clearLiveRun(bucket, runId);
+        bucket.liveRuns.set(runId, {
+          runId,
+          kind: 'turn',
+          assistantMessageId: assistantMsgId,
+          route: sessionOutcome.route,
+          routeLabel: sessionOutcome.routeLabel,
+          scheduleId: target.id,
+          scheduleTitle: target.title,
+          forceNewSession: false,
+          claimedAt: nowMs,
+          lastEventAt: nowMs,
+          streamedText: '',
+          statusDetail: sessionOutcome.statusDetail,
+          cancelRequested: false,
+          cancelAt: null,
+          cancelFallbackTimer: null,
+        });
+        bucket.runnerState.activeRunId = runId;
+
+        const boardSnap = await readBoardSafe(auth);
+
+        broadcastSse(bucket, 'turn_created', {
+          runId,
+          userMessage: sessionOutcome.userMessage,
+          assistantMessage: sessionOutcome.assistantMessage,
+          selectedRoute: sessionOutcome.session.selectedRoute,
+        });
+        notifySchedulesChanged(bucket, schedOutcome.doc, { wakeRunner: false });
+
+        const job = {
+          kind: 'turn',
+          runId,
+          assistantMessageId: assistantMsgId,
+          route: sessionOutcome.route,
+          forceNewSession: false,
+          triggerSource: 'schedule',
+          scheduleId: target.id,
+          scheduleTitle: target.title,
+          userMessage: {
+            id: sessionOutcome.userMessage.id,
+            content: sessionOutcome.userMessage.content,
+          },
+          session: sessionOutcome.session,
+          board: boardSnap.board,
+        };
+
+        return {
+          ok: true,
+          job,
+          schedule: schedOutcome.updatedSchedule,
+        };
+      });
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleRunnerSchedulesImport(req, res) {
+    const body = await readJsonBodyWithLimit(req, 1024 * 1024);
+    if (!isPlainObject(body) || !Array.isArray(body.items)) {
+      throw new HttpError(400, 'bad-items', '请求体必须包含 items 数组。');
+    }
+
+    const result = await withMcpVaultAuth(req, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      const nowMs = now();
+      const nowIso = new Date(nowMs).toISOString();
+      bucket.runnerState.lastSeenAt = nowMs;
+
+      if (body.items.length === 0) {
+        return { ok: true, imported: [], skipped: [] };
+      }
+
+      const outcome = await updateSchedulesWithRetry(auth, (doc) => {
+        const existingByRef = new Map();
+        const existingIds = new Set();
+        for (const item of doc.items) {
+          existingIds.add(item.id);
+          if (item.sourceRef) existingByRef.set(item.sourceRef, item.id);
+        }
+
+        const imported = [];
+        const skipped = [];
+
+        for (const raw of body.items) {
+          if (!isPlainObject(raw)) {
+            throw new HttpError(400, 'bad-item', 'items 中每一项必须是对象。');
+          }
+
+          const sourceRef = typeof raw.sourceRef === 'string' && raw.sourceRef.trim()
+            ? raw.sourceRef.trim().slice(0, 200)
+            : null;
+          if (sourceRef && existingByRef.has(sourceRef)) {
+            skipped.push({
+              sourceRef,
+              existingId: existingByRef.get(sourceRef),
+              reason: 'already_exists',
+            });
+            continue;
+          }
+
+          if (doc.items.length >= MAX_ASSISTANT_SCHEDULES) {
+            skipped.push({
+              sourceRef,
+              title: typeof raw.title === 'string' ? raw.title.trim() : '',
+              reason: 'limit_exceeded',
+            });
+            continue;
+          }
+
+          const rawTitle = typeof raw.title === 'string'
+            ? raw.title.replace(/[\r\n\0]+/g, ' ').trim()
+            : '';
+          if (!rawTitle || rawTitle.length > MAX_SCHEDULE_TITLE_CHARS) {
+            throw new HttpError(400, 'bad-title', `导入项 title 必须非空且不超过 ${MAX_SCHEDULE_TITLE_CHARS} 字。`);
+          }
+
+          const rawPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
+          if (!rawPrompt || rawPrompt.length > MAX_SCHEDULE_PROMPT_CHARS) {
+            throw new HttpError(400, 'bad-prompt', `导入项 prompt 必须非空且不超过 ${MAX_SCHEDULE_PROMPT_CHARS} 字。`);
+          }
+
+          const triggerType = typeof raw.triggerType === 'string' ? raw.triggerType.trim() : '';
+          const tz = typeof raw.tz === 'string' && raw.tz.trim() ? raw.tz.trim() : DEFAULT_SCHEDULE_TZ;
+          const validatedTrigger = validateScheduleTriggerInput(
+            {
+              triggerType,
+              at: raw.at,
+              cron: raw.cron,
+              intervalMinutes: raw.intervalMinutes,
+              tz,
+            },
+            nowMs,
+          );
+
+          const status = raw.status !== undefined && raw.status !== null && raw.status !== ''
+            ? String(raw.status).trim()
+            : 'active';
+          if (!isAssistantScheduleStatus(status)) {
+            throw new HttpError(400, 'bad-status', `导入项包含无效状态：${status}`);
+          }
+
+          const source = typeof raw.source === 'string' && raw.source.trim()
+            ? raw.source.trim().slice(0, 64)
+            : 'migrated';
+          const route = typeof raw.route === 'string' && raw.route.trim()
+            ? raw.route.trim().slice(0, 160)
+            : null;
+
+          const id = generateScheduleId(existingIds);
+          existingIds.add(id);
+          if (sourceRef) existingByRef.set(sourceRef, id);
+
+          const newItem = {
+            id,
+            title: rawTitle,
+            triggerType,
+            at: validatedTrigger.at,
+            cron: validatedTrigger.cron,
+            intervalMinutes: validatedTrigger.intervalMinutes,
+            tz,
+            prompt: rawPrompt,
+            route,
+            status,
+            nextRunAt: status === 'active' ? validatedTrigger.nextRunAt : null,
+            runCount: 0,
+            lastRunAt: null,
+            lastStatus: null,
+            lastResult: null,
+            source,
+            sourceRef,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          doc.items.push(newItem);
+          imported.push(newItem);
+        }
+
+        if (imported.length === 0) {
+          return { skipWrite: true, imported, skipped };
+        }
+        return { imported, skipped };
+      });
+
+      if (outcome.imported.length > 0) {
+        notifySchedulesChanged(bucket, outcome.doc, { wakeRunner: true });
+      }
+
+      return {
+        ok: true,
+        imported: outcome.imported,
+        skipped: outcome.skipped,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
   // ===================== 浏览器同域接口（vh_session Cookie + CSRF） =====================
 
   async function handleGetState(req, res) {
@@ -952,9 +1486,10 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (auth) => {
       const bucket = getBucket(auth.account.id);
       await finalizeTimedOutCancellations(auth, bucket);
-      const [sessionSnap, boardSnap] = await Promise.all([
+      const [sessionSnap, boardSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
         readBoardSafe(auth),
+        readSchedulesSafe(auth),
       ]);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
@@ -975,6 +1510,8 @@ export function createAssistantService({
         totalMessages: page.total,
         oldestMessageId: page.oldestMessageId,
         board: boardSnap.board,
+        schedules: schedulesSnap.doc.items,
+        schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
         routes: getEffectiveRoutes(bucket),
         runner: buildRunnerPayload(bucket),
       };
@@ -1012,9 +1549,10 @@ export function createAssistantService({
     const initCtx = await withVaultAuth(sessionToken, async (auth) => {
       const bucket = getBucket(auth.account.id);
       await finalizeTimedOutCancellations(auth, bucket);
-      const [sessionSnap, boardSnap] = await Promise.all([
+      const [sessionSnap, boardSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
         readBoardSafe(auth),
+        readSchedulesSafe(auth),
       ]);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
@@ -1036,6 +1574,8 @@ export function createAssistantService({
           totalMessages: page.total,
           oldestMessageId: page.oldestMessageId,
           board: boardSnap.board,
+          schedules: schedulesSnap.doc.items,
+          schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
           routes: getEffectiveRoutes(bucket),
           runner: buildRunnerPayload(bucket),
         },
@@ -1415,6 +1955,345 @@ export function createAssistantService({
     sendJson(res, 200, result);
   }
 
+  async function handleListSchedules(req, res) {
+    const sessionToken = requireSessionToken(req);
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const snap = await readSchedulesSafe(auth);
+      return {
+        ok: true,
+        schedules: snap.doc.items,
+        updatedAt: snap.doc.updatedAt,
+      };
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleCreateSchedule(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 128 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const rawTitle = typeof body.title === 'string'
+      ? body.title.replace(/[\r\n\0]+/g, ' ').trim()
+      : '';
+    if (!rawTitle || rawTitle.length > MAX_SCHEDULE_TITLE_CHARS) {
+      throw new HttpError(400, 'bad-title', `计划任务标题必须非空且不超过 ${MAX_SCHEDULE_TITLE_CHARS} 字。`);
+    }
+
+    const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!rawPrompt || rawPrompt.length > MAX_SCHEDULE_PROMPT_CHARS) {
+      throw new HttpError(400, 'bad-prompt', `执行指令 prompt 必须非空且不超过 ${MAX_SCHEDULE_PROMPT_CHARS} 字。`);
+    }
+
+    const triggerType = typeof body.triggerType === 'string' ? body.triggerType.trim() : '';
+    const tz = typeof body.tz === 'string' && body.tz.trim() ? body.tz.trim() : DEFAULT_SCHEDULE_TZ;
+    const requestedRoute = body.route !== undefined && body.route !== null && body.route !== ''
+      ? body.route
+      : null;
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      const effectiveRoutes = getEffectiveRoutes(bucket);
+      if (requestedRoute !== null && !isKnownAssistantRoute(requestedRoute, effectiveRoutes)) {
+        throw new HttpError(400, 'bad-route', `未知的模型路由：${String(requestedRoute)}`);
+      }
+
+      const nowMs = now();
+      const nowIso = new Date(nowMs).toISOString();
+      const validatedTrigger = validateScheduleTriggerInput(
+        {
+          triggerType,
+          at: body.at,
+          cron: body.cron,
+          intervalMinutes: body.intervalMinutes,
+          tz,
+        },
+        nowMs,
+      );
+
+      const outcome = await updateSchedulesWithRetry(auth, (doc) => {
+        if (doc.items.length >= MAX_ASSISTANT_SCHEDULES) {
+          throw new HttpError(400, 'schedule-limit', `计划任务数量已达上限（${MAX_ASSISTANT_SCHEDULES} 条）。`);
+        }
+        const existingIds = new Set(doc.items.map((it) => it.id));
+        const newItem = {
+          id: generateScheduleId(existingIds),
+          title: rawTitle,
+          triggerType,
+          at: validatedTrigger.at,
+          cron: validatedTrigger.cron,
+          intervalMinutes: validatedTrigger.intervalMinutes,
+          tz,
+          prompt: rawPrompt,
+          route: requestedRoute ? String(requestedRoute).trim() : null,
+          status: 'active',
+          nextRunAt: validatedTrigger.nextRunAt,
+          runCount: 0,
+          lastRunAt: null,
+          lastStatus: null,
+          lastResult: null,
+          source: 'user',
+          sourceRef: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        doc.items.push(newItem);
+        return { created: newItem };
+      });
+
+      notifySchedulesChanged(bucket, outcome.doc, { wakeRunner: true });
+
+      return {
+        ok: true,
+        schedule: outcome.created,
+        schedules: outcome.doc.items,
+        updatedAt: outcome.doc.updatedAt,
+      };
+    });
+
+    sendJson(res, 201, result);
+  }
+
+  async function handlePatchSchedule(req, res, rawId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const id = decodeScheduleIdParam(rawId);
+    const body = await readJsonBodyWithLimit(req, 128 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      const effectiveRoutes = getEffectiveRoutes(bucket);
+      const nowMs = now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const outcome = await updateSchedulesWithRetry(auth, (doc) => {
+        const idx = doc.items.findIndex((it) => it.id === id);
+        if (idx < 0) {
+          throw new HttpError(404, 'schedule-not-found', `计划任务不存在：${id}`);
+        }
+        const cur = doc.items[idx];
+
+        let title = cur.title;
+        if (body.title !== undefined) {
+          if (typeof body.title !== 'string') {
+            throw new HttpError(400, 'bad-title', 'title 必须是字符串。');
+          }
+          const clean = body.title.replace(/[\r\n\0]+/g, ' ').trim();
+          if (!clean || clean.length > MAX_SCHEDULE_TITLE_CHARS) {
+            throw new HttpError(400, 'bad-title', `title 必须非空且不超过 ${MAX_SCHEDULE_TITLE_CHARS} 字。`);
+          }
+          title = clean;
+        }
+
+        let prompt = cur.prompt;
+        if (body.prompt !== undefined) {
+          if (typeof body.prompt !== 'string') {
+            throw new HttpError(400, 'bad-prompt', 'prompt 必须是字符串。');
+          }
+          const clean = body.prompt.trim();
+          if (!clean || clean.length > MAX_SCHEDULE_PROMPT_CHARS) {
+            throw new HttpError(400, 'bad-prompt', `prompt 必须非空且不超过 ${MAX_SCHEDULE_PROMPT_CHARS} 字。`);
+          }
+          prompt = clean;
+        }
+
+        let route = cur.route;
+        if (body.route !== undefined) {
+          if (body.route === null || body.route === '') {
+            route = null;
+          } else if (isKnownAssistantRoute(body.route, effectiveRoutes)) {
+            route = String(body.route).trim();
+          } else {
+            throw new HttpError(400, 'bad-route', `未知的模型路由：${String(body.route)}`);
+          }
+        }
+
+        let status = cur.status;
+        if (body.status !== undefined) {
+          if (typeof body.status !== 'string' || !isAssistantScheduleStatus(body.status.trim())) {
+            throw new HttpError(400, 'bad-status', `无效的状态值：${String(body.status)}`);
+          }
+          status = body.status.trim();
+        }
+
+        const triggerType = body.triggerType !== undefined
+          ? String(body.triggerType).trim()
+          : cur.triggerType;
+        const tz = body.tz !== undefined
+          ? String(body.tz).trim()
+          : cur.tz;
+        const at = body.at !== undefined ? body.at : cur.at;
+        const cron = body.cron !== undefined ? body.cron : cur.cron;
+        const intervalMinutes = body.intervalMinutes !== undefined ? body.intervalMinutes : cur.intervalMinutes;
+
+        const validatedTrigger = validateScheduleTriggerInput(
+          { triggerType, at, cron, intervalMinutes, tz },
+          nowMs,
+        );
+
+        const nextItem = {
+          ...cur,
+          title,
+          triggerType,
+          at: validatedTrigger.at,
+          cron: validatedTrigger.cron,
+          intervalMinutes: validatedTrigger.intervalMinutes,
+          tz,
+          prompt,
+          route,
+          status,
+          nextRunAt: status === 'active' ? validatedTrigger.nextRunAt : null,
+          updatedAt: nowIso,
+        };
+        doc.items[idx] = nextItem;
+        return { updated: nextItem };
+      });
+
+      notifySchedulesChanged(bucket, outcome.doc, { wakeRunner: true });
+
+      return {
+        ok: true,
+        schedule: outcome.updated,
+        schedules: outcome.doc.items,
+        updatedAt: outcome.doc.updatedAt,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleDeleteSchedule(req, res, rawId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const id = decodeScheduleIdParam(rawId);
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      const outcome = await updateSchedulesWithRetry(auth, (doc) => {
+        const idx = doc.items.findIndex((it) => it.id === id);
+        if (idx < 0) {
+          throw new HttpError(404, 'schedule-not-found', `计划任务不存在：${id}`);
+        }
+        doc.items.splice(idx, 1);
+        return { deletedId: id };
+      });
+
+      notifySchedulesChanged(bucket, outcome.doc, { wakeRunner: true });
+
+      return {
+        ok: true,
+        deleted: true,
+        id: outcome.deletedId,
+        schedules: outcome.doc.items,
+        updatedAt: outcome.doc.updatedAt,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleRunScheduleNow(req, res, rawId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const id = decodeScheduleIdParam(rawId);
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      await finalizeTimedOutCancellations(auth, bucket);
+      const effectiveRoutes = getEffectiveRoutes(bucket);
+      const nowMs = now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const schedSnap = await readSchedulesSafe(auth);
+      const target = schedSnap.doc.items.find((it) => it.id === id);
+      if (!target) {
+        throw new HttpError(404, 'schedule-not-found', `计划任务不存在：${id}`);
+      }
+
+      const runId = `run_${randomBytes(8).toString('hex')}`;
+      const userMsgId = `msg_${randomBytes(8).toString('hex')}`;
+      const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
+      const content = `[计划任务立即触发] ${target.title}\n${target.prompt}`;
+
+      const updated = await updateSessionWithRetry(auth, (session) => {
+        const active = session.messages.find(
+          (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
+        );
+        if (active) {
+          throw new HttpError(409, 'run-in-progress', '当前有正在生成的回复，请等待完成或先点击停止生成。');
+        }
+
+        const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
+          ? target.route
+          : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
+              ? session.selectedRoute
+              : DEFAULT_ASSISTANT_ROUTE);
+        const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
+
+        const userMessage = {
+          id: userMsgId,
+          runId,
+          role: 'user',
+          content,
+          route,
+          createdAt: nowIso,
+          triggerSource: 'schedule',
+          scheduleId: target.id,
+          scheduleTitle: target.title,
+        };
+        const assistantMessage = {
+          id: assistantMsgId,
+          runId,
+          role: 'assistant',
+          content: '',
+          route,
+          routeLabel,
+          status: 'pending',
+          statusDetail: '等待 Runner 接单…',
+          error: null,
+          usage: null,
+          createdAt: nowIso,
+          completedAt: null,
+          triggerSource: 'schedule',
+          scheduleId: target.id,
+          scheduleTitle: target.title,
+        };
+
+        session.messages.push(userMessage, assistantMessage);
+        return { userMessage, assistantMessage, route };
+      });
+
+      const schedOutcome = await updateSchedulesWithRetry(auth, (doc) => {
+        const item = doc.items.find((it) => it.id === id);
+        if (!item) return { skipWrite: true, updatedSchedule: target };
+        item.runCount = (Number(item.runCount) || 0) + 1;
+        item.lastRunAt = nowIso;
+        item.updatedAt = nowIso;
+        return { updatedSchedule: { ...item } };
+      });
+
+      broadcastSse(bucket, 'turn_created', {
+        runId,
+        userMessage: updated.userMessage,
+        assistantMessage: updated.assistantMessage,
+        selectedRoute: updated.session.selectedRoute,
+      });
+      notifySchedulesChanged(bucket, schedOutcome.doc, { wakeRunner: true });
+
+      return {
+        ok: true,
+        runId,
+        userMessage: updated.userMessage,
+        assistantMessage: updated.assistantMessage,
+        schedule: schedOutcome.updatedSchedule,
+      };
+    });
+
+    sendJson(res, 201, result);
+  }
+
   // ===================== 路由分发与资源回收 =====================
 
   async function handleRequest(req, res, pathname) {
@@ -1445,6 +2324,22 @@ export function createAssistantService({
         return true;
       }
       await handleRunnerComplete(req, res);
+      return true;
+    }
+    if (pathname === '/api/ai-desk/assistant/runner/schedule/trigger') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        return true;
+      }
+      await handleRunnerScheduleTrigger(req, res);
+      return true;
+    }
+    if (pathname === '/api/ai-desk/assistant/runner/schedules/import') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        return true;
+      }
+      await handleRunnerSchedulesImport(req, res);
       return true;
     }
 
@@ -1507,6 +2402,53 @@ export function createAssistantService({
         return true;
       }
       await handlePutBoard(req, res);
+      return true;
+    }
+
+    if (pathname === '/api/ai-desk/assistant/schedules') {
+      if (req.method === 'GET') {
+        await handleListSchedules(req, res);
+        return true;
+      }
+      if (req.method === 'POST') {
+        await handleCreateSchedule(req, res);
+        return true;
+      }
+      sendJson(
+        res,
+        405,
+        { ok: false, code: 'method-not-allowed', message: '仅支持 GET 或 POST。' },
+        { allow: 'GET, POST' },
+      );
+      return true;
+    }
+
+    const scheduleRunMatch = /^\/api\/ai-desk\/assistant\/schedules\/([^/]+)\/run$/.exec(pathname);
+    if (scheduleRunMatch) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        return true;
+      }
+      await handleRunScheduleNow(req, res, scheduleRunMatch[1]);
+      return true;
+    }
+
+    const scheduleItemMatch = /^\/api\/ai-desk\/assistant\/schedules\/([^/]+)$/.exec(pathname);
+    if (scheduleItemMatch) {
+      if (req.method === 'PATCH') {
+        await handlePatchSchedule(req, res, scheduleItemMatch[1]);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        await handleDeleteSchedule(req, res, scheduleItemMatch[1]);
+        return true;
+      }
+      sendJson(
+        res,
+        405,
+        { ok: false, code: 'method-not-allowed', message: '仅支持 PATCH 或 DELETE。' },
+        { allow: 'PATCH, DELETE' },
+      );
       return true;
     }
 

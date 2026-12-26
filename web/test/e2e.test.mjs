@@ -1950,3 +1950,74 @@ test('E2E-15: 行内 KaTeX 公式在桌面与手机视口下不产生横纵滚�
     await world.close();
   }
 });
+
+test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切换）、新建/暂停/恢复/立即执行、对话流定时徽标与删除', async () => {
+  const world = await startAiDeskWorld({
+    staticDir: DIST_DIR,
+    seedDefault: true,
+  });
+
+  let context;
+  try {
+    const mobile = await createMobileContext(world);
+    context = mobile.context;
+    const { page, consoleErrors, pageErrors, externalRequests } = mobile;
+    // 1. 从 /ai-desk/assistant 顶栏进入「计划任务 (0)」并同步 URL 为 /ai-desk/schedules
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    const schedBtn = page.getByTestId('assistant-schedules-btn');
+    await schedBtn.waitFor({ state: 'visible' });
+    assert.match((await schedBtn.textContent()) || '', /计划任务\s*\(0\)/);
+
+    await schedBtn.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/schedules');
+    await page.getByTestId('schedules-view').waitFor({ state: 'visible' });
+
+    // 2. 点击「+ 新建计划任务」，创建一条 Cron 任务
+    await page.getByTestId('schedules-create-btn').click();
+    await page.locator('#schedule-title-input').fill('每日晨会提醒');
+    await page.locator('#schedule-trigger-type').selectOption('cron');
+    await page.locator('#schedule-cron-input').fill('0 9 * * *');
+    await page.locator('#schedule-prompt-input').fill('请总结今日待办与会议重点');
+    await page.getByTestId('schedule-form-submit').click();
+
+    const row = page.locator('.schedules-row', { hasText: '每日晨会提醒' });
+    await row.waitFor({ state: 'visible' });
+    assert.match((await row.textContent()) || '', /待触发/);
+    assert.match((await row.textContent()) || '', /Cron \(0 9 \* \* \*\)/);
+    assert.match((await row.textContent()) || '', /用户/);
+
+    // 3. 暂停 -> 恢复
+    await row.getByRole('button', { name: '暂停' }).click();
+    await row.locator('.schedule-status-badge--paused').waitFor({ state: 'visible' });
+    await row.getByRole('button', { name: '恢复' }).click();
+    await row.locator('.schedule-status-badge--active').waitFor({ state: 'visible' });
+
+    // 4. 点击「立即执行」-> 返回对话，验证消息流中显示 ⏰ 计划任务：每日晨会提醒 徽标
+    await row.getByRole('button', { name: '立即执行' }).click();
+    await page.waitForFunction(
+      () => document.querySelector('.schedules-row')?.textContent?.includes('1 次') ?? false,
+    );
+
+    await page.getByTestId('schedules-back-btn').click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    await page.getByTestId('schedule-msg-badge').first().waitFor({ state: 'visible' });
+    assert.match((await page.getByTestId('schedule-msg-badge').first().textContent()) || '', /⏰\s*计划任务：每日晨会提醒/);
+    assert.match((await page.getByTestId('assistant-schedules-btn').textContent()) || '', /计划任务\s*\(1\)/);
+
+    // 5. 直接刷新 /ai-desk/schedules 直达计划任务页，并删除该任务
+    await page.goto(`${world.bffOrigin}/ai-desk/schedules`, { waitUntil: 'networkidle' });
+    await page.getByTestId('schedules-view').waitFor({ state: 'visible' });
+    const rowAfterReload = page.locator('.schedules-row', { hasText: '每日晨会提醒' });
+    await rowAfterReload.waitFor({ state: 'visible' });
+    await rowAfterReload.getByRole('button', { name: '删除' }).click();
+    await page.getByTestId('schedule-delete-confirm').click();
+    await page.locator('.schedules-empty').waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context?.close();
+    await world.close();
+  }
+});

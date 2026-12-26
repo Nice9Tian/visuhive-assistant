@@ -20,6 +20,7 @@ import {
   cancelAssistantRun,
   compactAssistantSession,
   fetchAssistantMessages,
+  fetchAssistantSchedules,
   fetchAssistantState,
   formatUpdatedAt,
   postAssistantMessage,
@@ -34,14 +35,19 @@ import type {
   AssistantMessagesResponse,
   AssistantRouteInfo,
   AssistantRunnerStatus,
+  AssistantScheduleItem,
   AssistantSessionDoc,
+  AssistantSubView,
 } from '../types.ts';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
+import { SchedulesView } from './SchedulesView.tsx';
 
 interface AssistantViewProps {
   account: AccountInfo | null;
   csrfToken: string;
   statusMessage: string | null;
+  subView: AssistantSubView;
+  onChangeSubView: (subView: AssistantSubView) => void;
   onFlashStatus: (msg: string) => void;
 }
 
@@ -274,6 +280,8 @@ export function AssistantView({
   account,
   csrfToken,
   statusMessage,
+  subView,
+  onChangeSubView,
   onFlashStatus,
 }: AssistantViewProps) {
   const [loading, setLoading] = useState(true);
@@ -301,6 +309,7 @@ export function AssistantView({
     updatedAt: '',
     content: '',
   });
+  const [schedules, setSchedules] = useState<AssistantScheduleItem[]>([]);
   const [runner, setRunner] = useState<AssistantRunnerStatus>({
     online: false,
     lastSeenAt: null,
@@ -347,6 +356,10 @@ export function AssistantView({
 
   const routeGroups = useMemo(() => groupAssistantRoutes(routes), [routes]);
   const quotaText = useMemo(() => formatRunnerQuota(runner.quotas), [runner.quotas]);
+  const activeScheduleCount = useMemo(
+    () => schedules.filter((s) => s.status === 'active').length,
+    [schedules],
+  );
 
   const applyStateSnapshot = useCallback(
     (snap: {
@@ -355,6 +368,7 @@ export function AssistantView({
       hasMoreMessages?: boolean;
       totalMessages?: number;
       board: AssistantBoardDoc;
+      schedules?: AssistantScheduleItem[];
       routes: AssistantRouteInfo[];
       runner: AssistantRunnerStatus;
     }) => {
@@ -376,6 +390,9 @@ export function AssistantView({
       setCompactSummary(snap.session?.compactSummary || '');
       setCompactCursor(Number(snap.session?.compactCursor) || 0);
       setBoard(snap.board || { version: 1, updatedAt: '', content: '' });
+      if (Array.isArray(snap.schedules)) {
+        setSchedules(snap.schedules);
+      }
       if (Array.isArray(snap.routes) && snap.routes.length > 0) {
         setRoutes(snap.routes);
       }
@@ -385,6 +402,11 @@ export function AssistantView({
     },
     [],
   );
+
+  const refreshSchedules = useCallback(async () => {
+    const res = await fetchAssistantSchedules();
+    setSchedules(res.schedules);
+  }, []);
 
   const loadState = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -442,6 +464,9 @@ export function AssistantView({
           totalMessages:
             typeof data.totalMessages === 'number' ? data.totalMessages : undefined,
           board: data.board as AssistantBoardDoc,
+          schedules: Array.isArray(data.schedules)
+            ? (data.schedules as AssistantScheduleItem[])
+            : undefined,
           routes: Array.isArray(data.routes)
             ? (data.routes as AssistantRouteInfo[])
             : routesRef.current,
@@ -613,6 +638,13 @@ export function AssistantView({
       }
     };
 
+    const onSchedulesUpdated = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (data && Array.isArray(data.schedules)) {
+        setSchedules(data.schedules as AssistantScheduleItem[]);
+      }
+    };
+
     const onSessionCleared = (evt: MessageEvent) => {
       const data = parseJson(evt.data);
       sessionEpochRef.current += 1;
@@ -636,6 +668,7 @@ export function AssistantView({
     es.addEventListener('complete', onComplete);
     es.addEventListener('route_changed', onRouteChanged);
     es.addEventListener('board_updated', onBoardUpdated);
+    es.addEventListener('schedules_updated', onSchedulesUpdated);
     es.addEventListener('session_cleared', onSessionCleared);
 
     return () => {
@@ -965,6 +998,38 @@ export function AssistantView({
     [handleSend],
   );
 
+  const handleScheduleTurnTriggered = useCallback(
+    (userMessage: AssistantMessage, assistantMessage: AssistantMessage) => {
+      setMessageState((prev) => {
+        const nextMessages = upsertMessages(prev.messages, [userMessage, assistantMessage]);
+        const added = Math.max(0, nextMessages.length - prev.messages.length);
+        return {
+          ...prev,
+          messages: nextMessages,
+          total: Math.max(nextMessages.length, prev.total + added),
+        };
+      });
+    },
+    [],
+  );
+
+  if (subView === 'schedules') {
+    return (
+      <SchedulesView
+        schedules={schedules}
+        loading={loading}
+        csrfToken={csrfToken}
+        routes={routes}
+        statusMessage={statusMessage}
+        onBackToChat={() => onChangeSubView('chat')}
+        onRefresh={refreshSchedules}
+        onSchedulesChange={setSchedules}
+        onTurnTriggered={handleScheduleTurnTriggered}
+        onFlashStatus={onFlashStatus}
+      />
+    );
+  }
+
   return (
     <div className="page-shell assistant-shell">
       <header className="top-bar assistant-topbar">
@@ -990,6 +1055,14 @@ export function AssistantView({
           </div>
 
           <div className="assistant-topbar__actions">
+            <button
+              type="button"
+              className="btn btn--secondary btn--xs"
+              data-testid="assistant-schedules-btn"
+              onClick={() => onChangeSubView('schedules')}
+            >
+              计划任务 ({activeScheduleCount})
+            </button>
             <button
               type="button"
               className="btn btn--secondary btn--xs"
@@ -1185,7 +1258,12 @@ export function AssistantView({
                       data-msg-status={msg.status || 'done'}
                     >
                     {isUser ? (
-                      <div className="assistant-bubble assistant-bubble--user">
+                      <div className={`assistant-bubble assistant-bubble--user${msg.triggerSource === 'schedule' ? ' assistant-bubble--scheduled' : ''}`}>
+                        {msg.triggerSource === 'schedule' && (
+                          <div className="assistant-schedule-tag" data-testid="schedule-msg-badge">
+                            ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
+                          </div>
+                        )}
                         <div className="assistant-user-text">{msg.content}</div>
                         <div className="assistant-bubble__foot">
                           <span>{formatUpdatedAt(msg.createdAt)}</span>
@@ -1195,6 +1273,11 @@ export function AssistantView({
                       <div className="assistant-bubble assistant-bubble--assistant">
                         <div className="assistant-bubble__head">
                           <span className="assistant-model-tag">{routeLabel}</span>
+                          {msg.triggerSource === 'schedule' && (
+                            <span className="assistant-schedule-pill">
+                              ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
+                            </span>
+                          )}
                           {msg.status === 'canceled' && (
                             <span className="assistant-state-tag assistant-state-tag--canceled">
                               已停止

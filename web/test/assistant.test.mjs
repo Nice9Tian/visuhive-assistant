@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   ASSISTANT_BOARD_KEY,
+  ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
@@ -882,6 +883,279 @@ test('Assistant 消息分页：state/stream 默认分页、GET /messages 逐页�
   } finally {
     await sseDefault?.close();
     await sseCustom?.close();
+    await world.close();
+  }
+});
+
+test('计划任务 BFF 全链路：CRUD、零明文加密、长轮询唤醒同步、立即执行、Runner 定时触发防重入、完结回写与幂等导入', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  let sse;
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrfToken = boot.json.csrfToken;
+    const writeHdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, csrfToken);
+
+    // 1. 鉴权拦截：未登录 401，Runner 未授权 401
+    const unauth = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/schedules');
+    assert.equal(unauth.status, 401);
+    const badTrigger = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedule/trigger', {
+      method: 'POST',
+      headers: runnerHeaders('mcpk_invalid_key_1234567890'),
+      body: JSON.stringify({ scheduleId: 'sched_0001' }),
+    });
+    assert.equal(badTrigger.status, 401);
+
+    // 2. 空态读取
+    const list0 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/schedules', { headers: { cookie } });
+    assert.equal(list0.status, 200);
+    assert.deepEqual(list0.json.schedules, []);
+    assert.equal(world.vault.getMeta(ASSISTANT_SCHEDULES_KEY), null);
+
+    // 3. 建立 SSE 并启动 Runner 长轮询挂起
+    sse = await openSseStream(world.bffOrigin, world.sessionToken);
+    await sse.waitForEvent((e) => e.event === 'init');
+
+    const pollWaitPromise = apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 15_000 }),
+    });
+    await sse.waitForEvent((e) => e.event === 'runner_status' && e.data.runner?.online === true);
+
+    // 4. 新建一个 Cron 计划任务（含机密关键词验证零明文）-> 应立刻唤醒长轮询并推送 SSE schedules_updated
+    const secretPrompt = '每日核对绝密指标_SCHED_XYZ999';
+    const t0 = Date.now();
+    const createRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/schedules', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({
+        title: '每日晨报',
+        triggerType: 'cron',
+        cron: '0 9 * * *',
+        tz: 'Asia/Tokyo',
+        prompt: secretPrompt,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const cronSched = createRes.json.schedule;
+    assert.match(cronSched.id, /^sched_/);
+    assert.equal(cronSched.source, 'user');
+    assert.equal(cronSched.status, 'active');
+    assert.ok(cronSched.nextRunAt);
+
+    // 验证 Vault 落盘密文不含明文
+    const rawVaultCipher = JSON.stringify(world.vault.getMeta(ASSISTANT_SCHEDULES_KEY).data);
+    assert.ok(rawVaultCipher && !rawVaultCipher.includes(secretPrompt), 'Vault 密文中绝不能出现计划任务明文');
+
+    // 验证挂起中的 Runner 长轮询被秒级唤醒并附带 active schedules
+    const wokenPoll = await pollWaitPromise;
+    assert.equal(wokenPoll.status, 200);
+    assert.ok(Date.now() - t0 < 3000, '新建计划任务应立刻唤醒 Runner 长轮询');
+    assert.equal(wokenPoll.json.job, null);
+    assert.equal(wokenPoll.json.schedules.length, 1);
+    assert.equal(wokenPoll.json.schedules[0].id, cronSched.id);
+
+    const sseUpdated = await sse.waitForEvent(
+      (e) => e.event === 'schedules_updated' && e.data.schedules?.length === 1,
+    );
+    assert.equal(sseUpdated.data.schedules[0].title, '每日晨报');
+
+    // 5. Runner 侧定时触发（/runner/schedule/trigger）+ 防重入 + complete 回写
+    const trig1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedule/trigger', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ scheduleId: cronSched.id }),
+    });
+    assert.equal(trig1.status, 200);
+    assert.equal(trig1.json.skipped, undefined);
+    assert.equal(trig1.json.job.triggerSource, 'schedule');
+    assert.equal(trig1.json.job.scheduleId, cronSched.id);
+    assert.equal(trig1.json.schedule.runCount, 1);
+    assert.equal(trig1.json.schedule.status, 'active');
+    assert.ok(trig1.json.schedule.nextRunAt);
+
+    // 防重入：同一 scheduleId 正在运行中再次触发 -> skipped: true, reason: 'already_running'
+    const trigDup = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedule/trigger', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ scheduleId: cronSched.id }),
+    });
+    assert.equal(trigDup.status, 200);
+    assert.equal(trigDup.json.skipped, true);
+    assert.equal(trigDup.json.reason, 'already_running');
+
+    // Runner 完结：回写 lastStatus='done' 和截断至 500 字的 lastResult
+    const longAnswer = '完成汇报：' + 'A'.repeat(600);
+    const comp1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({
+        runId: trig1.json.job.runId,
+        status: 'done',
+        content: longAnswer,
+      }),
+    });
+    assert.equal(comp1.status, 200);
+
+    const listAfterComplete = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/schedules', {
+      headers: { cookie },
+    });
+    const updatedCron = listAfterComplete.json.schedules.find((s) => s.id === cronSched.id);
+    assert.equal(updatedCron.lastStatus, 'done');
+    assert.equal(updatedCron.lastResult.length, 500);
+    assert.ok(updatedCron.lastResult.startsWith('完成汇报：'));
+
+    // 6. 新建 once 任务并通过 /runner/schedule/trigger 触发 -> 自动转为 done 且 nextRunAt=null
+    const createOnce = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/schedules', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({
+        title: '一次性会议提醒',
+        triggerType: 'once',
+        at: '2026-12-27 14:00',
+        tz: 'Asia/Tokyo',
+        prompt: '提醒参会',
+      }),
+    });
+    assert.equal(createOnce.status, 201);
+    const onceSched = createOnce.json.schedule;
+
+    const trigOnce = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedule/trigger', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ scheduleId: onceSched.id }),
+    });
+    assert.equal(trigOnce.status, 200);
+    assert.equal(trigOnce.json.schedule.status, 'done');
+    assert.equal(trigOnce.json.schedule.nextRunAt, null);
+    assert.equal(trigOnce.json.schedule.runCount, 1);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: trigOnce.json.job.runId, status: 'done', content: '已提醒' }),
+    });
+
+    // 7. 用户点击「立即执行一次」POST /schedules/:id/run -> 创建带 [计划任务立即触发] 的回合并唤醒 Runner
+    const runNowRes = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/assistant/schedules/${encodeURIComponent(cronSched.id)}/run`,
+      {
+        method: 'POST',
+        headers: {
+          cookie: `vh_session=${world.sessionToken}`,
+          origin: world.bffOrigin,
+          'sec-fetch-site': 'same-origin',
+          'x-csrf-token': csrfToken,
+        },
+      },
+    );
+    assert.equal(runNowRes.status, 201);
+    assert.equal(runNowRes.json.userMessage.triggerSource, 'schedule');
+    assert.equal(runNowRes.json.userMessage.scheduleId, cronSched.id);
+    assert.match(runNowRes.json.userMessage.content, /^\[计划任务立即触发\] 每日晨报\n/);
+
+    const claimRunNow = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(claimRunNow.status, 200);
+    assert.equal(claimRunNow.json.job.runId, runNowRes.json.runId);
+    assert.equal(claimRunNow.json.job.scheduleId, cronSched.id);
+    // poll 只返回 active 的计划（once 已 done 不在 poll.schedules 中）
+    assert.deepEqual(claimRunNow.json.schedules.map((s) => s.id), [cronSched.id]);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: runNowRes.json.runId, status: 'done', content: '立即执行成功' }),
+    });
+
+    // 8. PATCH 暂停 + DELETE 删除
+    const patchRes = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/assistant/schedules/${encodeURIComponent(cronSched.id)}`,
+      {
+        method: 'PATCH',
+        headers: writeHdrs,
+        body: JSON.stringify({ status: 'paused' }),
+      },
+    );
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.json.schedule.status, 'paused');
+    assert.equal(patchRes.json.schedule.nextRunAt, null);
+
+    // 9. Runner 幂等导入 /runner/schedules/import（按 sourceRef 跨状态去重）
+    const importPayload = {
+      items: [
+        {
+          title: 'OpenCode 迁移巡检',
+          triggerType: 'interval',
+          intervalMinutes: 60,
+          tz: 'Asia/Tokyo',
+          prompt: '巡检磁盘空间',
+          source: 'migrated:opencode',
+          sourceRef: 'oc-cron-001',
+        },
+        {
+          title: 'AGY 迁移周报',
+          triggerType: 'cron',
+          cron: '0 18 * * 5',
+          tz: 'Asia/Tokyo',
+          prompt: '生成周报',
+          source: 'migrated:agy',
+          sourceRef: 'agy-sched-009',
+        },
+      ],
+    };
+    const imp1 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedules/import', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify(importPayload),
+    });
+    assert.equal(imp1.status, 200);
+    assert.equal(imp1.json.imported.length, 2);
+    assert.equal(imp1.json.skipped.length, 0);
+
+    // 将其中一个设为 cancelled 后再次导入相同批次 -> 仍然全部跳过不重复建
+    const ocId = imp1.json.imported[0].id;
+    await apiJson(world.bffOrigin, `/api/ai-desk/assistant/schedules/${encodeURIComponent(ocId)}`, {
+      method: 'PATCH',
+      headers: writeHdrs,
+      body: JSON.stringify({ status: 'cancelled' }),
+    });
+
+    const imp2 = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/schedules/import', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify(importPayload),
+    });
+    assert.equal(imp2.status, 200);
+    assert.equal(imp2.json.imported.length, 0);
+    assert.equal(imp2.json.skipped.length, 2);
+    assert.equal(imp2.json.skipped[0].reason, 'already_exists');
+
+    // 删除测试
+    const delRes = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/assistant/schedules/${encodeURIComponent(cronSched.id)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          cookie: `vh_session=${world.sessionToken}`,
+          origin: world.bffOrigin,
+          'sec-fetch-site': 'same-origin',
+          'x-csrf-token': csrfToken,
+        },
+      },
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.deleted, true);
+    assert.equal(delRes.json.schedules.some((s) => s.id === cronSched.id), false);
+  } finally {
+    await sse?.close();
     await world.close();
   }
 });

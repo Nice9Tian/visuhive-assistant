@@ -8,6 +8,14 @@ export const FILES_MANIFEST_KEY = 'files.json';
 export const MEMORY_MANIFEST_KEY = 'memory.json';
 export const ASSISTANT_SESSION_KEY = 'assistant_session.json';
 export const ASSISTANT_BOARD_KEY = 'assistant_board.json';
+export const ASSISTANT_SCHEDULES_KEY = 'assistant_schedules.json';
+export const MAX_ASSISTANT_SCHEDULES = 100;
+export const SCHEDULE_ID_RE = /^sched_[a-z0-9_-]{4,64}$/;
+export const DEFAULT_SCHEDULE_TZ = 'Asia/Tokyo';
+export const MAX_SCHEDULE_TITLE_CHARS = 120;
+export const MAX_SCHEDULE_PROMPT_CHARS = 4_000;
+export const MAX_SCHEDULE_LAST_RESULT_CHARS = 500;
+export const MAX_SCHEDULE_INTERVAL_MINUTES = 43_200;
 export const DEFAULT_ASSISTANT_ROUTE = 'opencode:deepseek/deepseek-flash';
 export const MAX_ASSISTANT_MESSAGES = 200;
 export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
@@ -171,6 +179,43 @@ export interface AssistantMessage {
   createdAt: string;
   completedAt?: string | null;
   claimedAt?: string | null;
+  triggerSource?: 'user' | 'schedule';
+  scheduleId?: string | null;
+  scheduleTitle?: string | null;
+}
+
+export const ASSISTANT_SCHEDULE_TRIGGER_TYPES = ['once', 'cron', 'interval'] as const;
+export type AssistantScheduleTriggerType = (typeof ASSISTANT_SCHEDULE_TRIGGER_TYPES)[number];
+
+export const ASSISTANT_SCHEDULE_STATUSES = ['active', 'paused', 'done', 'failed', 'cancelled'] as const;
+export type AssistantScheduleStatus = (typeof ASSISTANT_SCHEDULE_STATUSES)[number];
+
+export interface AssistantScheduleItem {
+  id: string;
+  title: string;
+  triggerType: AssistantScheduleTriggerType;
+  at: string | null;
+  cron: string | null;
+  intervalMinutes: number | null;
+  tz: string;
+  prompt: string;
+  route: string | null;
+  status: AssistantScheduleStatus;
+  nextRunAt: string | null;
+  runCount: number;
+  lastRunAt: string | null;
+  lastStatus: 'done' | 'error' | null;
+  lastResult: string | null;
+  source: string;
+  sourceRef: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssistantScheduleDoc {
+  version: 1;
+  updatedAt: string;
+  items: AssistantScheduleItem[];
 }
 
 export interface AssistantSessionDoc {
@@ -232,6 +277,14 @@ export type AiDeskRoute =
     }
   | {
       view: 'assistant';
+      itemId: null;
+      fileId?: null;
+      memoryId?: null;
+      canonicalPath: string;
+      needsNormalize: boolean;
+    }
+  | {
+      view: 'schedules';
       itemId: null;
       fileId?: null;
       memoryId?: null;
@@ -469,6 +522,22 @@ export function buildAiDeskAssistantUrl(
   return `${base}/assistant`;
 }
 
+/** 构造规范的站内计划任务表格路径：`/ai-desk/schedules`。 */
+export function buildAiDeskSchedulesPath(): string {
+  return `${DEFAULT_AIDESK_BASE_PATH}/schedules`;
+}
+
+/** 构造完整的公网计划任务表格 URL（同时兼容传入 origin 或含 /ai-desk 的 baseUrl）。 */
+export function buildAiDeskSchedulesUrl(
+  originOrBase = DEFAULT_AIDESK_PUBLIC_ORIGIN,
+): string {
+  const clean = String(originOrBase || '').trim().replace(/\/+$/, '') || DEFAULT_AIDESK_PUBLIC_ORIGIN;
+  const base = clean.endsWith(DEFAULT_AIDESK_BASE_PATH)
+    ? clean
+    : `${clean}${DEFAULT_AIDESK_BASE_PATH}`;
+  return `${base}/schedules`;
+}
+
 /** 根据路由 ID 解析显示名称（优先匹配动态路由表，其次内置路由目录，兜底返回路由 ID 本身）。 */
 export function getAssistantRouteLabel(
   routeId: string,
@@ -517,6 +586,489 @@ export function createEmptyAssistantBoard(nowIso = new Date().toISOString()): As
     version: 1,
     updatedAt: nowIso,
     content: '',
+  };
+}
+
+/** 生成空的 `assistant_schedules.json` 文档（404 首次读取兜底）。 */
+export function createEmptyAssistantSchedules(nowIso = new Date().toISOString()): AssistantScheduleDoc {
+  return {
+    version: 1,
+    updatedAt: nowIso,
+    items: [],
+  };
+}
+
+export function isValidScheduleId(id: unknown): id is string {
+  return typeof id === 'string' && SCHEDULE_ID_RE.test(id);
+}
+
+export function isAssistantScheduleTriggerType(value: unknown): value is AssistantScheduleTriggerType {
+  return value === 'once' || value === 'cron' || value === 'interval';
+}
+
+export function isAssistantScheduleStatus(value: unknown): value is AssistantScheduleStatus {
+  return (
+    value === 'active'
+    || value === 'paused'
+    || value === 'done'
+    || value === 'failed'
+    || value === 'cancelled'
+  );
+}
+
+export function isValidIanaTimeZone(tz: unknown): tz is string {
+  if (typeof tz !== 'string') return false;
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 100 || /\s/.test(trimmed)) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+const NAIVE_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/;
+const HAS_TZ_OFFSET_RE = /(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$/;
+
+interface ZonedDateParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  dow: number;
+}
+
+function getZonedDateParts(ms: number, formatter: Intl.DateTimeFormat): ZonedDateParts {
+  const parts = formatter.formatToParts(new Date(ms));
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let dow = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'hour') hour = Number(part.value) % 24;
+    else if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'second') second = Number(part.value);
+    else if (part.type === 'weekday') dow = WEEKDAY_MAP[part.value] ?? 0;
+  }
+  return { year, month, day, hour, minute, second, dow };
+}
+
+function createZonedFormatter(tz: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    weekday: 'short',
+    hourCycle: 'h23',
+  });
+}
+
+function zonedWallTimeToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ms: number,
+  tz: string,
+): number | null {
+  // 校验公历日期真实存在（防止 2026-02-30 自动滚到 3 月）
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+  if (
+    probe.getUTCFullYear() !== year
+    || probe.getUTCMonth() + 1 !== month
+    || probe.getUTCDate() !== day
+    || probe.getUTCHours() !== hour
+    || probe.getUTCMinutes() !== minute
+    || probe.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  const formatter = createZonedFormatter(tz);
+  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, second, 0);
+
+  const p1 = getZonedDateParts(guessUtc, formatter);
+  const wall1 = Date.UTC(p1.year, p1.month - 1, p1.day, p1.hour, p1.minute, p1.second, 0);
+  const candidate1 = guessUtc - (wall1 - guessUtc);
+
+  const p2 = getZonedDateParts(candidate1, formatter);
+  const wall2 = Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute, p2.second, 0);
+  const candidate2 = guessUtc - (wall2 - candidate1);
+
+  return candidate2 + ms;
+}
+
+function parseOnceAtToUtcIso(at: unknown, tz: string): string | null {
+  if (typeof at !== 'string') return null;
+  const trimmed = at.trim();
+  if (!trimmed) return null;
+
+  if (HAS_TZ_OFFSET_RE.test(trimmed)) {
+    const normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T');
+    const ms = Date.parse(normalized);
+    if (!Number.isFinite(ms)) return null;
+    return new Date(ms).toISOString();
+  }
+
+  const match = NAIVE_DATETIME_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = match[4] !== undefined ? Number(match[4]) : 0;
+  const minute = match[5] !== undefined ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  const milli = match[7] !== undefined ? Number(match[7].padEnd(3, '0')) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const utcMs = zonedWallTimeToUtcMs(year, month, day, hour, minute, second, milli, tz);
+  if (utcMs === null || !Number.isFinite(utcMs)) return null;
+  return new Date(utcMs).toISOString();
+}
+
+interface ParsedCronField {
+  values: Set<number>;
+  isWildcard: boolean;
+}
+
+export interface ParsedCronExpression {
+  minute: ParsedCronField;
+  hour: ParsedCronField;
+  dom: ParsedCronField;
+  mon: ParsedCronField;
+  dow: ParsedCronField;
+}
+
+function parseCronField(
+  raw: string,
+  min: number,
+  max: number,
+  normalizeValue?: (v: number) => number,
+): ParsedCronField | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const isWildcard = trimmed === '*';
+  const values = new Set<number>();
+  const segments = trimmed.split(',');
+
+  for (const seg of segments) {
+    if (!seg) return null;
+    const slashParts = seg.split('/');
+    if (slashParts.length > 2) return null;
+
+    const basePart = slashParts[0];
+    if (!basePart) return null;
+    let step = 1;
+    if (slashParts.length === 2) {
+      const stepPart = slashParts[1];
+      if (!stepPart || !/^\d+$/.test(stepPart)) return null;
+      step = Number(stepPart);
+      if (!Number.isInteger(step) || step <= 0) return null;
+    }
+
+    let rangeStart: number;
+    let rangeEnd: number;
+
+    if (basePart === '*') {
+      rangeStart = min;
+      rangeEnd = max;
+    } else if (basePart.includes('-')) {
+      const dashParts = basePart.split('-');
+      const startPart = dashParts[0];
+      const endPart = dashParts[1];
+      if (dashParts.length !== 2 || !startPart || !endPart || !/^\d+$/.test(startPart) || !/^\d+$/.test(endPart)) {
+        return null;
+      }
+      rangeStart = Number(startPart);
+      rangeEnd = Number(endPart);
+      if (rangeStart < min || rangeEnd > max || rangeStart > rangeEnd) return null;
+    } else {
+      if (!/^\d+$/.test(basePart)) return null;
+      const single = Number(basePart);
+      if (single < min || single > max) return null;
+      rangeStart = single;
+      rangeEnd = slashParts.length === 2 ? max : single;
+    }
+
+    for (let v = rangeStart; v <= rangeEnd; v += step) {
+      values.add(normalizeValue ? normalizeValue(v) : v);
+    }
+  }
+
+  if (values.size === 0) return null;
+  return { values, isWildcard };
+}
+
+/** 解析并校验标准 5 段 Cron 表达式（min hour dom mon dow）。 */
+export function parseCronExpression(cron: unknown): ParsedCronExpression | null {
+  if (typeof cron !== 'string') return null;
+  const fields = cron.trim().split(/\s+/);
+  const [fMin, fHour, fDom, fMon, fDow] = fields;
+  if (fields.length !== 5 || !fMin || !fHour || !fDom || !fMon || !fDow) return null;
+  const minute = parseCronField(fMin, 0, 59);
+  const hour = parseCronField(fHour, 0, 23);
+  const dom = parseCronField(fDom, 1, 31);
+  const mon = parseCronField(fMon, 1, 12);
+  const dow = parseCronField(fDow, 0, 7, (v) => (v === 7 ? 0 : v));
+  if (!minute || !hour || !dom || !mon || !dow) return null;
+  return { minute, hour, dom, mon, dow };
+}
+
+function cronDayMatches(parsed: ParsedCronExpression, day: number, dow: number): boolean {
+  const domHit = parsed.dom.values.has(day);
+  const dowHit = parsed.dow.values.has(dow);
+  if (!parsed.dom.isWildcard && !parsed.dow.isWildcard) {
+    return domHit || dowHit;
+  }
+  return domHit && dowHit;
+}
+
+/**
+ * 计算计划任务的下一次触发 UTC ISO-8601 时刻：
+ * - `once`：解析 `at`（无时区偏移时按 `tz` 解释），返回 UTC ISO 字符串；
+ * - `interval`：从 `fromDate` 起加 `intervalMinutes` 分钟；
+ * - `cron`：按标准 5 段 cron（支持通配、步进、范围、列表与单值）在指定 IANA `tz` 下向后查找（上限 366 天）。
+ */
+export function computeNextScheduleRunAt(
+  item: {
+    triggerType: AssistantScheduleTriggerType;
+    at?: string | null;
+    cron?: string | null;
+    intervalMinutes?: number | null;
+    tz?: string | null;
+  },
+  fromDate: Date | number | string = new Date(),
+): string | null {
+  if (!item || !isAssistantScheduleTriggerType(item.triggerType)) return null;
+
+  const fromMs = fromDate instanceof Date
+    ? fromDate.getTime()
+    : (typeof fromDate === 'number' ? fromDate : Date.parse(String(fromDate)));
+  if (!Number.isFinite(fromMs)) return null;
+
+  const tz = typeof item.tz === 'string' && item.tz.trim() ? item.tz.trim() : DEFAULT_SCHEDULE_TZ;
+  if (!isValidIanaTimeZone(tz)) return null;
+
+  if (item.triggerType === 'once') {
+    return parseOnceAtToUtcIso(item.at, tz);
+  }
+
+  if (item.triggerType === 'interval') {
+    const mins = Number(item.intervalMinutes);
+    if (!Number.isInteger(mins) || mins < 1 || mins > MAX_SCHEDULE_INTERVAL_MINUTES) {
+      return null;
+    }
+    return new Date(fromMs + mins * 60_000).toISOString();
+  }
+
+  // cron
+  const parsed = parseCronExpression(item.cron);
+  if (!parsed) return null;
+
+  const formatter = createZonedFormatter(tz);
+  // 严格从 fromDate 之后的下一个整分钟开始查找
+  let cursorMs = Math.floor(fromMs / 60_000) * 60_000 + 60_000;
+  const limitMs = fromMs + 366 * 24 * 60 * 60_000;
+
+  while (cursorMs <= limitMs) {
+    const p = getZonedDateParts(cursorMs, formatter);
+    if (!parsed.mon.values.has(p.month) || !cronDayMatches(parsed, p.day, p.dow)) {
+      // 安全跨越不匹配的日期，同时对任意 ≤2 小时 DST 跳变零漏检
+      if (p.hour < 20) {
+        cursorMs += (20 - p.hour) * 60 * 60_000;
+      } else if (p.hour < 22) {
+        cursorMs += 60 * 60_000;
+      } else if (p.hour === 22) {
+        cursorMs += 15 * 60_000;
+      } else if (p.minute < 55) {
+        cursorMs += 5 * 60_000;
+      } else {
+        cursorMs += 60_000;
+      }
+      continue;
+    }
+
+    if (!parsed.hour.values.has(p.hour)) {
+      const nextH1 = (p.hour + 1) % 24;
+      const nextH2 = (p.hour + 2) % 24;
+      if (p.minute < 58 && !parsed.hour.values.has(nextH1) && !parsed.hour.values.has(nextH2)) {
+        cursorMs += (60 - p.minute) * 60_000;
+      } else {
+        cursorMs += 60_000;
+      }
+      continue;
+    }
+
+    if (!parsed.minute.values.has(p.minute)) {
+      cursorMs += 60_000;
+      continue;
+    }
+
+    return new Date(cursorMs).toISOString();
+  }
+
+  return null;
+}
+
+/** 归一化 `assistant_schedules.json` 文档，过滤非法条目、按 id 去重并补全缺省字段。 */
+export function normalizeAssistantScheduleDoc(
+  raw: unknown,
+  nowIso = new Date().toISOString(),
+): AssistantScheduleDoc {
+  const base = createEmptyAssistantSchedules(nowIso);
+  if (!isPlainObject(raw)) return base;
+
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+    ? raw.updatedAt.trim()
+    : nowIso;
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const seen = new Set<string>();
+  const items: AssistantScheduleItem[] = [];
+
+  for (const entry of rawItems) {
+    if (!isPlainObject(entry)) continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!isValidScheduleId(id) || seen.has(id)) continue;
+
+    if (!isAssistantScheduleTriggerType(entry.triggerType)) continue;
+    const triggerType = entry.triggerType;
+
+    const rawTitle = typeof entry.title === 'string'
+      ? entry.title.replace(/[\r\n\0]+/g, ' ').trim()
+      : '';
+    const title = (rawTitle || id).slice(0, MAX_SCHEDULE_TITLE_CHARS);
+
+    const tzCandidate = typeof entry.tz === 'string' ? entry.tz.trim() : '';
+    const tz = isValidIanaTimeZone(tzCandidate) ? tzCandidate : DEFAULT_SCHEDULE_TZ;
+
+    const at = triggerType === 'once' && typeof entry.at === 'string' && entry.at.trim()
+      ? entry.at.trim()
+      : null;
+    const cron = triggerType === 'cron' && typeof entry.cron === 'string' && entry.cron.trim()
+      ? entry.cron.trim().replace(/\s+/g, ' ')
+      : null;
+    const rawInterval = triggerType === 'interval' ? Number(entry.intervalMinutes) : null;
+    const intervalMinutes =
+      rawInterval !== null
+      && Number.isInteger(rawInterval)
+      && rawInterval >= 1
+      && rawInterval <= MAX_SCHEDULE_INTERVAL_MINUTES
+        ? rawInterval
+        : null;
+
+    const prompt = typeof entry.prompt === 'string'
+      ? entry.prompt.slice(0, MAX_SCHEDULE_PROMPT_CHARS)
+      : '';
+
+    const route = typeof entry.route === 'string' && entry.route.trim()
+      ? entry.route.trim().slice(0, 160)
+      : null;
+
+    const status: AssistantScheduleStatus = isAssistantScheduleStatus(entry.status)
+      ? entry.status
+      : 'active';
+
+    const createdAt = typeof entry.createdAt === 'string' && entry.createdAt.trim()
+      ? entry.createdAt.trim()
+      : nowIso;
+    const itemUpdatedAt = typeof entry.updatedAt === 'string' && entry.updatedAt.trim()
+      ? entry.updatedAt.trim()
+      : createdAt;
+
+    let nextRunAt: string | null = null;
+    if (status === 'active') {
+      if (typeof entry.nextRunAt === 'string' && entry.nextRunAt.trim() && Number.isFinite(Date.parse(entry.nextRunAt))) {
+        nextRunAt = new Date(Date.parse(entry.nextRunAt)).toISOString();
+      } else {
+        nextRunAt = computeNextScheduleRunAt(
+          { triggerType, at, cron, intervalMinutes, tz },
+          nowIso,
+        );
+      }
+    }
+
+    const rawRunCount = Number(entry.runCount);
+    const runCount = Number.isFinite(rawRunCount) && rawRunCount >= 0 ? Math.floor(rawRunCount) : 0;
+
+    const lastRunAt = typeof entry.lastRunAt === 'string' && entry.lastRunAt.trim()
+      ? entry.lastRunAt.trim()
+      : null;
+
+    const lastStatus: 'done' | 'error' | null =
+      entry.lastStatus === 'done' || entry.lastStatus === 'error'
+        ? entry.lastStatus
+        : null;
+
+    const lastResult = typeof entry.lastResult === 'string' && entry.lastResult.trim()
+      ? entry.lastResult.trim().slice(0, MAX_SCHEDULE_LAST_RESULT_CHARS)
+      : null;
+
+    const source = typeof entry.source === 'string' && entry.source.trim()
+      ? entry.source.trim().slice(0, 64)
+      : 'user';
+
+    const sourceRef = typeof entry.sourceRef === 'string' && entry.sourceRef.trim()
+      ? entry.sourceRef.trim().slice(0, 200)
+      : null;
+
+    seen.add(id);
+    items.push({
+      id,
+      title,
+      triggerType,
+      at,
+      cron,
+      intervalMinutes,
+      tz,
+      prompt,
+      route,
+      status,
+      nextRunAt,
+      runCount,
+      lastRunAt,
+      lastStatus,
+      lastResult,
+      source,
+      sourceRef,
+      createdAt,
+      updatedAt: itemUpdatedAt,
+    });
+
+    if (items.length >= MAX_ASSISTANT_SCHEDULES) break;
+  }
+
+  return {
+    version: 1,
+    updatedAt,
+    items,
   };
 }
 
@@ -702,6 +1254,17 @@ export function parseAiDeskRoute(pathname: string, search = ''): AiDeskRoute {
   const rawSearch = String(search || '');
   const queryString = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
   const params = new URLSearchParams(queryString);
+
+  if (rawPath === `${DEFAULT_AIDESK_BASE_PATH}/schedules` || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/schedules/`) {
+    const canonicalPath = buildAiDeskSchedulesPath();
+    const needsNormalize = rawPath !== canonicalPath || params.has('item') || params.has('file') || params.has('memory');
+    return {
+      view: 'schedules',
+      itemId: null,
+      canonicalPath,
+      needsNormalize,
+    };
+  }
 
   if (rawPath === `${DEFAULT_AIDESK_BASE_PATH}/assistant` || rawPath === `${DEFAULT_AIDESK_BASE_PATH}/assistant/`) {
     const canonicalPath = buildAiDeskAssistantPath();
