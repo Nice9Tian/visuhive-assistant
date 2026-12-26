@@ -1432,3 +1432,269 @@ test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授�
     await world.close();
   }
 });
+
+test('E2E-14: 行内 KaTeX 公式在桌面与手机视口下不产生横纵滚动条、不裁切且不触发页面横向溢出（文档 / 记忆 / Assistant）', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+
+  const mathMarkdown = [
+    '# 神经网络与门控激活公式',
+    '',
+    '线性加权项记作 $w_i x_i$，加上偏置后的累加形式为 $z = \\sum w_i x_i + b$，带上下标与分式时写作 $z = \\sum_{i=1}^{n} \\frac{w_i x_i}{\\sqrt{d_k}} + b$。',
+    '',
+    '现代大模型常用的门控前馈层写作 $\\text{SwiGLU}(x) = (\\text{Swish}(xW) \\otimes xV)W_2$，长行内公式可在运算符处自然换行而绝不生成滚动条。',
+    '',
+    '极端无运算符长行内片段：$\\text{VeryLongUnbreakableIdentifierToken}(x_1,x_2,x_3,x_4,x_5,x_6)$。',
+    '',
+    '$$',
+    '\\text{SwiGLU}(x) = (\\text{Swish}(xW_1) \\otimes xV) W_2 + \\sum_{i=1}^{N} \\frac{\\alpha_i \\cdot \\exp(\\beta_i x_i)}{\\sum_{j=1}^{N} \\exp(\\beta_j x_j)} + \\int_{-\\infty}^{\\infty} e^{-t^2} dt',
+    '$$',
+    '',
+    '$$',
+    '\\begin{pmatrix} a_{11} & a_{12} & a_{13} \\\\ a_{21} & a_{22} & a_{23} \\\\ a_{31} & a_{32} & a_{33} \\end{pmatrix}',
+    '$$',
+  ].join('\n');
+
+  world.vault.seed('notebook.md', { text: mathMarkdown });
+  const seededMem = world.vault.seedMemory({
+    id: 'mem_math_regression',
+    title: 'KaTeX 公式回归记忆',
+    category: 'notes',
+    tags: ['math', 'katex'],
+    summary: '验证记忆详情页的行内与块级公式渲染',
+    content: mathMarkdown,
+  });
+
+  const nowIso = new Date().toISOString();
+  world.vault.seed('assistant_session.json', {
+    version: 1,
+    updatedAt: nowIso,
+    selectedRoute: 'opencode:deepseek/deepseek-flash',
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: [
+      {
+        id: 'msg_math_u1',
+        runId: 'run_math_1',
+        role: 'user',
+        content: '给出单行高公式',
+        status: 'done',
+        createdAt: nowIso,
+      },
+      {
+        id: 'msg_math_a1',
+        runId: 'run_math_1',
+        role: 'assistant',
+        content: '$z = \\sum_{i=1}^{n} \\frac{w_i x_i}{\\sqrt{d_k}} + b$ 与 $\\text{SwiGLU}(x) = (\\text{Swish}(xW) \\otimes xV)W_2$',
+        status: 'done',
+        createdAt: nowIso,
+        completedAt: nowIso,
+      },
+      {
+        id: 'msg_math_u2',
+        runId: 'run_math_2',
+        role: 'user',
+        content: '给出完整公式说明',
+        status: 'done',
+        createdAt: nowIso,
+      },
+      {
+        id: 'msg_math_a2',
+        runId: 'run_math_2',
+        role: 'assistant',
+        content: mathMarkdown,
+        status: 'done',
+        createdAt: nowIso,
+        completedAt: nowIso,
+      },
+    ],
+  });
+
+  async function createViewportContext({ width, height, isMobile }) {
+    const context = await browser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: isMobile ? 2 : 1,
+      isMobile,
+      hasTouch: isMobile,
+    });
+    const url = new URL(world.bffOrigin);
+    await context.addCookies([
+      {
+        name: 'vh_session',
+        value: world.sessionToken,
+        domain: url.hostname,
+        path: '/',
+        httpOnly: true,
+        sameSite: 'Lax',
+      },
+    ]);
+    const page = await context.newPage();
+    const consoleErrors = [];
+    const pageErrors = [];
+    const externalRequests = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+    page.on('request', (req) => {
+      const reqUrl = req.url();
+      if ((reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) && !reqUrl.startsWith(world.bffOrigin)) {
+        externalRequests.push(reqUrl);
+      }
+    });
+    return { context, page, consoleErrors, pageErrors, externalRequests };
+  }
+
+  async function assertMathLayout(page, { label, expectedWidth, expectWideBlockScroll }) {
+    await page.locator('.markdown-body .md-math .katex').first().waitFor({ state: 'visible' });
+    await page.locator('.markdown-body .md-math-block .katex').first().waitFor({ state: 'visible' });
+
+    const metrics = await page.evaluate(() => {
+      const inlineMaths = [...document.querySelectorAll('.markdown-body .md-math')].map((el) => {
+        const cs = getComputedStyle(el);
+        el.scrollTop = 10;
+        el.scrollLeft = 10;
+        return {
+          math: el.getAttribute('data-math') || '',
+          display: cs.display,
+          overflowX: cs.overflowX,
+          overflowY: cs.overflowY,
+          scrollTopAfterAttempt: el.scrollTop,
+          scrollLeftAfterAttempt: el.scrollLeft,
+        };
+      });
+
+      const blockMaths = [...document.querySelectorAll('.markdown-body .md-math-block')].map((el) => {
+        const cs = getComputedStyle(el);
+        const katexEl = el.querySelector('.katex-display') || el.querySelector('.katex');
+        const box = el.getBoundingClientRect();
+        const katexBox = katexEl ? katexEl.getBoundingClientRect() : null;
+        return {
+          math: el.getAttribute('data-math') || '',
+          overflowX: cs.overflowX,
+          overflowY: cs.overflowY,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          clippedTop: katexBox ? katexBox.top < box.top - 1 : false,
+          clippedBottom: katexBox ? katexBox.bottom > box.top + el.clientHeight + 1 : false,
+        };
+      });
+
+      const cards = [...document.querySelectorAll('.markdown-card')].map((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          overflowX: cs.overflowX,
+          overflowY: cs.overflowY,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        };
+      });
+
+      const assistantWraps = [...document.querySelectorAll('.assistant-bubble__markdown')].map((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          overflowX: cs.overflowX,
+          overflowY: cs.overflowY,
+        };
+      });
+
+      return {
+        docScrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        inlineMaths,
+        blockMaths,
+        cards,
+        assistantWraps,
+      };
+    });
+
+    assert.equal(metrics.innerWidth, expectedWidth, `${label}: 视口宽度不应被撑宽`);
+    assert.ok(
+      metrics.docScrollWidth <= metrics.innerWidth + 1,
+      `${label}: 页面不应横向溢出（scrollWidth=${metrics.docScrollWidth}, innerWidth=${metrics.innerWidth}）`,
+    );
+    assert.ok(metrics.inlineMaths.length >= 4, `${label}: 应渲染多个行内公式，实际 ${metrics.inlineMaths.length}`);
+    for (const item of metrics.inlineMaths) {
+      assert.equal(item.display, 'inline', `${label}: 行内公式 "${item.math}" display 应为 inline`);
+      assert.equal(item.overflowX, 'visible', `${label}: 行内公式 "${item.math}" overflowX 必须为 visible`);
+      assert.equal(item.overflowY, 'visible', `${label}: 行内公式 "${item.math}" overflowY 必须为 visible`);
+      assert.equal(item.scrollTopAfterAttempt, 0, `${label}: 行内公式 "${item.math}" 不应为纵向滚动容器`);
+      assert.equal(item.scrollLeftAfterAttempt, 0, `${label}: 行内公式 "${item.math}" 不应为横向滚动容器`);
+    }
+
+    assert.ok(metrics.blockMaths.length >= 2, `${label}: 应渲染至少 2 个块级公式`);
+    for (const blk of metrics.blockMaths) {
+      assert.notEqual(blk.overflowY, 'auto', `${label}: 块级公式 overflowY 不得为 auto`);
+      assert.notEqual(blk.overflowY, 'scroll', `${label}: 块级公式 overflowY 不得为 scroll`);
+      assert.ok(
+        blk.scrollHeight <= blk.clientHeight + 1,
+        `${label}: 块级公式不应产生纵向溢出（scrollHeight=${blk.scrollHeight}, clientHeight=${blk.clientHeight}）`,
+      );
+      assert.equal(blk.clippedTop, false, `${label}: 块级公式上沿不应被裁切`);
+      assert.equal(blk.clippedBottom, false, `${label}: 块级公式下沿不应被裁切`);
+    }
+    if (expectWideBlockScroll) {
+      const hasScrollableWideBlock = metrics.blockMaths.some(
+        (b) => b.overflowX === 'auto' && b.scrollWidth > b.clientWidth,
+      );
+      assert.equal(hasScrollableWideBlock, true, `${label}: 窄视口下宽块级公式应允许内部横向滚动`);
+    }
+
+    for (const card of metrics.cards) {
+      assert.notEqual(card.overflowY, 'auto', `${label}: .markdown-card overflowY 不得为 auto`);
+      assert.notEqual(card.overflowY, 'scroll', `${label}: .markdown-card overflowY 不得为 scroll`);
+      assert.ok(
+        card.scrollHeight <= card.clientHeight + 1,
+        `${label}: .markdown-card 不应出现纵向溢出或裁切（scrollHeight=${card.scrollHeight}, clientHeight=${card.clientHeight}）`,
+      );
+    }
+
+    for (const wrap of metrics.assistantWraps) {
+      assert.equal(wrap.overflowX, 'visible', `${label}: .assistant-bubble__markdown overflowX 应为 visible`);
+      assert.equal(wrap.overflowY, 'visible', `${label}: .assistant-bubble__markdown overflowY 应为 visible`);
+    }
+  }
+
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 800, isMobile: false, expectWideBlockScroll: false },
+    { name: 'mobile', width: 390, height: 844, isMobile: true, expectWideBlockScroll: true },
+  ];
+
+  try {
+    for (const vp of viewports) {
+      const { context, page, consoleErrors, pageErrors, externalRequests } = await createViewportContext(vp);
+      try {
+        await page.goto(`${world.bffOrigin}/ai-desk/item/notebook.md`, { waitUntil: 'networkidle' });
+        await assertMathLayout(page, {
+          label: `${vp.name}/doc`,
+          expectedWidth: vp.width,
+          expectWideBlockScroll: vp.expectWideBlockScroll,
+        });
+
+        await page.goto(`${world.bffOrigin}/ai-desk/memory/${seededMem.memory.id}`, { waitUntil: 'networkidle' });
+        await assertMathLayout(page, {
+          label: `${vp.name}/memory`,
+          expectedWidth: vp.width,
+          expectWideBlockScroll: vp.expectWideBlockScroll,
+        });
+
+        await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+        await assertMathLayout(page, {
+          label: `${vp.name}/assistant`,
+          expectedWidth: vp.width,
+          expectWideBlockScroll: vp.expectWideBlockScroll,
+        });
+
+        assert.deepEqual(externalRequests, []);
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await world.close();
+  }
+});
