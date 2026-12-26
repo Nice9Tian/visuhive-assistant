@@ -24,8 +24,64 @@ const SSE_KEEPALIVE_MS = 20_000;
 const MAX_POLL_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_TIMEOUT_MS = 25_000;
 const MAX_STREAMED_TEXT_CHARS = 512_000;
+export const DEFAULT_ASSISTANT_MESSAGE_PAGE_SIZE = 20;
+export const MAX_ASSISTANT_MESSAGE_PAGE_SIZE = 100;
 const VALID_EVENT_TYPES = new Set(['status', 'delta', 'tool', 'ping']);
 const VALID_COMPLETE_STATUSES = new Set(['done', 'error', 'canceled']);
+
+function getRequestSearchParams(req) {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  return url.searchParams;
+}
+
+function parseMessagePageLimit(rawLimit) {
+  if (rawLimit === null || rawLimit === undefined || rawLimit === '') {
+    return DEFAULT_ASSISTANT_MESSAGE_PAGE_SIZE;
+  }
+  const parsed = Number(rawLimit);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_ASSISTANT_MESSAGE_PAGE_SIZE;
+  }
+  return Math.max(1, Math.min(MAX_ASSISTANT_MESSAGE_PAGE_SIZE, Math.floor(parsed)));
+}
+
+function sliceSessionMessagesPage(allMessages, { before = null, limit = DEFAULT_ASSISTANT_MESSAGE_PAGE_SIZE } = {}) {
+  const list = Array.isArray(allMessages) ? allMessages : [];
+  const total = list.length;
+  const cleanBefore = typeof before === 'string' && before.trim() ? before.trim() : null;
+
+  if (cleanBefore) {
+    const idx = list.findIndex((m) => m && m.id === cleanBefore);
+    if (idx < 0) {
+      return {
+        messages: [],
+        hasMore: false,
+        total,
+        oldestMessageId: null,
+        limit,
+      };
+    }
+    const start = Math.max(0, idx - limit);
+    const messages = list.slice(start, idx);
+    return {
+      messages,
+      hasMore: start > 0,
+      total,
+      oldestMessageId: messages[0]?.id ?? null,
+      limit,
+    };
+  }
+
+  const start = Math.max(0, total - limit);
+  const messages = list.slice(start);
+  return {
+    messages,
+    hasMore: start > 0,
+    total,
+    oldestMessageId: messages[0]?.id ?? null,
+    limit,
+  };
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -891,6 +947,8 @@ export function createAssistantService({
 
   async function handleGetState(req, res) {
     const sessionToken = requireSessionToken(req);
+    const searchParams = getRequestSearchParams(req);
+    const limit = parseMessagePageLimit(searchParams.get('limit'));
     const result = await withVaultAuth(sessionToken, async (auth) => {
       const bucket = getBucket(auth.account.id);
       await finalizeTimedOutCancellations(auth, bucket);
@@ -899,9 +957,23 @@ export function createAssistantService({
         readBoardSafe(auth),
       ]);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
+      const pagedSession = {
+        ...overlaidSession,
+        messages: page.messages,
+      };
       return {
         ok: true,
-        session: overlaidSession,
+        session: pagedSession,
+        messagesPage: {
+          hasMore: page.hasMore,
+          total: page.total,
+          oldestMessageId: page.oldestMessageId,
+          limit: page.limit,
+        },
+        hasMoreMessages: page.hasMore,
+        totalMessages: page.total,
+        oldestMessageId: page.oldestMessageId,
         board: boardSnap.board,
         routes: getEffectiveRoutes(bucket),
         runner: buildRunnerPayload(bucket),
@@ -910,8 +982,33 @@ export function createAssistantService({
     sendJson(res, 200, result);
   }
 
+  async function handleGetMessages(req, res) {
+    const sessionToken = requireSessionToken(req);
+    const searchParams = getRequestSearchParams(req);
+    const before = searchParams.get('before');
+    const limit = parseMessagePageLimit(searchParams.get('limit'));
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const bucket = getBucket(auth.account.id);
+      await finalizeTimedOutCancellations(auth, bucket);
+      const sessionSnap = await readSessionSafe(auth);
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const page = sliceSessionMessagesPage(overlaidSession.messages, { before, limit });
+      return {
+        ok: true,
+        messages: page.messages,
+        hasMore: page.hasMore,
+        total: page.total,
+        oldestMessageId: page.oldestMessageId,
+        limit: page.limit,
+      };
+    });
+    sendJson(res, 200, result);
+  }
+
   async function handleStream(req, res) {
     const sessionToken = requireSessionToken(req);
+    const searchParams = getRequestSearchParams(req);
+    const limit = parseMessagePageLimit(searchParams.get('limit'));
     const initCtx = await withVaultAuth(sessionToken, async (auth) => {
       const bucket = getBucket(auth.account.id);
       await finalizeTimedOutCancellations(auth, bucket);
@@ -919,10 +1016,25 @@ export function createAssistantService({
         readSessionSafe(auth),
         readBoardSafe(auth),
       ]);
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
+      const pagedSession = {
+        ...overlaidSession,
+        messages: page.messages,
+      };
       return {
         bucket,
         payload: {
-          session: overlayLiveRunsOnSession(sessionSnap.session, bucket),
+          session: pagedSession,
+          messagesPage: {
+            hasMore: page.hasMore,
+            total: page.total,
+            oldestMessageId: page.oldestMessageId,
+            limit: page.limit,
+          },
+          hasMoreMessages: page.hasMore,
+          totalMessages: page.total,
+          oldestMessageId: page.oldestMessageId,
           board: boardSnap.board,
           routes: getEffectiveRoutes(bucket),
           runner: buildRunnerPayload(bucket),
@@ -1354,11 +1466,15 @@ export function createAssistantService({
       return true;
     }
     if (pathname === '/api/ai-desk/assistant/messages') {
-      if (req.method !== 'POST') {
-        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+      if (req.method === 'GET') {
+        await handleGetMessages(req, res);
         return true;
       }
-      await handlePostMessage(req, res);
+      if (req.method === 'POST') {
+        await handlePostMessage(req, res);
+        return true;
+      }
+      sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET 或 POST。' }, { allow: 'GET, POST' });
       return true;
     }
     if (pathname === '/api/ai-desk/assistant/cancel') {

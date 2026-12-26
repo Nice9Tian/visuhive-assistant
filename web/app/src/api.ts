@@ -1,5 +1,6 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
 import type {
+  AssistantMessagesResponse,
   AssistantStateResponse,
   BootstrapResponse,
   CancelAssistantResponse,
@@ -317,8 +318,24 @@ export function deleteMemory(
   });
 }
 
-export function fetchAssistantState(): Promise<AssistantStateResponse> {
-  return requestJson<AssistantStateResponse>('/api/ai-desk/assistant/state');
+export function fetchAssistantState(params?: {
+  limit?: number;
+}): Promise<AssistantStateResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<AssistantStateResponse>(`/api/ai-desk/assistant/state${suffix}`);
+}
+
+export function fetchAssistantMessages(params?: {
+  before?: string;
+  limit?: number;
+}): Promise<AssistantMessagesResponse> {
+  const qs = new URLSearchParams();
+  if (params?.before) qs.set('before', params.before);
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<AssistantMessagesResponse>(`/api/ai-desk/assistant/messages${suffix}`);
 }
 
 export function postAssistantMessage(params: {

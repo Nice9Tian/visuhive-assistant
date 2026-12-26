@@ -157,12 +157,32 @@ export interface MemoryDraft {
   content: string;
 }
 
+export interface AssistantMessagesPageInfo {
+  hasMore: boolean;
+  total: number;
+  oldestMessageId: string | null;
+  limit: number;
+}
+
 export interface AssistantStateResponse {
   ok: true;
   session: AssistantSessionDoc;
+  messagesPage?: AssistantMessagesPageInfo;
+  hasMoreMessages?: boolean;
+  totalMessages?: number;
+  oldestMessageId?: string | null;
   board: AssistantBoardDoc;
   routes: AssistantRouteInfo[];
   runner: AssistantRunnerStatus;
+}
+
+export interface AssistantMessagesResponse {
+  ok: true;
+  messages: AssistantMessage[];
+  hasMore: boolean;
+  total: number;
+  oldestMessageId: string | null;
+  limit: number;
 }
 
 export interface PostAssistantMessageResponse {

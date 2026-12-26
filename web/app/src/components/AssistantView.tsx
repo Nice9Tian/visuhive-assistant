@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,7 @@ import {
   NotLoggedInError,
   cancelAssistantRun,
   compactAssistantSession,
+  fetchAssistantMessages,
   fetchAssistantState,
   formatUpdatedAt,
   postAssistantMessage,
@@ -28,6 +30,8 @@ import type {
   AccountInfo,
   AssistantBoardDoc,
   AssistantMessage,
+  AssistantMessagesPageInfo,
+  AssistantMessagesResponse,
   AssistantRouteInfo,
   AssistantRunnerStatus,
   AssistantSessionDoc,
@@ -122,27 +126,47 @@ function statusRank(status: AssistantMessage['status']): number {
   return 2;
 }
 
+interface MessageListState {
+  messages: AssistantMessage[];
+  hasMore: boolean;
+  total: number;
+  prependSeq: number;
+}
+
+const EMPTY_MESSAGE_LIST_STATE: MessageListState = {
+  messages: [],
+  hasMore: false,
+  total: 0,
+  prependSeq: 0,
+};
+
+function mergeSingleMessage(
+  cur: AssistantMessage | undefined,
+  msg: AssistantMessage,
+): AssistantMessage {
+  if (!cur) return msg;
+  // 防止 POST /messages 的 HTTP 201 响应晚于 SSE delta/complete 到达时把已流式接收的内容与状态回退成 pending/空串
+  if (cur.role === 'assistant' && msg.role === 'assistant') {
+    const curRank = statusRank(cur.status);
+    const incRank = statusRank(msg.status);
+    if (incRank < curRank) {
+      return cur;
+    }
+    const mergedContent =
+      msg.content.length > 0 || incRank > curRank
+        ? msg.content
+        : cur.content;
+    return { ...cur, ...msg, content: mergedContent };
+  }
+  return { ...cur, ...msg };
+}
+
 function upsertMessages(prev: AssistantMessage[], incoming: AssistantMessage[]): AssistantMessage[] {
   const next = [...prev];
   for (const msg of incoming) {
     const idx = next.findIndex((m) => m.id === msg.id);
     if (idx >= 0) {
-      const cur = next[idx]!;
-      // 防止 POST /messages 的 HTTP 201 响应晚于 SSE delta/complete 到达时把已流式接收的内容与状态回退成 pending/空串
-      if (cur.role === 'assistant' && msg.role === 'assistant') {
-        const curRank = statusRank(cur.status);
-        const incRank = statusRank(msg.status);
-        if (incRank < curRank) {
-          continue;
-        }
-        const mergedContent =
-          msg.content.length > 0 || incRank > curRank
-            ? msg.content
-            : cur.content;
-        next[idx] = { ...cur, ...msg, content: mergedContent };
-      } else {
-        next[idx] = { ...cur, ...msg };
-      }
+      next[idx] = mergeSingleMessage(next[idx], msg);
     } else {
       next.push(msg);
     }
@@ -150,7 +174,101 @@ function upsertMessages(prev: AssistantMessage[], incoming: AssistantMessage[]):
   return next;
 }
 
+function mergeStateSnapshot(
+  prev: MessageListState,
+  incoming: AssistantMessage[],
+  pageMeta: {
+    messagesPage?: AssistantMessagesPageInfo;
+    hasMoreMessages?: boolean;
+    totalMessages?: number;
+  },
+): MessageListState {
+  const rawTotal = pageMeta.messagesPage?.total ?? pageMeta.totalMessages;
+  const serverTotal =
+    typeof rawTotal === 'number' && Number.isFinite(rawTotal)
+      ? Math.max(0, Math.floor(rawTotal))
+      : incoming.length;
+  const rawHasMore = pageMeta.messagesPage?.hasMore ?? pageMeta.hasMoreMessages;
+  const serverHasMore =
+    typeof rawHasMore === 'boolean'
+      ? rawHasMore
+      : serverTotal > incoming.length;
+
+  // 服务端会话已被清空时同步清空本地消息与分页状态
+  if (serverTotal === 0 || incoming.length === 0) {
+    return {
+      messages: [],
+      hasMore: false,
+      total: 0,
+      prependSeq: prev.prependSeq,
+    };
+  }
+
+  // 首次加载或本地尚无消息
+  if (prev.messages.length === 0) {
+    return {
+      messages: incoming,
+      hasMore: serverHasMore,
+      total: Math.max(serverTotal, incoming.length),
+      prependSeq: prev.prependSeq,
+    };
+  }
+
+  const prevById = new Map(prev.messages.map((m) => [m.id, m]));
+  const incomingIdSet = new Set(incoming.map((m) => m.id));
+  const mergedIncoming = incoming.map((m) => mergeSingleMessage(prevById.get(m.id), m));
+
+  // 保留用户此前通过“加载更多”展开的更早历史消息
+  const firstOverlapInPrev = prev.messages.findIndex((m) => incomingIdSet.has(m.id));
+  if (firstOverlapInPrev < 0) {
+    return {
+      messages: mergedIncoming,
+      hasMore: serverHasMore,
+      total: Math.max(serverTotal, mergedIncoming.length),
+      prependSeq: prev.prependSeq,
+    };
+  }
+
+  const preservedHistory = prev.messages.slice(0, firstOverlapInPrev);
+  const merged =
+    preservedHistory.length > 0
+      ? [...preservedHistory, ...mergedIncoming]
+      : mergedIncoming;
+  const total = Math.max(serverTotal, merged.length);
+  const hasMore = serverHasMore && merged.length < serverTotal;
+
+  return {
+    messages: merged,
+    hasMore,
+    total,
+    prependSeq: prev.prependSeq,
+  };
+}
+
+function prependHistoryMessages(
+  prev: MessageListState,
+  res: AssistantMessagesResponse,
+): MessageListState {
+  const existingIds = new Set(prev.messages.map((m) => m.id));
+  const freshOlder = res.messages.filter((m) => !existingIds.has(m.id));
+  const merged = freshOlder.length > 0 ? [...freshOlder, ...prev.messages] : prev.messages;
+  const total = Math.max(
+    merged.length,
+    typeof res.total === 'number' && Number.isFinite(res.total) ? Math.floor(res.total) : merged.length,
+  );
+  const hasMore = Boolean(res.hasMore) && merged.length < total;
+  return {
+    messages: merged,
+    hasMore,
+    total,
+    prependSeq: prev.prependSeq + 1,
+  };
+}
+
 const AUTO_SCROLL_BOTTOM_THRESHOLD = 72;
+const TOP_LOAD_MORE_THRESHOLD = 24;
+const NO_OVERFLOW_EPSILON = 4;
+const ASSISTANT_MESSAGE_PAGE_SIZE = 20;
 
 export function AssistantView({
   account,
@@ -166,7 +284,16 @@ export function AssistantView({
     () => DEFAULT_ASSISTANT_ROUTES.map((r) => ({ ...r })),
   );
   const [selectedRoute, setSelectedRoute] = useState<string>(DEFAULT_ASSISTANT_ROUTE);
-  const [messages, setMessages] = useState<AssistantMessage[]>([]);
+  const [messageState, setMessageState] = useState<MessageListState>(EMPTY_MESSAGE_LIST_STATE);
+  const {
+    messages,
+    hasMore: hasMoreMessages,
+    total: totalMessages,
+    prependSeq,
+  } = messageState;
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [atTimelineTop, setAtTimelineTop] = useState(false);
   const [compactSummary, setCompactSummary] = useState<string>('');
   const [compactCursor, setCompactCursor] = useState<number>(0);
   const [board, setBoard] = useState<AssistantBoardDoc>({
@@ -202,6 +329,9 @@ export function AssistantView({
   const timelineInnerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const sessionEpochRef = useRef(0);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const routesRef = useRef(routes);
   routesRef.current = routes;
 
@@ -221,11 +351,27 @@ export function AssistantView({
   const applyStateSnapshot = useCallback(
     (snap: {
       session: AssistantSessionDoc;
+      messagesPage?: AssistantMessagesPageInfo;
+      hasMoreMessages?: boolean;
+      totalMessages?: number;
       board: AssistantBoardDoc;
       routes: AssistantRouteInfo[];
       runner: AssistantRunnerStatus;
     }) => {
-      setMessages(Array.isArray(snap.session?.messages) ? snap.session.messages : []);
+      const incomingMessages = Array.isArray(snap.session?.messages) ? snap.session.messages : [];
+      setMessageState((prev) =>
+        mergeStateSnapshot(prev, incomingMessages, {
+          messagesPage: snap.messagesPage,
+          hasMoreMessages: snap.hasMoreMessages,
+          totalMessages: snap.totalMessages,
+        }),
+      );
+      if (
+        (snap.messagesPage?.total === 0 || snap.totalMessages === 0)
+        || incomingMessages.length === 0
+      ) {
+        setLoadMoreError(null);
+      }
       setSelectedRoute(snap.session?.selectedRoute || DEFAULT_ASSISTANT_ROUTE);
       setCompactSummary(snap.session?.compactSummary || '');
       setCompactCursor(Number(snap.session?.compactCursor) || 0);
@@ -287,6 +433,14 @@ export function AssistantView({
       if (data.session && data.board && data.runner) {
         applyStateSnapshot({
           session: data.session as AssistantSessionDoc,
+          messagesPage:
+            data.messagesPage && typeof data.messagesPage === 'object'
+              ? (data.messagesPage as AssistantMessagesPageInfo)
+              : undefined,
+          hasMoreMessages:
+            typeof data.hasMoreMessages === 'boolean' ? data.hasMoreMessages : undefined,
+          totalMessages:
+            typeof data.totalMessages === 'number' ? data.totalMessages : undefined,
           board: data.board as AssistantBoardDoc,
           routes: Array.isArray(data.routes)
             ? (data.routes as AssistantRouteInfo[])
@@ -319,7 +473,15 @@ export function AssistantView({
         incoming.push(data.assistantMessage as AssistantMessage);
       }
       if (incoming.length > 0) {
-        setMessages((prev) => upsertMessages(prev, incoming));
+        setMessageState((prev) => {
+          const nextMessages = upsertMessages(prev.messages, incoming);
+          const added = Math.max(0, nextMessages.length - prev.messages.length);
+          return {
+            ...prev,
+            messages: nextMessages,
+            total: Math.max(nextMessages.length, prev.total + added),
+          };
+        });
       }
       if (typeof data.selectedRoute === 'string' && data.selectedRoute) {
         setSelectedRoute(data.selectedRoute);
@@ -337,8 +499,9 @@ export function AssistantView({
       const routeLabel = typeof data.routeLabel === 'string' && data.routeLabel ? data.routeLabel : undefined;
 
       if (!runId && !msgId) return;
-      setMessages((prev) =>
-        prev.map((m) => {
+      setMessageState((prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) => {
           if (m.role !== 'assistant') return m;
           if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
             return {
@@ -351,7 +514,7 @@ export function AssistantView({
           }
           return m;
         }),
-      );
+      }));
     };
 
     const onStatus = (evt: MessageEvent) => {
@@ -372,8 +535,9 @@ export function AssistantView({
       const routeLabel = typeof data.routeLabel === 'string' && data.routeLabel ? data.routeLabel : undefined;
 
       if (!runId && !msgId) return;
-      setMessages((prev) =>
-        prev.map((m) => {
+      setMessageState((prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) => {
           if (m.role !== 'assistant') return m;
           if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
             return {
@@ -386,7 +550,7 @@ export function AssistantView({
           }
           return m;
         }),
-      );
+      }));
     };
 
     const onComplete = (evt: MessageEvent) => {
@@ -414,7 +578,15 @@ export function AssistantView({
       setCanceling(false);
       if (data.message && typeof data.message === 'object') {
         const finalMsg = data.message as AssistantMessage;
-        setMessages((prev) => upsertMessages(prev, [finalMsg]));
+        setMessageState((prev) => {
+          const nextMessages = upsertMessages(prev.messages, [finalMsg]);
+          const added = Math.max(0, nextMessages.length - prev.messages.length);
+          return {
+            ...prev,
+            messages: nextMessages,
+            total: Math.max(nextMessages.length, prev.total + added),
+          };
+        });
       }
       if (typeof data.compactSummary === 'string') {
         setCompactSummary(data.compactSummary);
@@ -443,7 +615,11 @@ export function AssistantView({
 
     const onSessionCleared = (evt: MessageEvent) => {
       const data = parseJson(evt.data);
-      setMessages([]);
+      sessionEpochRef.current += 1;
+      prependAnchorRef.current = null;
+      setMessageState(EMPTY_MESSAGE_LIST_STATE);
+      setLoadMoreError(null);
+      setAtTimelineTop(false);
       setCompactSummary('');
       setCompactCursor(0);
       if (data && data.session && typeof data.session === 'object') {
@@ -483,18 +659,43 @@ export function AssistantView({
     window.scrollTo(0, 0);
   }, []);
 
+  const syncTimelineTopState = useCallback((el?: HTMLDivElement | null) => {
+    const target = el ?? timelineRef.current;
+    if (!target) return;
+    const noOverflow = target.scrollHeight <= target.clientHeight + NO_OVERFLOW_EPSILON;
+    const isAtTop = target.scrollTop <= TOP_LOAD_MORE_THRESHOLD || noOverflow;
+    setAtTimelineTop((prev) => (prev === isAtTop ? prev : isAtTop));
+  }, []);
+
   const scrollTimelineToBottom = useCallback(() => {
     const el = timelineRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
-  }, []);
+    syncTimelineTopState(el);
+  }, [syncTimelineTopState]);
+
+  // 历史消息前插后，在浏览器绘制前立即恢复滚动锚点，保持原消息停留在视口同一位置
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = timelineRef.current;
+    if (!anchor || !el) return;
+    prependAnchorRef.current = null;
+    autoScrollRef.current = false;
+    const heightDiff = el.scrollHeight - anchor.scrollHeight;
+    el.scrollTop = Math.max(0, anchor.scrollTop + heightDiff);
+    lastScrollTopRef.current = el.scrollTop;
+    syncTimelineTopState(el);
+  }, [prependSeq, syncTimelineTopState]);
 
   // 流式输出与状态更新时仅在内部容器贴底（用户手动向上滚动查看历史时不强行打断）
   useEffect(() => {
-    if (!autoScrollRef.current) return;
+    if (!autoScrollRef.current) {
+      syncTimelineTopState();
+      return;
+    }
     scrollTimelineToBottom();
-  }, [messages, loading, isGenerating, compactStatusText, loadError, actionError, scrollTimelineToBottom]);
+  }, [messages, loading, isGenerating, compactStatusText, loadError, actionError, scrollTimelineToBottom, syncTimelineTopState]);
 
   // 监听时间线容器与内容区尺寸变化（停止栏显隐、输入框多行增高、顶栏授权卡、KaTeX/代码块撑高）
   useEffect(() => {
@@ -505,7 +706,10 @@ export function AssistantView({
 
     let rafId: number | null = null;
     const syncBottom = () => {
-      if (!autoScrollRef.current) return;
+      if (!autoScrollRef.current) {
+        syncTimelineTopState();
+        return;
+      }
       scrollTimelineToBottom();
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
@@ -514,6 +718,8 @@ export function AssistantView({
         rafId = null;
         if (autoScrollRef.current) {
           scrollTimelineToBottom();
+        } else {
+          syncTimelineTopState();
         }
       });
     };
@@ -528,7 +734,7 @@ export function AssistantView({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [scrollTimelineToBottom]);
+  }, [scrollTimelineToBottom, syncTimelineTopState]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineRef.current;
@@ -543,7 +749,43 @@ export function AssistantView({
     } else if (currentTop < prevTop) {
       autoScrollRef.current = false;
     }
-  }, []);
+    syncTimelineTopState(el);
+  }, [syncTimelineTopState]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMoreRef.current || !hasMoreMessages) return;
+    const oldestId = messages[0]?.id;
+    if (!oldestId) return;
+
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    autoScrollRef.current = false;
+    const capturedEpoch = sessionEpochRef.current;
+
+    try {
+      const res = await fetchAssistantMessages({
+        before: oldestId,
+        limit: ASSISTANT_MESSAGE_PAGE_SIZE,
+      });
+      if (capturedEpoch !== sessionEpochRef.current) return;
+      const el = timelineRef.current;
+      if (el) {
+        prependAnchorRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+        };
+      }
+      setMessageState((prev) => prependHistoryMessages(prev, res));
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      if (capturedEpoch !== sessionEpochRef.current) return;
+      setLoadMoreError(err instanceof ApiError ? err.message : '加载历史消息失败，请重试。');
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [hasMoreMessages, messages]);
 
   // 输入框自适应高度
   const syncTextareaHeight = useCallback(() => {
@@ -596,7 +838,15 @@ export function AssistantView({
         csrfToken,
       });
       setInputText('');
-      setMessages((prev) => upsertMessages(prev, [res.userMessage, res.assistantMessage]));
+      setMessageState((prev) => {
+        const nextMessages = upsertMessages(prev.messages, [res.userMessage, res.assistantMessage]);
+        const added = Math.max(0, nextMessages.length - prev.messages.length);
+        return {
+          ...prev,
+          messages: nextMessages,
+          total: Math.max(nextMessages.length, prev.total + added),
+        };
+      });
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
       setActionError(err instanceof ApiError ? err.message : '发送失败，请重试。');
@@ -615,13 +865,14 @@ export function AssistantView({
         csrfToken,
       });
       if (res.status === 'canceled') {
-        setMessages((prev) =>
-          prev.map((m) =>
+        setMessageState((prev) => ({
+          ...prev,
+          messages: prev.messages.map((m) =>
             m.id === activeAssistantMsg.id
               ? { ...m, status: 'canceled', statusDetail: '' }
               : m,
           ),
-        );
+        }));
         setCanceling(false);
         onFlashStatus('已停止生成');
       } else {
@@ -656,7 +907,11 @@ export function AssistantView({
     setActionError(null);
     try {
       await compactAssistantSession({ clearMessages: true, csrfToken });
-      setMessages([]);
+      sessionEpochRef.current += 1;
+      prependAnchorRef.current = null;
+      setMessageState(EMPTY_MESSAGE_LIST_STATE);
+      setLoadMoreError(null);
+      setAtTimelineTop(false);
       setCompactSummary('');
       setCompactCursor(0);
       setClearDialogOpen(false);
@@ -848,18 +1103,87 @@ export function AssistantView({
               )}
             </div>
           ) : (
-            <div className="assistant-messages">
-              {messages.map((msg) => {
-                const isUser = msg.role === 'user';
-                const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
-                const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
-                return (
-                  <div
-                    key={msg.id}
-                    className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
-                    data-msg-role={msg.role}
-                    data-msg-status={msg.status || 'done'}
-                  >
+            <>
+              {hasMoreMessages && (
+                <div className="assistant-load-more-slot">
+                  {(atTimelineTop || loadingMore || loadMoreError) && (
+                    <div className="assistant-load-more">
+                      <button
+                        type="button"
+                        className="assistant-load-more__btn"
+                        data-testid="assistant-load-more-btn"
+                        aria-busy={loadingMore}
+                        aria-label={
+                          loadingMore
+                            ? '正在加载更早的历史消息'
+                            : `加载更多历史消息（已加载 ${messages.length} / ${totalMessages} 条）`
+                        }
+                        disabled={loadingMore}
+                        onClick={() => void handleLoadMore()}
+                      >
+                        <svg
+                          className={`assistant-load-more__icon${loadingMore ? ' is-spinning' : ''}`}
+                          viewBox="0 0 20 20"
+                          fill="none"
+                          aria-hidden="true"
+                        >
+                          {loadingMore ? (
+                            <path
+                              d="M10 3a7 7 0 1 1-6.3 3.94"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                            />
+                          ) : (
+                            <>
+                              <path
+                                d="M10 15V5"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                                strokeLinecap="round"
+                              />
+                              <path
+                                d="M6.25 8.75 10 5l3.75 3.75"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </>
+                          )}
+                        </svg>
+                        <span>{loadingMore ? '加载中…' : '加载更多'}</span>
+                      </button>
+                      {loadMoreError && (
+                        <div className="assistant-load-more__error" role="alert">
+                          <span>{loadMoreError}</span>
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--xs"
+                            disabled={loadingMore}
+                            onClick={() => void handleLoadMore()}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="assistant-messages">
+                {messages.map((msg) => {
+                  const isUser = msg.role === 'user';
+                  const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
+                  const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
+                      data-msg-id={msg.id}
+                      data-msg-role={msg.role}
+                      data-msg-status={msg.status || 'done'}
+                    >
                     {isUser ? (
                       <div className="assistant-bubble assistant-bubble--user">
                         <div className="assistant-user-text">{msg.content}</div>
@@ -921,8 +1245,9 @@ export function AssistantView({
                     )}
                   </div>
                 );
-              })}
-            </div>
+                })}
+              </div>
+            </>
           )}
         </div>
       </div>
