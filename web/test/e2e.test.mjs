@@ -12,7 +12,7 @@ import {
   loadSecretAccessLedger,
   requestSecretRead,
 } from '../../mcp/secret-access.mjs';
-import { startAiDeskWorld } from './helpers.mjs';
+import { createSampleManifest, startAiDeskWorld } from './helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -1132,6 +1132,303 @@ test('E2E-12: 手机视口（390×844）保密条目点名读取拦截 → 顶�
       mcpServer.closeAllConnections?.();
       await new Promise((r) => mcpServer.close(r));
     }
+    await world.close();
+  }
+});
+
+test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授权卡下视口锁定、输入栏不裁切且精准贴底并尊重用户上滚', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+
+  // 构造超出一屏高度的列表项，保证「列表」页可真实向下滚动
+  const longManifest = createSampleManifest();
+  for (let i = 1; i <= 20; i += 1) {
+    longManifest.items.push({
+      id: `doc_long_${i}`,
+      kind: 'doc',
+      title: `长列表条目 ${String(i).padStart(2, '0')} - 用于测试切换页签前外层窗口滚动归零`,
+      group: 'doc',
+      access: 'write',
+    });
+  }
+  world.vault.seed('notebook.json', longManifest);
+
+  // 构造 22 条长对话（> 2.5 倍视口高度）写入 assistant_session.json
+  const seededMessages = [];
+  const baseTs = Date.now() - 30 * 60_000;
+  for (let i = 1; i <= 11; i += 1) {
+    const runId = `run_seed_${i}`;
+    const userTs = new Date(baseTs + i * 20_000).toISOString();
+    const asstTs = new Date(baseTs + i * 20_000 + 8_000).toISOString();
+    seededMessages.push({
+      id: `msg_u_${i}`,
+      runId,
+      role: 'user',
+      content: `第 ${i} 轮提问：请详细梳理项目里程碑与部署验证清单，并给出可执行步骤说明（${i}）。`,
+      route: 'opencode:deepseek/deepseek-flash',
+      routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+      status: 'done',
+      createdAt: userTs,
+    });
+    seededMessages.push({
+      id: `msg_a_${i}`,
+      runId,
+      role: 'assistant',
+      content: [
+        `### 第 ${i} 轮分析结论`,
+        '',
+        `1. 检查构建与类型检查输出，确认所有模块边界清晰（轮次 ${i}）。`,
+        `2. 核对单层 Flex 视口高度与内部滚动容器边界，确保在手机端与桌面端均不出现外层双滚动条。`,
+        `3. 持续跟踪工具调用状态与流式输出增量，保持最新内容完整展示在输入栏上方。`,
+      ].join('\n'),
+      route: 'opencode:deepseek/deepseek-flash',
+      routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+      status: 'done',
+      createdAt: asstTs,
+      completedAt: asstTs,
+    });
+  }
+  world.vault.seed('assistant_session.json', {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    selectedRoute: 'opencode:deepseek/deepseek-flash',
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: seededMessages,
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+
+  async function runnerPost(ep, payload) {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/${ep}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${world.mcpKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+
+  async function measureAssistantGeometry() {
+    return page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const timeline = document.querySelector('.assistant-timeline');
+              const composer = document.querySelector('.assistant-composer');
+              const nav = document.querySelector('.bottom-nav');
+              const assistantBubbles = document.querySelectorAll('.assistant-bubble--assistant');
+              const lastBubble = assistantBubbles[assistantBubbles.length - 1] ?? null;
+
+              const timelineRect = timeline?.getBoundingClientRect();
+              const composerRect = composer?.getBoundingClientRect();
+              const navRect = nav?.getBoundingClientRect();
+              const lastBubbleRect = lastBubble?.getBoundingClientRect();
+
+              resolve({
+                scrollY: window.scrollY,
+                innerHeight: window.innerHeight,
+                docScrollHeight: document.documentElement.scrollHeight,
+                docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                timelineScrollHeight: timeline ? timeline.scrollHeight : 0,
+                timelineScrollTop: timeline ? timeline.scrollTop : 0,
+                timelineClientHeight: timeline ? timeline.clientHeight : 0,
+                timelineBottomGap: timeline
+                  ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight
+                  : Number.POSITIVE_INFINITY,
+                timelineRect: timelineRect
+                  ? { top: timelineRect.top, bottom: timelineRect.bottom, height: timelineRect.height }
+                  : null,
+                composerRect: composerRect
+                  ? { top: composerRect.top, bottom: composerRect.bottom, height: composerRect.height }
+                  : null,
+                navRect: navRect
+                  ? { top: navRect.top, bottom: navRect.bottom, height: navRect.height }
+                  : null,
+                lastBubbleRect: lastBubbleRect
+                  ? { top: lastBubbleRect.top, bottom: lastBubbleRect.bottom, height: lastBubbleRect.height }
+                  : null,
+              });
+            });
+          });
+        }),
+    );
+  }
+
+  function assertViewportAndPinnedBottom(g, label) {
+    assert.equal(g.scrollY, 0, `${label}: window.scrollY 必须为 0`);
+    assert.ok(
+      g.docScrollHeight <= g.innerHeight + 1,
+      `${label}: 文档高度(${g.docScrollHeight})不应超出视口(${g.innerHeight})`,
+    );
+    assert.equal(g.docOverflowX, false, `${label}: 不应出现水平溢出`);
+    assert.ok(g.composerRect && g.navRect && g.lastBubbleRect, `${label}: 关键 DOM 元素均应可见`);
+    assert.ok(g.composerRect.top >= 0, `${label}: 输入栏顶部(${g.composerRect.top})应在视口内`);
+    assert.ok(
+      g.composerRect.bottom <= g.navRect.top + 1,
+      `${label}: 输入栏底边(${g.composerRect.bottom})不得掉到底部导航栏(${g.navRect.top})下方`,
+    );
+    assert.ok(
+      g.lastBubbleRect.bottom <= g.composerRect.top + 1,
+      `${label}: 最新助手气泡底边(${g.lastBubbleRect.bottom})应完整位于输入栏(${g.composerRect.top})上方`,
+    );
+    assert.ok(
+      g.timelineBottomGap <= 2,
+      `${label}: timeline 贴底误差(${g.timelineBottomGap}px)应 <= 2px`,
+    );
+  }
+
+  try {
+    // 1. 先在「列表」页真实向下滚动外层窗口，再点击底部 Assistant 切入
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    await page.getByText('长列表条目 20').waitFor({ state: 'visible' });
+    const listScrollY = await page.evaluate(() => {
+      window.scrollTo(0, 600);
+      return window.scrollY;
+    });
+    assert.ok(listScrollY > 200, `列表页应可真实向下滚动，当前 scrollY=${listScrollY}`);
+
+    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    await assistantNavBtn.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    await page.locator('.assistant-msg').nth(21).waitFor({ state: 'visible' });
+
+    const afterEnter = await measureAssistantGeometry();
+    assert.ok(
+      afterEnter.timelineScrollHeight > afterEnter.innerHeight * 2.5,
+      `长对话高度(${afterEnter.timelineScrollHeight})应超过 2.5 倍视口(${afterEnter.innerHeight * 2.5})`,
+    );
+    assertViewportAndPinnedBottom(afterEnter, '从已滚动列表页切入 Assistant 后');
+
+    // 2. 启动 Runner 并发送新消息 -> 触发 running + tool（调用工具: write 令 .assistant-stop-row 出现）
+    const pollPromise = runnerPost('runner/poll', {
+      timeoutMs: 15_000,
+      runnerInfo: { activeRunId: null },
+    });
+    const msgInput = page.locator('#assistant-message-input');
+    await msgInput.fill('请写入最新的实验分析报告并汇总关键指标');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+
+    const poll = await pollPromise;
+    assert.equal(poll.ok, true);
+    const runId = poll.job.runId;
+
+    await page.locator('.assistant-stop-row').waitFor({ state: 'visible' });
+    await runnerPost('runner/event', {
+      runId,
+      type: 'tool',
+      detail: '调用工具: write',
+    });
+    await page.locator('.assistant-stop-row__hint', { hasText: '调用工具: write' }).waitFor({ state: 'visible' });
+
+    const duringTool = await measureAssistantGeometry();
+    assertViewportAndPinnedBottom(duringTool, 'running + 调用工具: write 状态栏出现后');
+
+    // 3. 连续推送流式 delta（含多段正文与代码块显著撑高气泡），验证始终精准贴底且无外层滚动跳位
+    await runnerPost('runner/event', {
+      runId,
+      type: 'delta',
+      text: [
+        '## 工具写入进度',
+        '',
+        '已完成 `write` 工具调用并落盘第一阶段报告，关键验证项如下：',
+        '',
+        '- 外层视口锁定 `100dvh`，`window.scrollY === 0`',
+        '- 底部输入栏与停止生成条完整停靠在底部导航栏正上方',
+        '',
+        '```txt',
+        'line 1: viewport height locked',
+        'line 2: timeline scrollTop pinned to bottom',
+        'line 3: no outer scrollbar leak',
+        '```',
+      ].join('\n'),
+    });
+    await page.getByText('line 3: no outer scrollbar leak').waitFor({ state: 'visible' });
+
+    const duringDelta = await measureAssistantGeometry();
+    assertViewportAndPinnedBottom(duringDelta, '流式 delta 撑高气泡后');
+
+    // 4. 在生成期间让输入框多行撑高（触发 timeline 容器可视高度缩小），验证 ResizeObserver 仍保持精准贴底且不掉底栏
+    await msgInput.fill('草稿第一行\n草稿第二行\n草稿第三行\n草稿第四行');
+    const afterTextareaGrow = await measureAssistantGeometry();
+    assertViewportAndPinnedBottom(afterTextareaGrow, '多行输入框撑高后');
+    await msgInput.fill('');
+
+    // 4b. 在 Assistant 视图下弹出顶部 SecretAccessBar：总高度仍严格锁在 100dvh 内、输入栏不被挤出且 timeline 仍贴底
+    await requestSecretRead(
+      {
+        async read(key) {
+          const meta = world.vault.getMeta(key);
+          if (!meta || meta.deleted) return { version: meta?.version ?? 0, exists: false, payload: null };
+          return { version: meta.version, exists: true, payload: world.vault.readDecrypted(key) };
+        },
+        async write(key, baseVersion, payload) {
+          const meta = world.vault.getMeta(key);
+          if ((meta?.version ?? 0) !== baseVersion) throw Object.assign(new Error('conflict'), { isConflict: true });
+          return world.vault.seed(key, payload);
+        },
+        isConflict: (err) => Boolean(err?.isConflict),
+      },
+      {
+        itemId: 'doc_secret',
+        itemTitle: '私人备忘',
+        itemKind: 'doc',
+        keyId: 'login_mcp_1',
+        keyName: 'Local Bridge',
+      },
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.getByTestId('secret-access-bar').waitFor({ state: 'visible' });
+    const afterSecretBar = await measureAssistantGeometry();
+    assertViewportAndPinnedBottom(afterSecretBar, '顶栏 SecretAccessBar 出现后');
+
+    // 5. 模拟用户主动向上滚动查看历史，后续流式 delta 不应强行把用户拉回底部
+    const scrollTopAfterUserScrollUp = await page.evaluate(() => {
+      const el = document.querySelector('.assistant-timeline');
+      if (!el) return -1;
+      el.scrollTop = Math.max(0, el.scrollTop - 420);
+      el.dispatchEvent(new Event('scroll'));
+      return el.scrollTop;
+    });
+    assert.ok(scrollTopAfterUserScrollUp >= 0);
+
+    await runnerPost('runner/event', {
+      runId,
+      type: 'delta',
+      text: '\n\n补充一段后续流式输出，用于验证用户上滚阅读历史时不会被强行拽回底部。',
+    });
+    await page.getByText('补充一段后续流式输出').waitFor({ state: 'visible' });
+
+    const whileReadingHistory = await measureAssistantGeometry();
+    assert.equal(whileReadingHistory.scrollY, 0, '阅读历史期间 window.scrollY 仍须为 0');
+    assert.ok(
+      whileReadingHistory.composerRect.bottom <= whileReadingHistory.navRect.top + 1,
+      '阅读历史期间输入栏仍应紧贴底栏上方',
+    );
+    assert.ok(
+      Math.abs(whileReadingHistory.timelineScrollTop - scrollTopAfterUserScrollUp) <= 2,
+      `用户上滚阅读历史位置应被保留（期望 ${scrollTopAfterUserScrollUp}，实际 ${whileReadingHistory.timelineScrollTop}）`,
+    );
+
+    // 6. 完结本轮生成，确认零报错与零外部请求
+    await runnerPost('runner/complete', {
+      runId,
+      kind: 'turn',
+      status: 'done',
+      content: '## 工具写入进度\n\n已完成 `write` 工具调用并落盘第一阶段报告。',
+    });
+    await page.locator('.assistant-stop-row').waitFor({ state: 'hidden' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
     await world.close();
   }
 });

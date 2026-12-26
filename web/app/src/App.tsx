@@ -1094,7 +1094,7 @@ export function App() {
   }, [pendingLeaveAction, resetEditState]);
 
   return (
-    <div className="app-root">
+    <div className={`app-root${activeTab === 'assistant' ? ' app-root--assistant' : ''}`}>
       <SecretAccessBar
         bootstrapped={bootstrapped}
         csrfToken={csrfToken}
