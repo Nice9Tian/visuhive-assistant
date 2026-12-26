@@ -2004,13 +2004,43 @@ test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切�
     assert.match((await page.getByTestId('schedule-msg-badge').first().textContent()) || '', /⏰\s*计划任务：每日晨会提醒/);
     assert.match((await page.getByTestId('assistant-schedules-btn').textContent()) || '', /计划任务\s*\(1\)/);
 
-    // 5. 直接刷新 /ai-desk/schedules 直达计划任务页，并删除该任务
+    // 5. 直接刷新 /ai-desk/schedules 直达计划任务页，创建跨时区 once 任务并暂停验证不偏移，随后清理
     await page.goto(`${world.bffOrigin}/ai-desk/schedules`, { waitUntil: 'networkidle' });
     await page.getByTestId('schedules-view').waitFor({ state: 'visible' });
-    const rowAfterReload = page.locator('.schedules-row', { hasText: '每日晨会提醒' });
-    await rowAfterReload.waitFor({ state: 'visible' });
-    await rowAfterReload.getByRole('button', { name: '删除' }).click();
-    await page.getByTestId('schedule-delete-confirm').click();
+
+    await page.getByTestId('schedules-create-btn').click();
+    await page.locator('#schedule-title-input').fill('纽约一次性提醒');
+    await page.locator('#schedule-trigger-type').selectOption('once');
+    await page.locator('#schedule-tz-input').fill('America/New_York');
+    await page.locator('#schedule-at-input').fill('2026-12-27T09:30');
+    await page.locator('#schedule-prompt-input').fill('提醒检查美东日程');
+    await page.getByTestId('schedule-form-submit').click();
+
+    const onceRow = page.locator('.schedules-row', { hasText: '纽约一次性提醒' });
+    await onceRow.waitFor({ state: 'visible' });
+    assert.match((await onceRow.textContent()) || '', /2026-12-27 09:30/);
+    await onceRow.getByRole('button', { name: '暂停' }).click();
+    await onceRow.locator('.schedule-status-badge--paused').waitFor({ state: 'visible' });
+    assert.match(
+      (await onceRow.textContent()) || '',
+      /2026-12-27 09:30/,
+      '非激活状态 once 任务仍应按任务 tz 准确展示时间而非浏览器本地时区',
+    );
+
+    // 从直达的 /ai-desk/schedules 返回对话流后，滚动与输入框仍正常工作
+    await page.getByTestId('schedules-back-btn').click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    await page.locator('#assistant-message-input').waitFor({ state: 'visible' });
+
+    // 返回计划任务页删除两条任务
+    await page.getByTestId('assistant-schedules-btn').click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/schedules');
+    for (const title of ['每日晨会提醒', '纽约一次性提醒']) {
+      const targetRow = page.locator('.schedules-row', { hasText: title });
+      await targetRow.waitFor({ state: 'visible' });
+      await targetRow.getByRole('button', { name: '删除' }).click();
+      await page.getByTestId('schedule-delete-confirm').click();
+    }
     await page.locator('.schedules-empty').waitFor({ state: 'visible' });
 
     assert.deepEqual(externalRequests, []);

@@ -4,6 +4,7 @@ import {
   MAX_SCHEDULE_INTERVAL_MINUTES,
   MAX_SCHEDULE_PROMPT_CHARS,
   MAX_SCHEDULE_TITLE_CHARS,
+  computeNextScheduleRunAt,
   getAssistantRouteLabel,
   parseCronExpression,
 } from '@visuhive/assistant';
@@ -147,9 +148,12 @@ function buildDefaultOnceInput(tz: string): string {
 function formatTriggerSummary(item: AssistantScheduleItem): { rule: string; next: string } {
   const tz = item.tz || DEFAULT_SCHEDULE_TZ;
   if (item.triggerType === 'once') {
-    const targetIso = item.nextRunAt || item.at;
+    const resolvedIso =
+      item.nextRunAt
+      || (item.at ? computeNextScheduleRunAt({ triggerType: 'once', at: item.at, tz }) : null);
+    const displayTime = resolvedIso ? formatDateTimeInTz(resolvedIso, tz) : (item.at || '—');
     return {
-      rule: `一次性 · ${formatDateTimeInTz(targetIso, tz)}`,
+      rule: `一次性 · ${displayTime}`,
       next: item.status === 'active' && item.nextRunAt
         ? `下次 ${formatDateTimeInTz(item.nextRunAt, tz)}`
         : (item.status === 'done' ? '已执行完毕' : '未计划'),

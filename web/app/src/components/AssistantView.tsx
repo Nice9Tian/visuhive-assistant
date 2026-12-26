@@ -723,15 +723,17 @@ export function AssistantView({
 
   // 流式输出与状态更新时仅在内部容器贴底（用户手动向上滚动查看历史时不强行打断）
   useEffect(() => {
+    if (subView !== 'chat') return;
     if (!autoScrollRef.current) {
       syncTimelineTopState();
       return;
     }
     scrollTimelineToBottom();
-  }, [messages, loading, isGenerating, compactStatusText, loadError, actionError, scrollTimelineToBottom, syncTimelineTopState]);
+  }, [subView, messages, loading, isGenerating, compactStatusText, loadError, actionError, scrollTimelineToBottom, syncTimelineTopState]);
 
   // 监听时间线容器与内容区尺寸变化（停止栏显隐、输入框多行增高、顶栏授权卡、KaTeX/代码块撑高）
   useEffect(() => {
+    if (subView !== 'chat') return;
     if (typeof ResizeObserver === 'undefined') return;
     const timelineEl = timelineRef.current;
     const innerEl = timelineInnerRef.current;
@@ -767,7 +769,7 @@ export function AssistantView({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [scrollTimelineToBottom, syncTimelineTopState]);
+  }, [subView, scrollTimelineToBottom, syncTimelineTopState]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineRef.current;
@@ -829,8 +831,9 @@ export function AssistantView({
   }, []);
 
   useEffect(() => {
+    if (subView !== 'chat') return;
     syncTextareaHeight();
-  }, [inputText, syncTextareaHeight]);
+  }, [subView, inputText, syncTextareaHeight]);
 
   const handleRouteChange = useCallback(
     async (nextRoute: string) => {
