@@ -912,12 +912,17 @@ button {
 /* ---------------- Markdown + KaTeX Viewer ---------------- */
 
 .markdown-card {
+  min-width: 0;
+  max-width: 100%;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   box-shadow: var(--shadow-card);
   padding: 18px 16px;
   overflow-wrap: break-word;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 @media (min-width: 720px) {
@@ -1055,10 +1060,8 @@ button {
 }
 
 .markdown-body .md-math {
-  display: inline-block;
-  max-width: 100%;
-  overflow-x: auto;
-  vertical-align: middle;
+  display: inline;
+  overflow: visible;
 }
 
 /* ---------------- Plain-Text Editor ---------------- */
@@ -2934,14 +2937,15 @@ button {
 
 .assistant-bubble__markdown {
   min-width: 0;
-  overflow-x: auto;
+  overflow: visible;
 }
 
 .assistant-bubble__markdown .markdown-card {
   border: none;
   box-shadow: none;
   background: transparent;
-  padding: 0;
+  padding: 8px 0;
+  margin: -8px 0;
   border-radius: 0;
 }
 
