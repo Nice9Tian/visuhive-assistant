@@ -640,3 +640,248 @@ test('Assistant 多租户严格隔离：A/B 账号的轮询等待器、SSE 流�
     await world.close();
   }
 });
+
+test('Assistant 消息分页：state/stream 默认分页、GET /messages 逐页上翻、边界 limit、未知 before 与 Runner 全量上下文', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  let sseDefault;
+  let sseCustom;
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const writeHdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, boot.json.csrfToken);
+
+    // 1. 未登录访问 GET /messages -> 401；不支持的方法 -> 405 + Allow: GET, POST
+    const unauthMsgs = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages');
+    assert.equal(unauthMsgs.status, 401);
+    assert.equal(unauthMsgs.json.code, 'not-logged-in');
+
+    const badMethod = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'DELETE',
+      headers: { cookie },
+    });
+    assert.equal(badMethod.status, 405);
+    assert.equal(badMethod.headers.get('allow'), 'GET, POST');
+
+    // 2. 预置 50 条历史消息（25 轮）
+    const seededMessages = [];
+    const baseTs = Date.now() - 60 * 60_000;
+    for (let i = 1; i <= 25; i += 1) {
+      const runId = `run_page_${i}`;
+      const userTs = new Date(baseTs + i * 20_000).toISOString();
+      const asstTs = new Date(baseTs + i * 20_000 + 5_000).toISOString();
+      seededMessages.push({
+        id: `msg_u_${String(i).padStart(2, '0')}`,
+        runId,
+        role: 'user',
+        content: `历史提问 #${i}`,
+        route: DEFAULT_ASSISTANT_ROUTE,
+        createdAt: userTs,
+      });
+      seededMessages.push({
+        id: `msg_a_${String(i).padStart(2, '0')}`,
+        runId,
+        role: 'assistant',
+        content: `历史回复 #${i}`,
+        route: DEFAULT_ASSISTANT_ROUTE,
+        routeLabel: 'DeepSeek V4 Flash (OpenCode)',
+        status: 'done',
+        statusDetail: '',
+        error: null,
+        usage: null,
+        createdAt: asstTs,
+        completedAt: asstTs,
+      });
+    }
+    world.vault.seed(ASSISTANT_SESSION_KEY, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      selectedRoute: DEFAULT_ASSISTANT_ROUTE,
+      compactSummary: '',
+      compactCursor: 0,
+      cliSessions: {},
+      messages: seededMessages,
+    });
+
+    // 3. GET /state 默认仅返回最新 20 条（时间正序）与分页元数据
+    const defaultState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', {
+      headers: { cookie },
+    });
+    assert.equal(defaultState.status, 200);
+    assert.equal(defaultState.json.session.messages.length, 20);
+    assert.equal(defaultState.json.session.messages[0].id, 'msg_u_16');
+    assert.equal(defaultState.json.session.messages[19].id, 'msg_a_25');
+    assert.deepEqual(defaultState.json.messagesPage, {
+      hasMore: true,
+      total: 50,
+      oldestMessageId: 'msg_u_16',
+      limit: 20,
+    });
+    assert.equal(defaultState.json.hasMoreMessages, true);
+    assert.equal(defaultState.json.totalMessages, 50);
+    assert.equal(defaultState.json.oldestMessageId, 'msg_u_16');
+
+    // 4. GET /state 边界 limit 参数校验与夹紧（1..100，非数字回退默认 20）
+    const limitZero = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state?limit=0', {
+      headers: { cookie },
+    });
+    assert.equal(limitZero.json.session.messages.length, 1);
+    assert.equal(limitZero.json.messagesPage.limit, 1);
+    assert.equal(limitZero.json.messagesPage.hasMore, true);
+
+    const limitNeg = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state?limit=-15', {
+      headers: { cookie },
+    });
+    assert.equal(limitNeg.json.session.messages.length, 1);
+    assert.equal(limitNeg.json.messagesPage.limit, 1);
+
+    const limitOverMax = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state?limit=500', {
+      headers: { cookie },
+    });
+    assert.equal(limitOverMax.json.session.messages.length, 50);
+    assert.equal(limitOverMax.json.messagesPage.limit, 100);
+    assert.equal(limitOverMax.json.messagesPage.hasMore, false);
+
+    const limitBad = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state?limit=notanumber', {
+      headers: { cookie },
+    });
+    assert.equal(limitBad.json.session.messages.length, 20);
+    assert.equal(limitBad.json.messagesPage.limit, 20);
+
+    // 5. SSE /stream init 事件默认分页与自定义 limit
+    sseDefault = await openSseStream(world.bffOrigin, world.sessionToken);
+    const initDefault = await sseDefault.waitForEvent((e) => e.event === 'init');
+    assert.equal(initDefault.data.session.messages.length, 20);
+    assert.equal(initDefault.data.session.messages[0].id, 'msg_u_16');
+    assert.deepEqual(initDefault.data.messagesPage, {
+      hasMore: true,
+      total: 50,
+      oldestMessageId: 'msg_u_16',
+      limit: 20,
+    });
+
+    const acCustom = new AbortController();
+    const resCustom = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/stream?limit=6`, {
+      headers: { cookie, accept: 'text/event-stream' },
+      signal: acCustom.signal,
+    });
+    assert.equal(resCustom.status, 200);
+    const reader = resCustom.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    while (!sseBuf.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+    }
+    acCustom.abort();
+    const dataLine = sseBuf.split('\n').find((l) => l.startsWith('data:'));
+    const initCustom = JSON.parse(dataLine.slice(5).trim());
+    assert.equal(initCustom.session.messages.length, 6);
+    assert.equal(initCustom.session.messages[0].id, 'msg_u_23');
+    assert.equal(initCustom.messagesPage.limit, 6);
+    assert.equal(initCustom.messagesPage.hasMore, true);
+    sseCustom = { close: async () => {} };
+
+    // 6. GET /messages 不传 before 返回最新一页；传 before 逐页向上翻页直到最早一条
+    const latestPage = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      headers: { cookie },
+    });
+    assert.equal(latestPage.status, 200);
+    assert.equal(latestPage.json.ok, true);
+    assert.equal(latestPage.json.messages.length, 20);
+    assert.equal(latestPage.json.messages[0].id, 'msg_u_16');
+    assert.equal(latestPage.json.messages[19].id, 'msg_a_25');
+    assert.equal(latestPage.json.hasMore, true);
+    assert.equal(latestPage.json.total, 50);
+    assert.equal(latestPage.json.oldestMessageId, 'msg_u_16');
+
+    const prevPage1 = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/assistant/messages?before=${encodeURIComponent(latestPage.json.oldestMessageId)}&limit=20`,
+      { headers: { cookie } },
+    );
+    assert.equal(prevPage1.status, 200);
+    assert.equal(prevPage1.json.messages.length, 20);
+    assert.equal(prevPage1.json.messages[0].id, 'msg_u_06');
+    assert.equal(prevPage1.json.messages[19].id, 'msg_a_15');
+    assert.equal(prevPage1.json.hasMore, true);
+    assert.equal(prevPage1.json.total, 50);
+    assert.equal(prevPage1.json.oldestMessageId, 'msg_u_06');
+
+    const prevPage2 = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/assistant/messages?before=${encodeURIComponent(prevPage1.json.oldestMessageId)}&limit=20`,
+      { headers: { cookie } },
+    );
+    assert.equal(prevPage2.status, 200);
+    assert.equal(prevPage2.json.messages.length, 10);
+    assert.equal(prevPage2.json.messages[0].id, 'msg_u_01');
+    assert.equal(prevPage2.json.messages[9].id, 'msg_a_05');
+    assert.equal(prevPage2.json.hasMore, false);
+    assert.equal(prevPage2.json.total, 50);
+    assert.equal(prevPage2.json.oldestMessageId, 'msg_u_01');
+
+    // 再继续向 msg_u_01 之前翻页 -> 返回空数组，hasMore: false
+    const beforeFirst = await apiJson(
+      world.bffOrigin,
+      '/api/ai-desk/assistant/messages?before=msg_u_01&limit=20',
+      { headers: { cookie } },
+    );
+    assert.equal(beforeFirst.status, 200);
+    assert.deepEqual(beforeFirst.json.messages, []);
+    assert.equal(beforeFirst.json.hasMore, false);
+    assert.equal(beforeFirst.json.oldestMessageId, null);
+
+    // 7. 未知 before 游标（如历史已被裁剪）-> 200 空数组，不报 500
+    const unknownBefore = await apiJson(
+      world.bffOrigin,
+      '/api/ai-desk/assistant/messages?before=msg_nonexistent_cursor&limit=20',
+      { headers: { cookie } },
+    );
+    assert.equal(unknownBefore.status, 200);
+    assert.deepEqual(unknownBefore.json.messages, []);
+    assert.equal(unknownBefore.json.hasMore, false);
+    assert.equal(unknownBefore.json.total, 50);
+    assert.equal(unknownBefore.json.oldestMessageId, null);
+
+    // 8. 绝对不影响 /runner/poll 给 Runner 下发完整历史上下文，同时 GET /messages 叠加实时流式增量
+    const postRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+      method: 'POST',
+      headers: writeHdrs,
+      body: JSON.stringify({ content: '第 26 轮新问题' }),
+    });
+    assert.equal(postRes.status, 201);
+    const runId = postRes.json.runId;
+
+    const pollRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(pollRes.status, 200);
+    assert.equal(pollRes.json.job.runId, runId);
+    assert.equal(
+      pollRes.json.job.session.messages.length,
+      52,
+      'Runner poll 必须拿到完整的全部 52 条会话历史，不得被分页截断',
+    );
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/event', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId, type: 'delta', text: '正在流式输出的增量内容' }),
+    });
+
+    const latestWithLive = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages?limit=2', {
+      headers: { cookie },
+    });
+    assert.equal(latestWithLive.status, 200);
+    assert.equal(latestWithLive.json.messages.length, 2);
+    assert.equal(latestWithLive.json.messages[1].status, 'running');
+    assert.equal(latestWithLive.json.messages[1].content, '正在流式输出的增量内容');
+  } finally {
+    await sseDefault?.close();
+    await sseCustom?.close();
+    await world.close();
+  }
+});
