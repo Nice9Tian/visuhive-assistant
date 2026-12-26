@@ -4,6 +4,9 @@ import type {
   AssistantMessageStatus,
   AssistantRouteInfo,
   AssistantRunnerStatus,
+  AssistantScheduleItem,
+  AssistantScheduleStatus,
+  AssistantScheduleTriggerType,
   AssistantSessionDoc,
   BlobUsageInfo,
   FileManifestItem,
@@ -21,6 +24,9 @@ export type {
   AssistantMessageStatus,
   AssistantRouteInfo,
   AssistantRunnerStatus,
+  AssistantScheduleItem,
+  AssistantScheduleStatus,
+  AssistantScheduleTriggerType,
   AssistantSessionDoc,
   BlobUsageInfo,
   FileManifestItem,
@@ -172,9 +178,42 @@ export interface AssistantStateResponse {
   totalMessages?: number;
   oldestMessageId?: string | null;
   board: AssistantBoardDoc;
+  schedules?: AssistantScheduleItem[];
+  schedulesUpdatedAt?: string;
   routes: AssistantRouteInfo[];
   runner: AssistantRunnerStatus;
 }
+
+export interface AssistantSchedulesResponse {
+  ok: true;
+  schedules: AssistantScheduleItem[];
+  updatedAt: string;
+}
+
+export interface MutateAssistantScheduleResponse {
+  ok: true;
+  schedule: AssistantScheduleItem;
+  schedules: AssistantScheduleItem[];
+  updatedAt: string;
+}
+
+export interface DeleteAssistantScheduleResponse {
+  ok: true;
+  deleted: true;
+  id: string;
+  schedules: AssistantScheduleItem[];
+  updatedAt: string;
+}
+
+export interface RunAssistantScheduleResponse {
+  ok: true;
+  runId: string;
+  userMessage: AssistantMessage;
+  assistantMessage: AssistantMessage;
+  schedule: AssistantScheduleItem;
+}
+
+export type AssistantSubView = 'chat' | 'schedules';
 
 export interface AssistantMessagesResponse {
   ok: true;

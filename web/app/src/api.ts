@@ -1,11 +1,15 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
 import type {
   AssistantMessagesResponse,
+  AssistantScheduleStatus,
+  AssistantScheduleTriggerType,
+  AssistantSchedulesResponse,
   AssistantStateResponse,
   BootstrapResponse,
   CancelAssistantResponse,
   CompactAssistantResponse,
   CreateGroupResponse,
+  DeleteAssistantScheduleResponse,
   DeleteFileResponse,
   DeleteItemResponse,
   DeleteMemoryResponse,
@@ -17,11 +21,13 @@ import type {
   ManifestResponse,
   MemoriesResponse,
   MemoryDetailResponse,
+  MutateAssistantScheduleResponse,
   PatchFileResponse,
   PatchItemMetaResponse,
   PostAssistantMessageResponse,
   PutAssistantBoardResponse,
   RestoreItemResponse,
+  RunAssistantScheduleResponse,
   SecretAccessActionResponse,
   SecretAccessResponse,
   SelectAssistantRouteResponse,
@@ -411,6 +417,108 @@ export function saveAssistantBoard(params: {
     },
     body: JSON.stringify({ content: params.content }),
   });
+}
+
+export function fetchAssistantSchedules(): Promise<AssistantSchedulesResponse> {
+  return requestJson<AssistantSchedulesResponse>('/api/ai-desk/assistant/schedules');
+}
+
+export function createAssistantSchedule(params: {
+  title: string;
+  triggerType: AssistantScheduleTriggerType;
+  at?: string | null;
+  cron?: string | null;
+  intervalMinutes?: number | null;
+  tz?: string;
+  prompt: string;
+  route?: string | null;
+  csrfToken: string;
+}): Promise<MutateAssistantScheduleResponse> {
+  return requestJson<MutateAssistantScheduleResponse>('/api/ai-desk/assistant/schedules', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      title: params.title,
+      triggerType: params.triggerType,
+      at: params.at ?? null,
+      cron: params.cron ?? null,
+      intervalMinutes: params.intervalMinutes ?? null,
+      tz: params.tz,
+      prompt: params.prompt,
+      route: params.route ?? null,
+    }),
+  });
+}
+
+export function updateAssistantSchedule(
+  id: string,
+  params: {
+    title?: string;
+    triggerType?: AssistantScheduleTriggerType;
+    at?: string | null;
+    cron?: string | null;
+    intervalMinutes?: number | null;
+    tz?: string;
+    prompt?: string;
+    route?: string | null;
+    status?: AssistantScheduleStatus;
+    csrfToken: string;
+  },
+): Promise<MutateAssistantScheduleResponse> {
+  const body: Record<string, unknown> = {};
+  if (params.title !== undefined) body.title = params.title;
+  if (params.triggerType !== undefined) body.triggerType = params.triggerType;
+  if (params.at !== undefined) body.at = params.at;
+  if (params.cron !== undefined) body.cron = params.cron;
+  if (params.intervalMinutes !== undefined) body.intervalMinutes = params.intervalMinutes;
+  if (params.tz !== undefined) body.tz = params.tz;
+  if (params.prompt !== undefined) body.prompt = params.prompt;
+  if (params.route !== undefined) body.route = params.route;
+  if (params.status !== undefined) body.status = params.status;
+  return requestJson<MutateAssistantScheduleResponse>(
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': params.csrfToken,
+      },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deleteAssistantSchedule(
+  id: string,
+  params: { csrfToken: string },
+): Promise<DeleteAssistantScheduleResponse> {
+  return requestJson<DeleteAssistantScheduleResponse>(
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        'x-csrf-token': params.csrfToken,
+      },
+    },
+  );
+}
+
+export function runAssistantScheduleNow(
+  id: string,
+  params: { csrfToken: string },
+): Promise<RunAssistantScheduleResponse> {
+  return requestJson<RunAssistantScheduleResponse>(
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}/run`,
+    {
+      method: 'POST',
+      headers: {
+        'x-csrf-token': params.csrfToken,
+      },
+    },
+  );
 }
 
 export function buildFileContentUrl(

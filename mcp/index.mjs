@@ -20,16 +20,23 @@ import {
   visuhiveMemoryWriteTool,
   visuhiveMemoryDeleteTool,
 } from './memory-tools.mjs';
+import {
+  visuhiveScheduleListTool,
+  visuhiveScheduleCreateTool,
+  visuhiveScheduleUpdateTool,
+  visuhiveScheduleDeleteTool,
+} from './schedule-tools.mjs';
 
 export const ASSISTANT_INSTRUCTIONS =
-  '这是用户自己的记事本 / 笔记、加密文件与独立 AI 长期记忆空间（VisuHive AI Desk）。'
+  '这是用户自己的记事本 / 笔记、加密文件、独立 AI 长期记忆空间与计划任务表（VisuHive AI Desk）。'
   + '用户说「我的记事本」「我的笔记」「我记的」时指普通记事本：先用 visuhive_notebook_list 查看清单拿到 id，再用 visuhive_notebook_read 阅读；'
   + '查看修改历史或对比差异用 visuhive_notebook_history 与 visuhive_notebook_diff（支持跨超过 50 版的早期历史无损还原）；'
   + '所有记事本修改（含回滚 item_rollback，支持可选 summary 变更摘要）统一打包在一次 visuhive_batch_write 调用的 operations 数组中提交（服务端先全量校验、后统一落盘），标了只读的条目不能改。'
   + '用户说「记住」「写到记忆里」「查一下你记得的」「长期记忆」时，必须使用独立的 visuhive_memory_* 工具（visuhive_memory_list / visuhive_memory_read / visuhive_memory_write / visuhive_memory_delete），不要将 AI 长期记忆混写入普通记事本（visuhive_notebook_*）。'
   + '新会话需要加载用户长期记忆时，可直接调用无参的 visuhive_memory_read({}) 一次性读取全部置顶核心记忆与其余记忆索引。'
+  + '凡涉及提醒、闹钟、定时任务、周期任务，必须使用 visuhive_schedule_create / visuhive_schedule_list / visuhive_schedule_update / visuhive_schedule_delete，严禁使用 CLI 自带的本地定时或自动化工具；创建或修改计划任务后请附上 https://visuhive.com/ai-desk/schedules 链接方便用户在网页端查看或管理。'
   + '大文件（PPT、PDF、图片、压缩包等）可用 visuhive_file_list 查看清单与空间配额、用 visuhive_file_delete 删除（本机 CLI 桥还提供 visuhive_file_upload / visuhive_file_download / visuhive_notebook_export）。'
-  + '记事本、文件与记忆工具返回结果中均带有在线查看链接（https://visuhive.com/ai-desk/item/<id>、https://visuhive.com/ai-desk/file/<id>、https://visuhive.com/ai-desk/memory/<id>），在回复用户时可附上对应链接方便用户点击查看或管理。';
+  + '记事本、文件、记忆与计划任务工具返回结果中均带有在线查看链接（https://visuhive.com/ai-desk/item/<id>、https://visuhive.com/ai-desk/file/<id>、https://visuhive.com/ai-desk/memory/<id>、https://visuhive.com/ai-desk/schedules），在回复用户时可附上对应链接方便用户点击查看或管理。';
 
 export function createAssistantPlugin(options = {}) {
   const vaultOrigin =
@@ -73,6 +80,10 @@ export function createAssistantPlugin(options = {}) {
       visuhiveMemoryReadTool,
       visuhiveMemoryWriteTool,
       visuhiveMemoryDeleteTool,
+      visuhiveScheduleListTool,
+      visuhiveScheduleCreateTool,
+      visuhiveScheduleUpdateTool,
+      visuhiveScheduleDeleteTool,
     ],
     batchHandlers: [notebookBatchHandler],
   };
@@ -146,6 +157,28 @@ export {
   visuhiveMemoryWriteTool,
   visuhiveMemoryDeleteTool,
 } from './memory-tools.mjs';
+export {
+  ASSISTANT_SCHEDULES_KEY,
+  MAX_ASSISTANT_SCHEDULES,
+  SCHEDULE_ID_RE,
+  DEFAULT_SCHEDULE_TZ,
+  MAX_SCHEDULE_TITLE_CHARS,
+  MAX_SCHEDULE_PROMPT_CHARS,
+  MAX_SCHEDULE_LAST_RESULT_CHARS,
+  MAX_SCHEDULE_INTERVAL_MINUTES,
+  SCHEDULE_TRIGGER_TYPES,
+  SCHEDULE_STATUSES,
+  schedulesUrl,
+  isValidScheduleId,
+  isValidIanaTimeZone,
+  parseCronExpression,
+  computeNextScheduleRunAt,
+  normalizeAssistantScheduleDoc,
+  visuhiveScheduleListTool,
+  visuhiveScheduleCreateTool,
+  visuhiveScheduleUpdateTool,
+  visuhiveScheduleDeleteTool,
+} from './schedule-tools.mjs';
 export {
   SECRET_ACCESS_KEY,
   SECRET_ACCESS_FORMAT,

@@ -6,6 +6,7 @@ import {
   buildAiDeskFilePath,
   buildAiDeskItemPath,
   buildAiDeskMemoryPath,
+  buildAiDeskSchedulesPath,
   itemPayloadToPlainText,
   normalizeMemoryCategory,
   normalizeMemoryTags,
@@ -43,6 +44,7 @@ import { SecretAccessBar } from './components/SecretAccessBar.tsx';
 import type {
   AccountInfo,
   ActiveTab,
+  AssistantSubView,
   BlobUsageInfo,
   FileManifestItem,
   ListSection,
@@ -58,6 +60,7 @@ import type {
 const LIST_CANONICAL_PATH = `${DEFAULT_AIDESK_BASE_PATH}/`;
 const MEMORY_LIST_CANONICAL_PATH = buildAiDeskMemoryPath();
 const ASSISTANT_CANONICAL_PATH = buildAiDeskAssistantPath();
+const SCHEDULES_CANONICAL_PATH = buildAiDeskSchedulesPath();
 
 const EMPTY_MEMORY_DRAFT: MemoryDraft = {
   title: '',
@@ -110,10 +113,13 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     const v = initialRouteRef.current.view;
-    if (v === 'assistant') return 'assistant';
+    if (v === 'assistant' || v === 'schedules') return 'assistant';
     if (v === 'list') return 'list';
     return 'view';
   });
+  const [assistantSubView, setAssistantSubView] = useState<AssistantSubView>(() =>
+    initialRouteRef.current.view === 'schedules' ? 'schedules' : 'chat',
+  );
   const [listSection, setListSection] = useState<ListSection>(() => {
     const r = initialRouteRef.current;
     if (r.view === 'file') return 'files';
@@ -486,8 +492,12 @@ export function App() {
       const route = parseAiDeskRoute(window.location.pathname, window.location.search);
       resetEditState();
       setFileActionError(null);
-      if (route.view === 'assistant') {
+      if (route.view === 'schedules') {
         setActiveTab('assistant');
+        setAssistantSubView('schedules');
+      } else if (route.view === 'assistant') {
+        setActiveTab('assistant');
+        setAssistantSubView('chat');
       } else if (route.view === 'memory' && route.memoryId) {
         setSelectedMemoryId(route.memoryId);
         setListSection('memory');
@@ -645,10 +655,24 @@ export function App() {
     guardUnsavedLeave(() => navigateToList('memory'));
   }, [guardUnsavedLeave, navigateToList]);
 
+  const handleChangeAssistantSubView = useCallback((next: AssistantSubView) => {
+    setAssistantSubView(next);
+    const targetPath = next === 'schedules' ? SCHEDULES_CANONICAL_PATH : ASSISTANT_CANONICAL_PATH;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+  }, []);
+
   const handleSelectTab = useCallback((tab: ActiveTab) => {
-    if (tab === activeTab) return;
+    if (tab === activeTab) {
+      if (tab === 'assistant' && assistantSubView === 'schedules') {
+        handleChangeAssistantSubView('chat');
+      }
+      return;
+    }
     if (tab === 'assistant') {
       guardUnsavedLeave(() => {
+        setAssistantSubView('chat');
         if (window.location.pathname !== ASSISTANT_CANONICAL_PATH) {
           window.history.pushState(null, '', ASSISTANT_CANONICAL_PATH);
         }
@@ -689,9 +713,11 @@ export function App() {
     setActiveTab('view');
   }, [
     activeTab,
+    assistantSubView,
     filesLoaded,
     filesLoading,
     guardUnsavedLeave,
+    handleChangeAssistantSubView,
     loadFilesList,
     loadItemById,
     loadMemoryById,
@@ -1108,6 +1134,8 @@ export function App() {
             account={account}
             csrfToken={csrfToken}
             statusMessage={statusMessage}
+            subView={assistantSubView}
+            onChangeSubView={handleChangeAssistantSubView}
             onFlashStatus={flashStatus}
           />
         ) : activeTab === 'list' ? (
