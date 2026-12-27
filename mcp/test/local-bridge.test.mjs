@@ -519,6 +519,7 @@ test('local-bridge 端到端集成：大文件（>4 MiB）分块上传/重试/�
     for (const expectedName of [
       'visuhive_notebook_list',
       'visuhive_file_list',
+      'visuhive_file_update',
       'visuhive_file_delete',
       'visuhive_file_upload',
       'visuhive_file_download',

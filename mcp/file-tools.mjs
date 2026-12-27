@@ -1,4 +1,4 @@
-// 个人端在线 MCP 文件工具（visuhive_file_list / visuhive_file_delete）。
+// 个人端在线 MCP 文件工具（visuhive_file_list / visuhive_file_update / visuhive_file_delete）。
 // 与记事本工具一致，仅在账号鉴权模式（hasNotebookAuth）下激活；纯静态 Token 模式自动隐藏。
 import { AuthError, ToolError, UpstreamError, defineTool } from 'visuhive-mcp';
 import { MAX_ACCOUNT_BLOB_BYTES, MAX_FILE_BYTES } from './blob-crypto.mjs';
@@ -6,6 +6,15 @@ import { DEFAULT_AIDESK_PUBLIC_BASE, hasNotebookAuth } from './notebook-tools.mj
 import { Conflict, Unreadable, VaultError } from './vault.mjs';
 
 export const FILES_MANIFEST_KEY = 'files.json';
+export const MAX_BATCH_FILE_UPDATES = 500;
+
+const MAX_FILE_TITLE_CHARS = 200;
+const MAX_FILE_GROUP_CHARS = 80;
+const MAX_FILE_SUMMARY_CHARS = 1000;
+const MAX_UPDATE_CAS_ATTEMPTS = 3;
+const MAX_FULL_REPORT_ITEMS = 20;
+const LARGE_REPORT_SAMPLE_ITEMS = 10;
+const ALLOWED_UPDATE_KEYS = new Set(['id', 'title', 'group', 'summary']);
 
 const VALID_BACKENDS = new Set(['visuhive', 'neco-linux', 'google-drive']);
 const NECO_DRIVE_SOURCE_REF_RE = /^[0-9a-f]{2}\/[0-9a-f]{64}$/;
@@ -188,13 +197,13 @@ function formatUsageLine(usage) {
   return `存储空间：已用 ${formatBytes(used)} / ${formatBytes(limit)}（${pct}%，共 ${count} 个密文块文件）`;
 }
 
-function findFileForDelete(files, ref, keyTier) {
+function findFileByRef(files, ref, keyTier, { secretForbiddenMessage }) {
   const want = String(ref ?? '').trim();
   if (!want) throw new ToolError('要给出文件 id（visuhive_file_list 返回的 id）或唯一标题。');
-  let hit = files.find((f) => f.id === want);
+  const hit = files.find((f) => f.id === want);
   if (hit) {
     if (hit.access === 'secret' && keyTier !== 'internal') {
-      throw new ToolError('外部 MCP 密钥无权删除保密文件。', { code: 'SECRET_FORBIDDEN' });
+      throw new ToolError(secretForbiddenMessage, { code: 'SECRET_FORBIDDEN' });
     }
     return hit;
   }
@@ -204,7 +213,7 @@ function findFileForDelete(files, ref, keyTier) {
     const byTitleNormal = byTitleAll.filter((f) => f.access !== 'secret');
     const hasSecretMatch = byTitleAll.some((f) => f.access === 'secret');
     if (byTitleNormal.length === 0 && hasSecretMatch) {
-      throw new ToolError('外部 MCP 密钥无权删除保密文件。', { code: 'SECRET_FORBIDDEN' });
+      throw new ToolError(secretForbiddenMessage, { code: 'SECRET_FORBIDDEN' });
     }
     if (byTitleNormal.length === 1) {
       return byTitleNormal[0];
@@ -225,6 +234,143 @@ function findFileForDelete(files, ref, keyTier) {
     }
   }
   throw new ToolError(`没有这个文件：${want}。请先用 visuhive_file_list 查看现有文件。`);
+}
+
+function findFileForDelete(files, ref, keyTier) {
+  return findFileByRef(files, ref, keyTier, {
+    secretForbiddenMessage: '外部 MCP 密钥无权删除保密文件。',
+  });
+}
+
+function findFileForUpdate(files, ref, keyTier) {
+  return findFileByRef(files, ref, keyTier, {
+    secretForbiddenMessage: '外部 MCP 密钥无权修改保密文件。',
+  });
+}
+
+function normalizeUpdateEntry(raw, label) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ToolError(`${label}必须是对象。`, { code: 'INVALID_ARGS' });
+  }
+  for (const key of Object.keys(raw)) {
+    if (raw[key] !== undefined && !ALLOWED_UPDATE_KEYS.has(key)) {
+      throw new ToolError(
+        `${label}包含不支持通过 MCP 修改的字段「${key}」（仅支持 title、group、summary；protected 与 access 仅限网页端修改）。`,
+        { code: 'INVALID_ARGS' },
+      );
+    }
+  }
+
+  const ref = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!ref) {
+    throw new ToolError(`${label}要给出文件 id（visuhive_file_list 返回的 id）或唯一标题。`, {
+      code: 'INVALID_ARGS',
+    });
+  }
+
+  const hasTitle = raw.title !== undefined;
+  const hasGroup = raw.group !== undefined;
+  const hasSummary = raw.summary !== undefined;
+  if (!hasTitle && !hasGroup && !hasSummary) {
+    throw new ToolError(`${label}至少需要提供 title、group、summary 中的一项。`, {
+      code: 'INVALID_ARGS',
+    });
+  }
+
+  let nextTitle;
+  if (hasTitle) {
+    if (typeof raw.title !== 'string' || !raw.title.trim()) {
+      throw new ToolError(`${label}文件标题不能为空。`, { code: 'INVALID_ARGS' });
+    }
+    nextTitle = raw.title.trim().slice(0, MAX_FILE_TITLE_CHARS);
+  }
+
+  let nextGroup;
+  if (hasGroup) {
+    if (typeof raw.group !== 'string') {
+      throw new ToolError(`${label}分组必须是字符串。`, { code: 'INVALID_ARGS' });
+    }
+    nextGroup = raw.group.trim().slice(0, MAX_FILE_GROUP_CHARS);
+  }
+
+  let nextSummary;
+  if (hasSummary) {
+    if (typeof raw.summary !== 'string') {
+      throw new ToolError(`${label}摘要必须是字符串。`, { code: 'INVALID_ARGS' });
+    }
+    nextSummary = raw.summary.trim().slice(0, MAX_FILE_SUMMARY_CHARS);
+  }
+
+  return {
+    ref,
+    hasTitle,
+    nextTitle,
+    hasGroup,
+    nextGroup,
+    hasSummary,
+    nextSummary,
+  };
+}
+
+function parseFileUpdateRequests(args) {
+  const obj = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const hasUpdates = obj.updates !== undefined;
+  const hasSingleId = obj.id !== undefined;
+  const hasSingleFields = obj.title !== undefined || obj.group !== undefined || obj.summary !== undefined;
+
+  if (hasUpdates && (hasSingleId || hasSingleFields)) {
+    throw new ToolError('不能同时提供 updates（批量模式）与单条模式参数（id/title/group/summary），请二选一。', {
+      code: 'INVALID_ARGS',
+    });
+  }
+  if (!hasUpdates && !hasSingleId) {
+    throw new ToolError('必须提供单条模式的 id 或批量模式的 updates 数组（二选一）。', {
+      code: 'INVALID_ARGS',
+    });
+  }
+
+  if (hasUpdates) {
+    for (const key of Object.keys(obj)) {
+      if (obj[key] !== undefined && key !== 'updates') {
+        throw new ToolError(
+          `不支持通过 MCP 修改的字段「${key}」（批量模式仅接受 updates 数组）。`,
+          { code: 'INVALID_ARGS' },
+        );
+      }
+    }
+    if (!Array.isArray(obj.updates) || obj.updates.length === 0) {
+      throw new ToolError('updates 必须是非空数组（1..500 项）。', { code: 'INVALID_ARGS' });
+    }
+    if (obj.updates.length > MAX_BATCH_FILE_UPDATES) {
+      throw new ToolError(`单次批量更新最多允许 ${MAX_BATCH_FILE_UPDATES} 项，当前收到 ${obj.updates.length} 项。`, {
+        code: 'INVALID_ARGS',
+      });
+    }
+    return obj.updates.map((item, idx) => normalizeUpdateEntry(item, `updates[${idx}]：`));
+  }
+
+  return [normalizeUpdateEntry(obj, '')];
+}
+
+function formatUpdateResultLine(item) {
+  return `- ${item.id}「${item.title}」（变更字段：${item.changedFields.join('、')}） ${item.url}`;
+}
+
+function formatUpdateSummary(results) {
+  const total = results.length;
+  if (total <= MAX_FULL_REPORT_ITEMS) {
+    const header = total === 1
+      ? '已更新 1 个文件的元数据：'
+      : `已原子更新 ${total} 个文件的元数据：`;
+    return [header, ...results.map(formatUpdateResultLine)].join('\n');
+  }
+  const omitted = total - LARGE_REPORT_SAMPLE_ITEMS;
+  const sample = results.slice(0, LARGE_REPORT_SAMPLE_ITEMS);
+  return [
+    `已原子更新 ${total} 个文件的元数据（仅展示前 ${LARGE_REPORT_SAMPLE_ITEMS} 条样例，其余 ${omitted} 条已省略）：`,
+    ...sample.map(formatUpdateResultLine),
+    `… 其余 ${omitted} 条更新已省略。`,
+  ].join('\n');
 }
 
 export const visuhiveFileListTool = defineTool({
@@ -379,6 +525,186 @@ export const visuhiveFileDeleteTool = defineTool({
 
       const usageSuffix = latestUsage ? `\n${formatUsageLine(latestUsage)}` : '';
       return `已删除文件「${removed.title}」（id=${removed.id}，文件名=${removed.fileName}，大小=${formatBytes(removed.size)}）。${usageSuffix}`;
+    });
+  },
+});
+
+export const visuhiveFileUpdateTool = defineTool({
+  name: 'visuhive_file_update',
+  title: 'VisuHive File Update',
+  description:
+    '更新 VisuHive 加密云盘中单个或批量（最多 500 条，原子提交）文件的元数据（title 标题、group 分组、summary 摘要）。'
+    + '传空字符串 "" 可清空 group 或 summary。'
+    + '已开启防修改保护（protected）的文件仅允许修改或清空 summary，禁止通过 MCP 修改 title 或 group；'
+    + 'protected、access 等敏感属性仅限 AI Desk 网页端修改。',
+  mode: 'write-additive',
+  annotations: {
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: {
+        type: 'string',
+        description: '单条模式：文件 id（visuhive_file_list 返回的 id）或唯一标题；与 updates 二选一',
+      },
+      title: {
+        type: 'string',
+        description: '单条模式可选：新标题（trim 后不能为空，上限 200 字符；受保护文件禁止修改）',
+      },
+      group: {
+        type: 'string',
+        description: '单条模式可选：新分组名（上限 80 字符；传 "" 表示清空分组；受保护文件禁止修改）',
+      },
+      summary: {
+        type: 'string',
+        description: '单条模式可选：新摘要（上限 1000 字符；传 "" 表示清空摘要；受保护文件允许修改或清空）',
+      },
+      updates: {
+        type: 'array',
+        minItems: 1,
+        maxItems: MAX_BATCH_FILE_UPDATES,
+        description: '批量模式：待更新条目数组（1..500 项，单次原子提交）；与单条模式 id 二选一',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: {
+              type: 'string',
+              description: '文件 id（visuhive_file_list 返回的 id）或唯一标题',
+            },
+            title: {
+              type: 'string',
+              description: '可选：新标题（trim 后不能为空，上限 200 字符；受保护文件禁止修改）',
+            },
+            group: {
+              type: 'string',
+              description: '可选：新分组名（上限 80 字符；传 "" 表示清空分组；受保护文件禁止修改）',
+            },
+            summary: {
+              type: 'string',
+              description: '可选：新摘要（上限 1000 字符；传 "" 表示清空摘要；受保护文件允许修改或清空）',
+            },
+          },
+          required: ['id'],
+        },
+      },
+    },
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const vault = requireVault(ctx);
+      const requests = parseFileUpdateRequests(args);
+      const keyTier = resolveKeyTier(ctx);
+
+      let appliedResults = null;
+      for (let attempt = 0; attempt < MAX_UPDATE_CAS_ATTEMPTS; attempt += 1) {
+        const snap = await vault.read(FILES_MANIFEST_KEY);
+        const rawPayload = snap.exists && snap.payload && typeof snap.payload === 'object'
+          ? structuredClone(snap.payload)
+          : { version: 1, files: [] };
+        const rawFiles = Array.isArray(rawPayload.files) ? rawPayload.files : [];
+        const normalizedFiles = normalizeFilesList(rawPayload);
+
+        const seenIds = new Set();
+        const plan = [];
+        for (const req of requests) {
+          const target = findFileForUpdate(normalizedFiles, req.ref, keyTier);
+          if (seenIds.has(target.id)) {
+            throw new ToolError(`批量更新中解析出重复的目标文件 id：${target.id}，请合并为单条更新。`, {
+              code: 'DUPLICATE_TARGET',
+            });
+          }
+          seenIds.add(target.id);
+
+          if (target.protected === true && (req.hasTitle || req.hasGroup)) {
+            throw new ToolError(
+              '该文件已开启防修改保护（protected），MCP 仅允许修改摘要（summary），禁止修改标题或分组。如需修改请先在 AI Desk 网页端操作。',
+              { code: 'FILE_PROTECTED' },
+            );
+          }
+
+          const rawIdx = rawFiles.findIndex(
+            (f) => f && typeof f === 'object' && String(f.id ?? '').trim() === target.id,
+          );
+          if (rawIdx < 0) {
+            throw new ToolError(`没有这个文件：${req.ref}。请先用 visuhive_file_list 查看现有文件。`);
+          }
+          plan.push({ req, target, rawIdx });
+        }
+
+        const nowMs = typeof ctx?.now === 'function' ? ctx.now() : Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const nextFiles = rawFiles.slice();
+        const results = [];
+
+        for (const { req, target, rawIdx } of plan) {
+          const cur = { ...nextFiles[rawIdx] };
+          const changedFields = [];
+          if (req.hasTitle) {
+            cur.title = req.nextTitle;
+            changedFields.push('title');
+          }
+          if (req.hasGroup) {
+            if (req.nextGroup) {
+              cur.group = req.nextGroup;
+              changedFields.push('group');
+            } else {
+              delete cur.group;
+              changedFields.push('group(已清空)');
+            }
+          }
+          if (req.hasSummary) {
+            if (req.nextSummary) {
+              cur.summary = req.nextSummary;
+              changedFields.push('summary');
+            } else {
+              delete cur.summary;
+              changedFields.push('summary(已清空)');
+            }
+          }
+          const curRevRaw = Number(cur.rev);
+          const curRev = Number.isSafeInteger(curRevRaw) && curRevRaw >= 1 ? curRevRaw : 1;
+          cur.rev = curRev + 1;
+          cur.updatedAt = nowIso;
+          nextFiles[rawIdx] = cur;
+
+          results.push({
+            id: target.id,
+            title: typeof cur.title === 'string' && cur.title.trim() ? cur.title.trim() : target.title,
+            changedFields,
+            url: fileUrl(target.id, ctx?.aideskPublicBase),
+          });
+        }
+
+        const updatedManifest = {
+          ...rawPayload,
+          version: rawPayload.version ?? 1,
+          updatedAt: nowIso,
+          files: nextFiles,
+        };
+
+        try {
+          await vault.write(FILES_MANIFEST_KEY, snap.version, updatedManifest);
+          appliedResults = results;
+          break;
+        } catch (err) {
+          if (err instanceof Conflict && attempt < MAX_UPDATE_CAS_ATTEMPTS - 1) {
+            continue;
+          }
+          if (err instanceof Conflict) {
+            throw new ToolError('文件清单 files.json 并发写入冲突过多，请稍后重试。', {
+              code: 'MANIFEST_CONFLICT',
+            });
+          }
+          throw err;
+        }
+      }
+
+      return formatUpdateSummary(appliedResults);
     });
   },
 });
