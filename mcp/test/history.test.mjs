@@ -10,10 +10,17 @@ import {
   CHECKPOINT_INTERVAL,
   HISTORY_FORMAT,
   appendCommitToLedger,
+  computeDocDiff,
+  computeTableDiff,
   createEmptyLedger,
+  extractDocChangeSpans,
+  extractTableChangeSpans,
   historyKey,
   reconstructVersion,
   seal,
+  summarizeChangeLocation,
+  summarizeDiffLocation,
+  summarizeNewPayloadLocation,
   unseal,
 } from '../index.mjs';
 import { startWorld, seedSample } from './fakes.mjs';
@@ -508,5 +515,366 @@ print(json.dumps(out, ensure_ascii=False))
       pyRes.pyTblExpected[String(v)],
       `Python -> Node 表格 v${v} 必须完全一致`,
     );
+  }
+});
+
+test('精确改动行号与行范围纯函数（文档新建/局部修改/纯删除/多处溢出 + 表格行列单元格）', () => {
+  // 1. 新建文档 v1
+  assert.deepEqual(summarizeNewPayloadLocation('doc', { text: '' }), {
+    location: '空文档（新建）',
+    statsText: '+0 / -0 行',
+    spans: [],
+  });
+  assert.equal(summarizeNewPayloadLocation('doc', { text: '只有一行' }).location, '第 1 行（新建）');
+  assert.equal(summarizeNewPayloadLocation('doc', { text: '只有一行' }).statsText, '+1 / -0 行');
+  const lines120 = Array.from({ length: 120 }, (_, i) => `L${i + 1}`);
+  const new120 = summarizeNewPayloadLocation('doc', { text: lines120.join('\n') });
+  assert.equal(new120.location, '第 1~120 行（新建）');
+  assert.equal(new120.statsText, '+120 / -0 行');
+
+  // 2. 修改 100~106 行，即使 Unified Diff contextLines=3，行号仍严格为 第 100~106 行
+  const edited120 = [...lines120];
+  for (let i = 99; i <= 105; i += 1) edited120[i] = `NEW_${i + 1}`;
+  const docDiff = computeDocDiff(lines120.join('\n'), edited120.join('\n'), {
+    fromVersion: 1,
+    toVersion: 2,
+    contextLines: 3,
+  });
+  assert.equal(docDiff.hunks[0].newStart, 97, 'Unified Diff hunk 确实含 3 行上下文');
+  const loc = summarizeDiffLocation('doc', docDiff);
+  assert.equal(loc.location, '第 100~106 行');
+  assert.equal(loc.statsText, '+7 / -7 行');
+  assert.equal(extractDocChangeSpans(docDiff).length, 1);
+
+  // 3. 纯删除（单行与连续多行）
+  const del1 = lines120.filter((_, i) => i !== 49);
+  const diffDel1 = computeDocDiff(lines120.join('\n'), del1.join('\n'), { contextLines: 3 });
+  assert.equal(summarizeDiffLocation('doc', diffDel1).location, '原第 50 行删除');
+  assert.equal(summarizeDiffLocation('doc', diffDel1).statsText, '+0 / -1 行');
+
+  const del3 = lines120.filter((_, i) => i < 49 || i > 51);
+  const diffDel3 = computeDocDiff(lines120.join('\n'), del3.join('\n'), { contextLines: 3 });
+  assert.equal(summarizeDiffLocation('doc', diffDel3).location, '原第 50~52 行删除');
+  assert.equal(summarizeDiffLocation('doc', diffDel3).statsText, '+0 / -3 行');
+
+  // 4. 超过 4 处不相邻改动区间时截断并追加「等 N 处」
+  const multiEdit = [...lines120];
+  for (const idx of [1, 10, 20, 30, 40, 50]) multiEdit[idx] = `CHANGED_${idx + 1}`;
+  const diffMulti = computeDocDiff(lines120.join('\n'), multiEdit.join('\n'), { contextLines: 2 });
+  assert.equal(
+    summarizeDiffLocation('doc', diffMulti).location,
+    '第 2 行、第 11 行、第 21 行、第 31 行 等 6 处',
+  );
+
+  // 5. 无变化
+  const sameDiff = computeDocDiff('a\nb', 'a\nb');
+  assert.equal(summarizeDiffLocation('doc', sameDiff).location, '无行级变化');
+
+  // 6. 表格新建与修改/增删/表头变更
+  const newTbl = summarizeChangeLocation('sheet', {
+    payload: { cols: ['A', 'B', 'C'], rows: [['1', '2', '3'], ['4', '5', '6']] },
+  });
+  assert.equal(newTbl.location, '新建表格（3 列，2 行）');
+  assert.equal(newTbl.statsText, '+2 行');
+
+  const baseRows = Array.from({ length: 105 }, (_, i) => [`R${i + 1}`, `V${i + 1}`]);
+  const nextRows = baseRows.map((r) => [...r]);
+  nextRows[99][1] = 'V100_new';
+  nextRows[100][1] = 'V101_new';
+  nextRows.push(['R106', 'V106'], ['R107', 'V107']);
+  const tblDiff = computeTableDiff(
+    { cols: ['名', '值'], rows: baseRows },
+    { cols: ['名称', '值'], rows: nextRows },
+  );
+  assert.equal(extractTableChangeSpans(tblDiff).length, 3);
+  const tblLoc = summarizeChangeLocation('sheet', { diff: tblDiff });
+  assert.equal(tblLoc.location, '表头、第 100~101 行、新增第 106~107 行');
+  assert.equal(tblLoc.statsText, '表头变更，+2 / -0 / ~2 行（2 处单元格）');
+});
+
+test('visuhive_notebook_recent_changes：跨文档精确行号回归（A.md 第 100~106 行、B.md 第 100~101 行、表格指定行）与长 Diff 截断', async () => {
+  let clock = 1_764_600_000_000;
+  const tw = await startWorld({ perMinute: 500, now: () => (clock += 2000) });
+  try {
+    seedSample(tw);
+    const makeDocLines = (prefix, count) => Array.from({ length: count }, (_, i) => `${prefix}-line-${i + 1}`).join('\n');
+
+    // 1. 新建 120 行的 A.md、110 行的 B.md
+    const createDocs = await tw.call('visuhive_batch_write', {
+      operations: [
+        { op: 'doc_create', title: 'A.md', content: makeDocLines('A', 120), summary: '初始化 A.md' },
+        { op: 'doc_create', title: 'B.md', content: makeDocLines('B', 110), summary: '初始化 B.md' },
+      ],
+    });
+    assert.equal(createDocs.isError, false, createDocs.text);
+    const idA = createDocs.structuredContent.results[0].data.id;
+    const idB = createDocs.structuredContent.results[1].data.id;
+
+    // 2. 修改 A.md 第 100~106 行
+    const oldChunkA = Array.from({ length: 7 }, (_, i) => `A-line-${100 + i}`).join('\n');
+    const newChunkA = Array.from({ length: 7 }, (_, i) => `A-UPDATED-${100 + i}`).join('\n');
+    const editA = await tw.call('visuhive_batch_write', {
+      operations: [
+        { op: 'doc_patch', id: idA, old_text: oldChunkA, new_text: newChunkA, summary: '改写 A 第 100~106 行' },
+      ],
+    });
+    assert.equal(editA.isError, false, editA.text);
+
+    // 3. 修改 B.md 第 100~101 行
+    const editB = await tw.call('visuhive_batch_write', {
+      operations: [
+        {
+          op: 'doc_patch',
+          id: idB,
+          old_text: 'B-line-100\nB-line-101',
+          new_text: 'B-UPDATED-100\nB-UPDATED-101',
+          summary: '改写 B 第 100~101 行',
+        },
+      ],
+    });
+    assert.equal(editB.isError, false, editB.text);
+
+    // 4. 修改计划表第 2 行
+    const editPlan = await tw.call('visuhive_batch_write', {
+      operations: [
+        { op: 'table_update_row', id: 'plan', row: 2, cells: { 状态: '进行中', 备注: '已启动' }, summary: '更新计划表第 2 行' },
+      ],
+    });
+    assert.equal(editPlan.isError, false, editPlan.text);
+
+    // 5. 一次调用获取跨文档最近改动（默认 include_diff=true, context_lines=2）
+    const res = await tw.call('visuhive_notebook_recent_changes', { limit: 10 });
+    assert.equal(res.isError, false, res.text);
+
+    // 校验精确行号（绝不受 context_lines=2 影响膨胀成 98~108 / 98~103）
+    assert.match(res.text, new RegExp(`\\| 1 \\|.*计划表格 \\(\`plan\`\\) \\| 计划表格 \\| v1 → v2 \\| 第 2 行 \\| \\+0 / -0 / ~1 行（2 处单元格） \\|`));
+    assert.match(res.text, new RegExp(`\\| 2 \\|.*B\\.md \\(\`${idB}\`\\) \\| Markdown 文档 \\| v1 → v2 \\| 第 100~101 行 \\| \\+2 / -2 行 \\|`));
+    assert.match(res.text, new RegExp(`\\| 3 \\|.*A\\.md \\(\`${idA}\`\\) \\| Markdown 文档 \\| v1 → v2 \\| 第 100~106 行 \\| \\+7 / -7 行 \\|`));
+    assert.doesNotMatch(res.text, /第 98~108 行|第 98~103 行/);
+
+    // 校验 Diff 详情与直达链接
+    assert.match(res.text, new RegExp(`在线查看：https://visuhive\\.com/ai-desk/item/${idA}`));
+    assert.match(res.text, /-A-line-100/);
+    assert.match(res.text, /\+A-UPDATED-106/);
+    assert.match(res.text, /-B-line-100/);
+    assert.match(res.text, /\+B-UPDATED-101/);
+    assert.match(res.text, /\[行 2 · 备注\]: 旧备注 → 已启动/);
+
+    // 校验 120 行新建文档的 Diff 自动截断至前 80 行并给出提示
+    assert.match(res.text, /已截断前 80 行/);
+
+    // 6. include_diff=false 仅返回总览表，不含 diff 代码块与详情小节
+    const noDiff = await tw.call('visuhive_notebook_recent_changes', { limit: 5, include_diff: false });
+    assert.equal(noDiff.isError, false, noDiff.text);
+    assert.match(noDiff.text, /第 100~106 行/);
+    assert.match(noDiff.text, /第 100~101 行/);
+    assert.doesNotMatch(noDiff.text, /```diff/);
+    assert.doesNotMatch(noDiff.text, /^### 1\./m);
+
+    // 7. kind 过滤（doc / sheet / plan）
+    const onlyDoc = await tw.call('visuhive_notebook_recent_changes', { limit: 10, kind: 'doc', include_diff: false });
+    assert.equal(onlyDoc.isError, false, onlyDoc.text);
+    assert.match(onlyDoc.text, /A\.md/);
+    assert.match(onlyDoc.text, /B\.md/);
+    assert.doesNotMatch(onlyDoc.text, /\| 计划表格 \|/);
+    assert.doesNotMatch(onlyDoc.text, /\| 表格 \|/);
+
+    const onlyPlan = await tw.call('visuhive_notebook_recent_changes', { limit: 10, kind: 'plan', include_diff: false });
+    assert.equal(onlyPlan.isError, false, onlyPlan.text);
+    assert.match(onlyPlan.text, /计划表格 \(`plan`\)/);
+    assert.doesNotMatch(onlyPlan.text, /A\.md|B\.md/);
+
+    const onlySheet = await tw.call('visuhive_notebook_recent_changes', { limit: 10, kind: 'sheet', include_diff: false });
+    assert.equal(onlySheet.isError, false, onlySheet.text);
+    assert.match(onlySheet.text, /表格 \(`table`\)/);
+    assert.doesNotMatch(onlySheet.text, /A\.md|计划表格 \(`plan`\)/);
+
+    // 8. 归档过滤：归档 A.md 后，默认隐藏；include_archived=true 与 archived_only=true 可见并标 [已归档]
+    const archRes = await tw.call('visuhive_batch_write', {
+      operations: [{ op: 'item_archive', id: idA }],
+    });
+    assert.equal(archRes.isError, false, archRes.text);
+
+    const defAfterArch = await tw.call('visuhive_notebook_recent_changes', { limit: 10, include_diff: false });
+    assert.equal(defAfterArch.isError, false, defAfterArch.text);
+    assert.doesNotMatch(defAfterArch.text, new RegExp(idA));
+    assert.match(defAfterArch.text, new RegExp(idB));
+
+    const incArch = await tw.call('visuhive_notebook_recent_changes', { limit: 10, include_archived: true, include_diff: false });
+    assert.equal(incArch.isError, false, incArch.text);
+    assert.match(incArch.text, new RegExp(`\\[已归档\\] A\\.md \\(\`${idA}\`\\)`));
+    assert.match(incArch.text, new RegExp(idB));
+
+    const onlyArch = await tw.call('visuhive_notebook_recent_changes', { limit: 10, archived_only: true, include_diff: false });
+    assert.equal(onlyArch.isError, false, onlyArch.text);
+    assert.match(onlyArch.text, new RegExp(`\\[已归档\\] A\\.md \\(\`${idA}\`\\)`));
+    assert.doesNotMatch(onlyArch.text, new RegExp(idB));
+  } finally {
+    await tw.close();
+  }
+});
+
+test('visuhive_notebook_recent_changes：保密条目零泄露、高频非记事本键抗噪与 O(K) 请求效率', async () => {
+  let clock = 1_764_700_000_000;
+  const tw = await startWorld({ perMinute: 500, now: () => (clock += 1000) });
+  try {
+    seedSample(tw);
+
+    // 1. 清单中放置 25 个未改动的普通文档（较早时间戳）
+    const manifest = tw.vault.read('notebook.json');
+    const idleIds = [];
+    for (let i = 1; i <= 25; i += 1) {
+      const id = `doc_idle_${String(i).padStart(2, '0')}`;
+      idleIds.push(id);
+      manifest.items.push({ id, kind: 'doc', title: `静默文档-${i}`, group: 'doc', access: 'write' });
+      tw.vault.seed(id, { text: `静默内容 ${i}\n第二行` }, { updatedAt: 1_764_650_000_000 + i * 100 });
+    }
+    tw.vault.seed('notebook.json', manifest, { updatedAt: clock += 1000 });
+
+    // 2. 通过 MCP 写入 2 个活跃文档的改动（形成 hist_<id>）
+    const patch1 = await tw.call('visuhive_batch_write', {
+      operations: [{ op: 'doc_append', id: 'notebook.md', text: '活跃追记 A', summary: '追记活跃文档 A' }],
+    });
+    assert.equal(patch1.isError, false, patch1.text);
+
+    const patch2 = await tw.call('visuhive_batch_write', {
+      operations: [{ op: 'doc_append', id: 'doc_d9bbdc', text: '活跃追记 B', summary: '追记 Issues 文档' }],
+    });
+    assert.equal(patch2.isError, false, patch2.text);
+
+    // 3. 写入最新的保密条目改动（绝不能出现在结果或任何 Vault 查询参数里）
+    tw.vault.seed('doc_se0001', { text: '绝密最新口令 XYZ-999' }, { updatedAt: clock += 5000 });
+    tw.vault.seed('sheet_se01', { cols: ['人', '工资'], rows: [['张三', '绝密99999']] }, { updatedAt: clock += 5000 });
+
+    // 4. 向 Vault 连续高频写入 60 次非记事本键 assistant_session.json（时间戳最新）
+    for (let i = 1; i <= 60; i += 1) {
+      tw.vault.seed('assistant_session.json', { turn: i, ts: clock }, { updatedAt: clock += 1000 });
+    }
+
+    // 5. 清空调用统计，执行 visuhive_notebook_recent_changes({ limit: 5 })
+    tw.stats.vaultCalls.length = 0;
+    tw.stats.vaultRequests.length = 0;
+
+    const res = await tw.call('visuhive_notebook_recent_changes', { limit: 5 });
+    assert.equal(res.isError, false, res.text);
+
+    // 准确返回记事本改动，不被 60 次 assistant_session.json 淹没
+    assert.match(res.text, /追记 Issues 文档/);
+    assert.match(res.text, /追记活跃文档 A/);
+    assert.doesNotMatch(res.text, /assistant_session\.json/);
+
+    // 保密条目零泄露（输出与网络请求均零出现）
+    assert.doesNotMatch(res.text, /doc_se0001|密码本|XYZ-999|sheet_se01|工资|绝密99999/);
+    assert.ok(
+      !tw.stats.vaultRequests.some((r) => r.includes('doc_se0001') || r.includes('sheet_se01')),
+      `secret 条目绝不可出现在任何 Vault 请求中：${tw.stats.vaultRequests.join(', ')}`,
+    );
+
+    // O(K) 请求效率验证：使用了 GET versions，只读取入选条目的 hist_<id>，绝不碰 25 个静默文档
+    assert.ok(tw.stats.vaultCalls.includes('GET versions'), `应调用 GET versions：${tw.stats.vaultCalls.join(', ')}`);
+    assert.ok(tw.stats.vaultCalls.includes('GET hist_doc_d9bbdc'));
+    assert.ok(tw.stats.vaultCalls.includes('GET hist_notebook.md'));
+    for (const idleId of idleIds) {
+      assert.ok(
+        !tw.stats.vaultCalls.some((c) => c.includes(idleId)),
+        `不应读取未入选静默文档 ${idleId}：${tw.stats.vaultCalls.join(', ')}`,
+      );
+    }
+  } finally {
+    await tw.close();
+  }
+});
+
+test('visuhive_notebook_recent_changes：旧版 Vault 404 自动回退、>100 keys 分片、Unreadable 与前置版本裁剪优雅降级', async () => {
+  let clock = 1_764_800_000_000;
+  const tw = await startWorld({ perMinute: 500, now: () => (clock += 2000) });
+  try {
+    seedSample(tw);
+
+    // 准备 105 个较老的普通文档以验证 >100 keys 分片 + 404 回退上限剪枝
+    const manifest = tw.vault.read('notebook.json');
+    for (let i = 1; i <= 105; i += 1) {
+      const id = `doc_bulk_${String(i).padStart(3, '0')}`;
+      manifest.items.push({ id, kind: 'doc', title: `批量文档-${i}`, group: 'doc', access: 'write' });
+      tw.vault.seed(id, { text: `批量内容 ${i}` }, { updatedAt: 1_764_700_000_000 + i * 10 });
+    }
+    // 再加 1 个无 hist_<id> 且连续写入 52 次被裁剪掉 v1..v2 的遗留文档（只保留 v3..v52）
+    manifest.items.push({ id: 'doc_pruned', kind: 'doc', title: '裁剪文档', group: 'doc', access: 'write' });
+    // 再加 1 个密钥不匹配的文档
+    manifest.items.push({ id: 'doc_badkey', kind: 'doc', title: '坏密钥文档', group: 'doc', access: 'write' });
+    tw.vault.seed('notebook.json', manifest, { updatedAt: clock += 1000 });
+
+    // 创建目标文档并修改第 10~11 行
+    const baseLines = Array.from({ length: 20 }, (_, i) => `FB-${i + 1}`).join('\n');
+    const created = await tw.call('visuhive_batch_write', {
+      operations: [{ op: 'doc_create', title: '回退测试.md', content: baseLines, summary: '创建回退测试文档' }],
+    });
+    assert.equal(created.isError, false, created.text);
+    const fbId = created.structuredContent.results[0].data.id;
+
+    const patched = await tw.call('visuhive_batch_write', {
+      operations: [
+        { op: 'doc_patch', id: fbId, old_text: 'FB-10\nFB-11', new_text: 'FB-10-NEW\nFB-11-NEW', summary: '改第 10~11 行' },
+      ],
+    });
+    assert.equal(patched.isError, false, patched.text);
+
+    // 1. >100 keys 分片请求（总可见 key > 110，应拆成 2 次 GET /api/vault/versions）
+    tw.stats.vaultCalls.length = 0;
+    const chunkedRes = await tw.call('visuhive_notebook_recent_changes', { limit: 3, include_diff: false });
+    assert.equal(chunkedRes.isError, false, chunkedRes.text);
+    const getVersionsCount = tw.stats.vaultCalls.filter((c) => c === 'GET versions').length;
+    assert.equal(getVersionsCount, 2, `超过 100 个 key 应分 2 批调用 GET versions，实际 ${getVersionsCount}`);
+    assert.match(chunkedRes.text, /回退测试\.md.*v1 → v2 \| 第 10~11 行 \| \+2 \/ -2 行/);
+
+    // 2. 开启旧版 Vault 404 开关：自动经 GET /api/vault/items + 剪枝 GET <key>/versions 回退
+    tw.vault.disableGlobalVersionsEndpoint = true;
+    tw.stats.vaultCalls.length = 0;
+    const fallbackRes = await tw.call('visuhive_notebook_recent_changes', { limit: 3 });
+    assert.equal(fallbackRes.isError, false, fallbackRes.text);
+    assert.ok(tw.stats.vaultCalls.includes('GET versions (404)'));
+    assert.ok(tw.stats.vaultCalls.includes('GET items'), '404 后应自动回退到 GET items');
+    assert.match(fallbackRes.text, /回退测试\.md.*v1 → v2 \| 第 10~11 行 \| \+2 \/ -2 行/);
+    assert.match(fallbackRes.text, /\+FB-10-NEW/);
+    // 验证剪枝生效：fetchLimit=Math.max(limit*3,50)=50，收集满 50 条后提前终止，跳过剩余 60+ 个更旧文档（远小于全部 105 个）
+    const bulkVersionCalls = tw.stats.vaultCalls.filter((c) => c.startsWith('GET doc_bulk_') && c.endsWith('/versions')).length;
+    assert.ok(bulkVersionCalls > 0 && bulkVersionCalls < 50, `回退剪枝应在凑满 fetchLimit(50) 后提前终止，实际扫描旧文档数：${bulkVersionCalls}`);
+
+    // 3. 恢复全局版本接口，测试 Unreadable 优雅降级与前置版本裁剪优雅降级
+    tw.vault.disableGlobalVersionsEndpoint = false;
+
+    // 3a. 写入 52 版无账本的 doc_pruned（Vault 只保留 v3..v52，把 v3 时间调到最新以测试 v3 前置 v2 已裁剪）
+    for (let v = 1; v <= 52; v += 1) {
+      tw.vault.seed('doc_pruned', { text: `pruned-v${v}` }, { updatedAt: 1_764_750_000_000 + v * 10 });
+    }
+    const prunedRows = tw.vault.itemVersions.get('doc_pruned');
+    assert.equal(prunedRows[0].version, 3, 'v1..v2 已被 Vault 裁剪');
+    prunedRows[0].updatedAt = clock += 10_000;
+
+    // 3b. 写入一条坏密钥文档（最新时间戳）
+    tw.vault.seed('doc_badkey', { text: '密文内容' }, { updatedAt: clock += 10_000 });
+    const badMeta = tw.vault.itemVersions.get('doc_badkey')[0];
+    const badEnv = JSON.parse(badMeta.data);
+    badEnv.kid = 'dk_wrong_key';
+    badMeta.data = JSON.stringify(badEnv);
+
+    const degradedRes = await tw.call('visuhive_notebook_recent_changes', { limit: 4 });
+    assert.equal(degradedRes.isError, false, degradedRes.text);
+    assert.match(degradedRes.text, /坏密钥文档 \(`doc_badkey`\).*内容无法解密/);
+    assert.match(degradedRes.text, /裁剪文档 \(`doc_pruned`\).*前置版本已裁剪/);
+    assert.match(degradedRes.text, /回退测试\.md.*第 10~11 行/);
+
+    // 4. 验证当单个热文档已有 >= 50 条最新记录时，404 回退剪枝完全不扫描任何旧批量文档（0 次）
+    tw.vault.disableGlobalVersionsEndpoint = true;
+    for (let k = 1; k <= 50; k += 1) {
+      tw.vault.seed(fbId, { text: `FB-hot-${k}` }, { updatedAt: clock += 100 });
+    }
+    tw.stats.vaultCalls.length = 0;
+    const hotFallbackRes = await tw.call('visuhive_notebook_recent_changes', { limit: 3, include_diff: false });
+    assert.equal(hotFallbackRes.isError, false, hotFallbackRes.text);
+    const hotBulkCalls = tw.stats.vaultCalls.filter((c) => c.startsWith('GET doc_bulk_') && c.endsWith('/versions')).length;
+    assert.equal(hotBulkCalls, 0, `热文档已凑满 50 版时应 0 次扫描旧文档，实际：${hotBulkCalls}`);
+  } finally {
+    await tw.close();
   }
 });

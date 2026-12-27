@@ -13,10 +13,10 @@
 |---|---|
 | `index.mjs` | 导出 `createAssistantPlugin(options)`，按请求构造 `ctx.vault` 并注册插件（`namespace: 'assistant'`） |
 | `crypto.mjs` | 与桌面 Python `windows/extension/visuhive_account/vh_crypto.py` 逐字节兼容的 AES-256-GCM + zlib 加解密（AAD: `winauto-vault/v1|<accountId>|<key>`） |
-| `vault.mjs` | VisuHive 保险箱客户端（`createVaultClient` / `vaultSession` / `VaultError` / `Conflict` / `Unreadable`；含 `versions` / `version` 历史版本读写与 401 自动 `reauth()` 重试） |
-| `history.mjs` | 零外部依赖、零跨目录导入的客户端加密增量历史账本（`vh-hist-v1` Checkpoint/Delta、`hist_<id>` 读写与 409 合并重试、Markdown Unified Diff / 表格单元格 Diff 与自动变更摘要） |
+| `vault.mjs` | VisuHive 保险箱客户端（`createVaultClient` / `vaultSession` / `VaultError` / `Conflict` / `Unreadable`；含 `listItems` / `recentVersions`（超 100 键分片与旧版 404 优雅降级）/ `versions` / `version` 历史版本读写与 401 自动 `reauth()` 重试） |
+| `history.mjs` | 零外部依赖、零跨目录导入的客户端加密增量历史账本（`vh-hist-v1` Checkpoint/Delta、`hist_<id>` 读写与 409 合并重试、Markdown Unified Diff / 表格单元格 Diff、零上下文精确改动行号/行范围提取与自动变更摘要） |
 | `secret-access.mjs` | 零外部依赖、零跨目录导入的保密条目临时只读授权账本（`secret_access.json`、`vh-secret-access-v1`、幂等请求合并、严格绑定 `ctx.auth.keyId` 的 5 分钟 TTL 票据校验与一键吊销） |
-| `notebook-tools.mjs` | 5 个只读工具（`mode: 'read'`）与两阶段原子批量写入处理器 `notebookBatchHandler`（12 种 `op`） |
+| `notebook-tools.mjs` | 6 个只读工具（`mode: 'read'`）与两阶段原子批量写入处理器 `notebookBatchHandler`（12 种 `op`） |
 | `test/` | `node:test` 单元测试与挂载进 `createMcpGateway` 的端到端 HTTP JSON-RPC 测试 |
 
 ## 暴露的工具与批量写操作
@@ -27,6 +27,7 @@
 3. `visuhive_notebook_search(query, include_archived?, archived_only?)`：大小写不敏感检索非保密文档与表格（默认仅检索活跃项，最多 50 条命中）。
 4. `visuhive_notebook_history(id, limit?)`：合并 `hist_<id>` 客户端加密增量账本与 Vault 历史记录，列出统一整数版本号、时间、写入来源与变更摘要（超过 Vault 50 版后仍保留完整早期历史）。
 5. `visuhive_notebook_diff(id, from_version, to_version?, context_lines?)`：跨任意两个历史版本（省略 `to_version` 对比 `HEAD`）输出 Markdown Unified Diff 或表格表头/行列单元格 Diff。
+6. `visuhive_notebook_recent_changes(limit?, kind?, include_diff?, context_lines?, include_archived?, archived_only?)`：跨所有非保密记事本条目像 `git log -n N -p` 一样一次调用查看最近 `1..50` 次改动，返回总览表（时间、条目、类型、版本区间、精确改动行号/表格行范围、增删统计、修改来源、变更摘要）及可选精简 Diff 详情（单次 Diff 超过 80 行自动截断并提示调用 `visuhive_notebook_diff`）；支持 `kind` / 归档筛选，自动兼容旧版 Vault 404 回退，严格排除 `secret` 条目。
 
 ### 统一批量写入（通过公共网关 `visuhive_batch_write` 的 `operations` 提交）
 旧的 5 个单步写工具已下线，全部记事本写入统一收口至两阶段 `visuhive_batch_write`：

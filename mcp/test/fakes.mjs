@@ -45,7 +45,7 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
   const dataKey = { keyId: 'dk_test', key: randomBytes(32) };
   const secrets = new Map(); // secret -> { keyId, keyName, revoked }
   const tokens = new Map();  // token -> { accountId, revoked }
-  const stats = { resolves: 0, vaultCalls: [], originSeen: false, realIpSeen: false };
+  const stats = { resolves: 0, vaultCalls: [], vaultRequests: [], originSeen: false, realIpSeen: false };
 
   const accountServer = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/api/account/internal/mcp/resolve') return reply(res, 404, { ok: false });
@@ -68,7 +68,9 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
   });
 
   const MAX_VAULT_VERSIONS = 50;
-  const items = new Map(); // key -> { version, data, deleted, updatedAt, writer }
+  let nextSeq = 0;
+  const nowMs = () => (typeof now === 'function' ? now() : Date.now());
+  const items = new Map(); // key -> { version, seq, data, deleted, updatedAt, writer }
   const itemVersions = new Map(); // key -> [{ version, size, updatedAt, deleted, writer, data }] (strictly last 50)
   const blobs = new Map(); // blobId -> { blobId, sizePlain, sizeEnc, chunkCount, createdAt, data: Buffer }
   const uploads = new Map(); // uploadId -> { uploadId, blobId, replaceBlobId, totalPlain, totalEnc, chunkCount, nextChunk, frames: Buffer[] }
@@ -96,14 +98,18 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
     itemVersions,
     blobs,
     uploads,
+    /** 设为 true 时模拟旧版 Vault（GET /api/vault/versions 返回 404），用于测试客户端优雅回退。 */
+    disableGlobalVersionsEndpoint: false,
     /** 在 PUT 落地之前插一手（模拟别的设备刚写过）。 */
     beforePut: null,
-    seed(key, payload, { writer = { kind: 'notebook', name: 'Desktop' }, updatedAt = Date.now() } = {}) {
+    seed(key, payload, { writer = { kind: 'notebook', name: 'Desktop' }, updatedAt = nowMs() } = {}) {
       const cur = items.get(key);
       const version = (cur?.version ?? 0) + 1;
+      nextSeq += 1;
       const data = seal(payload, { dataKey: dataKey.key, keyId: dataKey.keyId, accountId: account.id, itemKey: key });
       items.set(key, {
         version,
+        seq: nextSeq,
         deleted: false,
         data,
         updatedAt,
@@ -119,10 +125,11 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
       });
       return version;
     },
-    seedDeleted(key, { writer = null, updatedAt = Date.now() } = {}) {
+    seedDeleted(key, { writer = null, updatedAt = nowMs() } = {}) {
       const cur = items.get(key);
       const version = (cur?.version ?? 0) + 1;
-      items.set(key, { version, deleted: true, data: null, updatedAt, writer });
+      nextSeq += 1;
+      items.set(key, { version, seq: nextSeq, deleted: true, data: null, updatedAt, writer });
       recordVaultVersion(key, {
         version,
         size: 0,
@@ -181,6 +188,100 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
 
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
+    stats.vaultRequests.push(`${req.method} ${req.url}`);
+
+    // ---- 保险箱只读元数据列表接口模拟 ----
+    if (req.method === 'GET' && pathname === '/api/vault/items') {
+      stats.vaultCalls.push('GET items');
+      if (urlObj.searchParams.has('ifHead')) {
+        const ifHead = Number(urlObj.searchParams.get('ifHead'));
+        if (Number.isInteger(ifHead) && ifHead === nextSeq) {
+          return reply(res, 200, { ok: true, changed: false, head: nextSeq, items: [] });
+        }
+      }
+      const list = [];
+      for (const [k, it] of items.entries()) {
+        list.push({
+          key: k,
+          version: it.version,
+          seq: it.seq ?? 0,
+          size: it.deleted ? 0 : Buffer.byteLength(String(it.data ?? ''), 'utf8'),
+          updatedAt: it.updatedAt ?? null,
+          deleted: Boolean(it.deleted),
+          writer: it.writer ?? null,
+        });
+      }
+      return reply(res, 200, { ok: true, changed: true, head: nextSeq, items: list });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/vault/versions') {
+      if (vault.disableGlobalVersionsEndpoint) {
+        stats.vaultCalls.push('GET versions (404)');
+        return reply(res, 404, { ok: false, code: 'not-found', message: 'not-found' });
+      }
+      let limit = 50;
+      if (urlObj.searchParams.has('limit')) {
+        const rawLimit = String(urlObj.searchParams.get('limit') ?? '').trim();
+        if (!/^\d+$/.test(rawLimit)) {
+          return reply(res, 400, { ok: false, code: 'bad-limit', message: 'bad-limit' });
+        }
+        limit = Number(rawLimit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          return reply(res, 400, { ok: false, code: 'bad-limit', message: 'bad-limit' });
+        }
+      }
+      const isValidVaultKey = (k) => (
+        typeof k === 'string'
+        && k.length >= 1
+        && k.length <= 256
+        && !/[\x00-\x1f\x7f]/.test(k)
+        && k !== '.'
+        && k !== '..'
+      );
+      let filterKeys = null;
+      if (urlObj.searchParams.has('keys') || urlObj.searchParams.has('key')) {
+        filterKeys = new Set();
+        if (urlObj.searchParams.has('keys')) {
+          const rawKeys = urlObj.searchParams.get('keys') ?? '';
+          if (!rawKeys) {
+            return reply(res, 400, { ok: false, code: 'bad-key', message: 'bad-key' });
+          }
+          for (const k of rawKeys.split(',')) {
+            if (!isValidVaultKey(k)) {
+              return reply(res, 400, { ok: false, code: 'bad-key', message: 'bad-key' });
+            }
+            filterKeys.add(k);
+          }
+        }
+        for (const k of urlObj.searchParams.getAll('key')) {
+          if (!isValidVaultKey(k)) {
+            return reply(res, 400, { ok: false, code: 'bad-key', message: 'bad-key' });
+          }
+          filterKeys.add(k);
+        }
+      }
+      stats.vaultCalls.push('GET versions');
+      const out = [];
+      for (const [k, rows] of itemVersions.entries()) {
+        if (filterKeys && !filterKeys.has(k)) continue;
+        for (const r of rows) {
+          out.push({
+            key: k,
+            version: r.version,
+            size: r.size,
+            updatedAt: r.updatedAt,
+            deleted: Boolean(r.deleted),
+            writer: r.writer ?? null,
+          });
+        }
+      }
+      out.sort((a, b) => (
+        (Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
+        || (b.version - a.version)
+        || a.key.localeCompare(b.key)
+      ));
+      return reply(res, 200, { ok: true, versions: out.slice(0, limit) });
+    }
 
     // ---- Blob 接口模拟 ----
     if (req.method === 'GET' && pathname === '/api/vault/blobs/usage') {
@@ -343,19 +444,20 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
       if (!/^application\/json/.test(String(req.headers['content-type']))) return reply(res, 415, { ok: false, code: 'bad-type' });
       const { baseVersion, data } = await readJsonBody(req);
       if (vault.beforePut) vault.beforePut(key, baseVersion);
-      const now = items.get(key);
-      if ((now?.version ?? 0) !== baseVersion) {
+      const curNow = items.get(key);
+      if ((curNow?.version ?? 0) !== baseVersion) {
         return reply(res, 409, {
           ok: false,
           code: 'conflict',
           message: '冲突',
-          current: { version: now?.version ?? 0, deleted: Boolean(now?.deleted) },
+          current: { version: curNow?.version ?? 0, deleted: Boolean(curNow?.deleted) },
         });
       }
-      const version = (now?.version ?? 0) + 1;
-      const updatedAt = Date.now();
+      const version = (curNow?.version ?? 0) + 1;
+      nextSeq += 1;
+      const updatedAt = nowMs();
       const writer = { kind: 'mcp', loginId: 'login_mcp_1', name: 'Gemini' };
-      items.set(key, { version, data, deleted: false, updatedAt, writer });
+      items.set(key, { version, seq: nextSeq, data, deleted: false, updatedAt, writer });
       recordVaultVersion(key, {
         version,
         size: Buffer.byteLength(String(data ?? ''), 'utf8'),
@@ -364,7 +466,7 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
         writer,
         data,
       });
-      return reply(res, 200, { ok: true, item: { key, version, deleted: false, updatedAt, writer } });
+      return reply(res, 200, { ok: true, item: { key, version, seq: nextSeq, deleted: false, updatedAt, writer } });
     }
     if (req.method === 'DELETE') {
       if (!cur || cur.deleted) {
@@ -376,11 +478,12 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
         });
       }
       const version = cur.version + 1;
-      const updatedAt = Date.now();
+      nextSeq += 1;
+      const updatedAt = nowMs();
       const writer = { kind: 'mcp', loginId: 'login_mcp_1', name: 'Gemini' };
-      items.set(key, { version, data: null, deleted: true, updatedAt, writer });
+      items.set(key, { version, seq: nextSeq, data: null, deleted: true, updatedAt, writer });
       recordVaultVersion(key, { version, size: 0, updatedAt, deleted: true, writer, data: null });
-      return reply(res, 200, { ok: true, item: { key, version, deleted: true, updatedAt, writer } });
+      return reply(res, 200, { ok: true, item: { key, version, seq: nextSeq, deleted: true, updatedAt, writer } });
     }
     return reply(res, 405, { ok: false, code: 'method' });
   });

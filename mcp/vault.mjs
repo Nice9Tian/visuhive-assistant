@@ -25,6 +25,52 @@ export class Unreadable extends Error {
   }
 }
 
+function toTimestampMs(v) {
+  if (v === null || v === undefined || v === '') return 0;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return 0;
+    return v < 1e11 ? v * 1000 : v;
+  }
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : 0;
+    }
+    const parsed = Date.parse(trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T'));
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function clampRecentLimit(limit) {
+  const n = Number(limit);
+  if (!Number.isFinite(n)) return 50;
+  return Math.max(1, Math.min(500, Math.trunc(n)));
+}
+
+function compareRecentVersions(a, b) {
+  return (
+    (toTimestampMs(b.updatedAt) - toTimestampMs(a.updatedAt))
+    || (Number(b.version) - Number(a.version))
+    || String(a.key).localeCompare(String(b.key))
+  );
+}
+
+function normalizeRecentVersionEntry(v) {
+  return {
+    key: String(v.key),
+    version: Number(v.version),
+    size: Number(v.size ?? 0),
+    updatedAt: v.updatedAt ?? null,
+    deleted: Boolean(v.deleted),
+    writer: v.writer ?? null,
+  };
+}
+
+const RECENT_VERSIONS_KEY_BATCH = 100;
+
 export function createVaultClient({ vaultOrigin, fetchImpl = fetch, timeoutMs = 15000 }) {
   async function call(method, path, token, body) {
     let res;
@@ -120,6 +166,56 @@ export function createVaultClient({ vaultOrigin, fetchImpl = fetch, timeoutMs = 
         }
         throw e;
       }
+    },
+    async listItems(token, { ifHead } = {}) {
+      const hasIfHead = ifHead !== undefined && ifHead !== null && String(ifHead) !== '';
+      const qs = hasIfHead ? `?ifHead=${encodeURIComponent(String(ifHead))}` : '';
+      const data = await call('GET', `/api/vault/items${qs}`, token);
+      const rawItems = Array.isArray(data?.items) ? data.items : [];
+      return {
+        changed: Boolean(data?.changed ?? true),
+        head: Number(data?.head ?? 0),
+        items: rawItems.map((it) => ({
+          key: String(it.key),
+          version: Number(it.version),
+          seq: Number(it.seq ?? 0),
+          size: Number(it.size ?? 0),
+          updatedAt: it.updatedAt ?? null,
+          deleted: Boolean(it.deleted),
+          writer: it.writer ?? null,
+        })),
+      };
+    },
+    async recentVersions(token, { limit = 50, keys } = {}) {
+      const clampedLimit = clampRecentLimit(limit);
+      if (Array.isArray(keys)) {
+        const uniqueKeys = [...new Set(keys.map((k) => String(k)).filter(Boolean))];
+        if (uniqueKeys.length === 0) return [];
+        const fetchBatch = async (batch) => {
+          const keyQuery = batch.some((k) => k.includes(','))
+            ? batch.map((k) => `key=${encodeURIComponent(k)}`).join('&')
+            : `keys=${batch.map((k) => encodeURIComponent(k)).join(',')}`;
+          const data = await call('GET', `/api/vault/versions?limit=${clampedLimit}&${keyQuery}`, token);
+          const list = Array.isArray(data?.versions) ? data.versions : [];
+          return list.map(normalizeRecentVersionEntry);
+        };
+        if (uniqueKeys.length <= RECENT_VERSIONS_KEY_BATCH) {
+          return fetchBatch(uniqueKeys);
+        }
+        const byId = new Map();
+        for (let i = 0; i < uniqueKeys.length; i += RECENT_VERSIONS_KEY_BATCH) {
+          const batch = uniqueKeys.slice(i, i + RECENT_VERSIONS_KEY_BATCH);
+          const rows = await fetchBatch(batch);
+          for (const row of rows) {
+            const id = `${row.key}#${row.version}`;
+            if (!byId.has(id)) byId.set(id, row);
+          }
+        }
+        return [...byId.values()].sort(compareRecentVersions).slice(0, clampedLimit);
+      }
+      const data = await call('GET', `/api/vault/versions?limit=${clampedLimit}`, token);
+      const list = Array.isArray(data?.versions) ? data.versions : [];
+      return list.map(normalizeRecentVersionEntry);
     },
     async getBlobUsage(token) {
       const data = await call('GET', '/api/vault/blobs/usage', token);
@@ -231,6 +327,62 @@ export function vaultSession({ client, who, reauth }) {
         if (e instanceof KeyMismatch) throw new Unreadable('这一版是用另一把钥匙加密的，在线 MCP 读不了。');
         if (e instanceof Corrupt) throw new Unreadable('这一版的内容解不开。');
         throw e;
+      }
+    },
+    async listItems(opts) {
+      return withToken((t) => client.listItems(t, opts));
+    },
+    async recentVersions({ limit = 50, keys } = {}) {
+      const clampedLimit = clampRecentLimit(limit);
+      if (Array.isArray(keys)) {
+        const uniqueKeys = [...new Set(keys.map((k) => String(k)).filter(Boolean))];
+        if (uniqueKeys.length === 0) return [];
+      }
+      try {
+        return await withToken((t) => client.recentVersions(t, { limit: clampedLimit, keys }));
+      } catch (e) {
+        if (!(e instanceof VaultError) || e.status !== 404) throw e;
+        // 向后兼容旧版 Vault（尚无 GET /api/vault/versions）：回退到 listItems + 按 updatedAt 降序剪枝拉取 versions(key)
+        const listed = await this.listItems();
+        const keySet = Array.isArray(keys) ? new Set(keys.map((k) => String(k)).filter(Boolean)) : null;
+        const candidates = (Array.isArray(listed?.items) ? listed.items : [])
+          .filter((it) => !keySet || keySet.has(String(it.key)))
+          .sort(compareRecentVersions);
+
+        const seen = new Set();
+        let collected = [];
+        for (const cand of candidates) {
+          if (collected.length >= clampedLimit) {
+            const cutoff = collected[clampedLimit - 1];
+            const cutoffMs = toTimestampMs(cutoff.updatedAt);
+            const candMs = toTimestampMs(cand.updatedAt);
+            if (
+              cutoffMs > candMs
+              || (
+                cutoffMs === candMs
+                && (
+                  cutoff.version > cand.version
+                  || (cutoff.version === cand.version && String(cutoff.key).localeCompare(String(cand.key)) < 0)
+                )
+              )
+            ) {
+              break;
+            }
+          }
+          const vers = await this.versions(cand.key);
+          for (const v of vers) {
+            const entry = normalizeRecentVersionEntry({ ...v, key: cand.key });
+            const id = `${entry.key}#${entry.version}`;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            collected.push(entry);
+          }
+          collected.sort(compareRecentVersions);
+          if (collected.length > clampedLimit) {
+            collected = collected.slice(0, clampedLimit);
+          }
+        }
+        return collected;
       }
     },
     async getBlobUsage() {

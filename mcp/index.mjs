@@ -8,6 +8,7 @@ import {
   visuhiveNotebookSearchTool,
   visuhiveNotebookHistoryTool,
   visuhiveNotebookDiffTool,
+  visuhiveNotebookRecentChangesTool,
   notebookBatchHandler,
 } from './notebook-tools.mjs';
 import {
@@ -30,7 +31,8 @@ import {
 export const ASSISTANT_INSTRUCTIONS =
   '这是用户自己的记事本 / 笔记、加密文件、独立 AI 长期记忆空间与计划任务表（VisuHive AI Desk）。'
   + '用户说「我的记事本」「我的笔记」「我记的」时指普通记事本：先用 visuhive_notebook_list 查看清单拿到 id，再用 visuhive_notebook_read 阅读；'
-  + '查看修改历史或对比差异用 visuhive_notebook_history 与 visuhive_notebook_diff（支持跨超过 50 版的早期历史无损还原）；'
+  + '跨文档查看最近改动及精确改动行号/表格行范围（类似 git log -n N -p）时，直接调用 visuhive_notebook_recent_changes；'
+  + '查看单篇修改历史或对比任意两版差异用 visuhive_notebook_history 与 visuhive_notebook_diff（支持跨超过 50 版的早期历史无损还原）；'
   + '所有记事本修改（含回滚 item_rollback，支持可选 summary 变更摘要）统一打包在一次 visuhive_batch_write 调用的 operations 数组中提交（服务端先全量校验、后统一落盘），标了只读的条目不能改。'
   + '用户说「记住」「写到记忆里」「查一下你记得的」「长期记忆」时，必须使用独立的 visuhive_memory_* 工具（visuhive_memory_list / visuhive_memory_read / visuhive_memory_write / visuhive_memory_delete），不要将 AI 长期记忆混写入普通记事本（visuhive_notebook_*）。'
   + '新会话需要加载用户长期记忆时，可直接调用无参的 visuhive_memory_read({}) 一次性读取全部置顶核心记忆与其余记忆索引。'
@@ -74,6 +76,7 @@ export function createAssistantPlugin(options = {}) {
       visuhiveNotebookSearchTool,
       visuhiveNotebookHistoryTool,
       visuhiveNotebookDiffTool,
+      visuhiveNotebookRecentChangesTool,
       visuhiveFileListTool,
       visuhiveFileDeleteTool,
       visuhiveMemoryListTool,
@@ -97,6 +100,7 @@ export {
   visuhiveNotebookSearchTool,
   visuhiveNotebookHistoryTool,
   visuhiveNotebookDiffTool,
+  visuhiveNotebookRecentChangesTool,
   notebookBatchHandler,
 } from './notebook-tools.mjs';
 export {
@@ -128,6 +132,11 @@ export {
   computeTableDiff,
   computePayloadDiff,
   formatDiffMarkdown,
+  extractDocChangeSpans,
+  extractTableChangeSpans,
+  summarizeNewPayloadLocation,
+  summarizeDiffLocation,
+  summarizeChangeLocation,
   generateChangeSummary,
   loadHistoryLedger,
   listMergedHistory,
