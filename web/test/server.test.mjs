@@ -3024,3 +3024,146 @@ test('File Hub v2 二轮审查回归：缓存回填并发替换防毒化/零泄�
     await world.close();
   }
 });
+
+test('File Hub v2 三轮审查回归：长等待跨短期 accessToken 过期（缓存回填 / neco-linux 覆盖 / 批量转移释放旧块）分段自动续期且绝不重入', async () => {
+  const fakeNow = Date.parse('2026-12-27T18:00:00.000Z');
+  const world = await startAiDeskWorld({
+    now: () => fakeNow,
+    seedDefault: false,
+    bffOptions: { autoCacheMaxBytes: 500 },
+  });
+  try {
+    const internalKey = `mcpk_neco_r3_${'t'.repeat(24)}`;
+    world.mcpSecrets.set(internalKey, {
+      keyId: 'login_neco_r3',
+      keyName: 'neco-drive',
+      keyTier: 'internal',
+      account: world.account,
+      dataKey: world.dataKey,
+      revoked: false,
+    });
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const webJsonHeaders = browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true });
+    const drive = createSimulatedNecoDrive(world, internalKey);
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null);
+
+    const expireBrowserTokens = () => {
+      for (const info of world.accessTokens.values()) {
+        if (info.sessionHash) info.revoked = true;
+      }
+    };
+
+    // 1. 缓存回填（ensureExternalFileCacheBlobId）：push_to_vault 期间浏览器短期 accessToken 过期，回填完仍自动续期写入 files.json 并流式返回
+    const bfBuf = Buffer.from('token-expiry-during-backfill-payload');
+    const bfSha = createHash('sha256').update(bfBuf).digest('hex');
+    const bfRef = `${bfSha.slice(0, 2)}/${bfSha}`;
+    drive.localBlobs.set(bfRef, bfBuf);
+    const fBf = world.vault.seedFile({
+      id: 'file_exp_bf',
+      backend: 'neco-linux',
+      sourceRef: bfRef,
+      title: '回填跨期文件',
+      fileName: 'exp-bf.bin',
+      mimeType: 'application/octet-stream',
+      content: bfBuf,
+    });
+
+    const bfDlPromise = fetch(`${world.bffOrigin}/api/ai-desk/files/${fBf.id}/content`, { headers: { cookie } });
+    const bfJob = await drive.pollOnce({ waitMs: 5000 });
+    assert.ok(bfJob && bfJob.type === 'push_to_vault');
+    expireBrowserTokens();
+    await drive.executeJob(bfJob);
+    const bfDlRes = await bfDlPromise;
+    assert.equal(bfDlRes.status, 200);
+    assert.ok(Buffer.from(await bfDlRes.arrayBuffer()).equals(bfBuf));
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null, '不应重入派发第二次 push_to_vault');
+
+    // 2. 覆盖 neco-linux 文件（uploadCompleteCore）：pull_from_vault 期间短期 accessToken 过期，续期更新清单而不重入已消费的 completeBlobUpload
+    const newVerBuf = Buffer.from('replaced-version-across-token-expiry');
+    const newVerSha = createHash('sha256').update(newVerBuf).digest('hex');
+    const repInit = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ fileName: 'exp-bf-v2.bin', size: newVerBuf.length, replaceId: fBf.id }),
+    });
+    assert.equal(repInit.status, 200, repInit.text);
+    const repChunk = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/uploads/${encodeURIComponent(repInit.json.uploadId)}/chunk/0?blobId=${encodeURIComponent(repInit.json.blobId)}&isLast=1`,
+      {
+        method: 'PUT',
+        headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf),
+        body: newVerBuf,
+      },
+    );
+    assert.equal(repChunk.status, 200);
+
+    const repCompletePromise = apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/complete', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({
+        uploadId: repInit.json.uploadId,
+        blobId: repInit.json.blobId,
+        fileName: 'exp-bf-v2.bin',
+        size: newVerBuf.length,
+        sha256: newVerSha,
+        replaceId: fBf.id,
+      }),
+    });
+    const repPullJob = await drive.pollOnce({ waitMs: 5000 });
+    assert.ok(repPullJob && repPullJob.type === 'pull_from_vault');
+    expireBrowserTokens();
+    await drive.executeJob(repPullJob);
+    const repGcJob = await drive.pollOnce({ waitMs: 5000 });
+    assert.ok(repGcJob && repGcJob.type === 'gc_blobs');
+    await drive.executeJob(repGcJob);
+
+    const repCompleteRes = await repCompletePromise;
+    assert.equal(repCompleteRes.status, 200, repCompleteRes.text);
+    assert.equal(repCompleteRes.json.file.sha256, newVerSha);
+    assert.equal(repCompleteRes.json.file.backend, 'neco-linux');
+
+    // 3. 批量云盘转移（handleTransferFiles）：pull_from_vault 期间短期 accessToken 过期，大文件（>500B）仍完成清单更新、删除云端旧块且不重入
+    const big1Buf = Buffer.alloc(700, 0x55);
+    const big2Buf = Buffer.alloc(700, 0x66);
+    const fBig1 = world.vault.seedFile({
+      id: 'file_exp_tr1',
+      title: '大文件1',
+      fileName: 'big1.bin',
+      mimeType: 'application/octet-stream',
+      content: big1Buf,
+    });
+    const fBig2 = world.vault.seedFile({
+      id: 'file_exp_tr2',
+      title: '大文件2',
+      fileName: 'big2.bin',
+      mimeType: 'application/octet-stream',
+      content: big2Buf,
+    });
+
+    const trPromise = apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fBig1.id, fBig2.id], targetBackend: 'neco-linux' }),
+    });
+    const trJob1 = await drive.pollOnce({ waitMs: 5000 });
+    assert.ok(trJob1 && trJob1.fileId === fBig1.id);
+    expireBrowserTokens();
+    await drive.executeJob(trJob1);
+
+    const trJob2 = await drive.pollOnce({ waitMs: 5000 });
+    assert.ok(trJob2 && trJob2.fileId === fBig2.id);
+    expireBrowserTokens();
+    await drive.executeJob(trJob2);
+
+    const trRes = await trPromise;
+    assert.equal(trRes.status, 200, trRes.text);
+    assert.equal(trRes.json.transferred.length, 2);
+    assert.equal(world.vault.blobs.has(fBig1.blobId), false, '大文件1 转移后应成功删旧块释放配额');
+    assert.equal(world.vault.blobs.has(fBig2.blobId), false, '大文件2 转移后应成功删旧块释放配额');
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null, '不应重入派发多余任务');
+  } finally {
+    await world.close();
+  }
+});

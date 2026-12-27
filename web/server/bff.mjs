@@ -1527,8 +1527,8 @@ export function createAiDeskServer(options = {}) {
   }
 
   /** 异步最佳努力刷新外部缓存文件的 lastAccessedAt（60 秒防抖 + 容量上限回收，不阻塞下载流）。 */
-  function touchExternalCacheAccessBestEffort(auth, fileId) {
-    const key = `${auth.account.id}:${fileId}`;
+  function touchExternalCacheAccessBestEffort(runWithAuth, accountId, fileId) {
+    const key = `${accountId}:${fileId}`;
     const nowMs = now();
     const prev = cacheTouchTimestamps.get(key);
     if (prev !== undefined && nowMs - prev < CACHE_TOUCH_DEBOUNCE_MS) return;
@@ -1538,28 +1538,31 @@ export function createAiDeskServer(options = {}) {
     pruneCacheTouchTimestamps(nowMs);
     cacheTouchTimestamps.set(key, nowMs);
     const nowIso = new Date(nowMs).toISOString();
-    void updateFilesManifestWithRetry(auth, (files) => {
-      const idx = files.findIndex((f) => f.id === fileId);
-      if (idx < 0) return { skipWrite: true, nextFiles: files };
-      const cur = files[idx];
-      if (!isCacheResidentAndValid(cur)) return { skipWrite: true, nextFiles: files };
-      const nextFiles = files.map((f) => ({ ...f }));
-      nextFiles[idx] = {
-        ...cur,
-        cache: { ...cur.cache, lastAccessedAt: nowIso },
-      };
-      return { nextFiles };
-    }, 2).catch(() => {});
+    void runWithAuth((auth) =>
+      updateFilesManifestWithRetry(auth, (files) => {
+        const idx = files.findIndex((f) => f.id === fileId);
+        if (idx < 0) return { skipWrite: true, nextFiles: files };
+        const cur = files[idx];
+        if (!isCacheResidentAndValid(cur)) return { skipWrite: true, nextFiles: files };
+        const nextFiles = files.map((f) => ({ ...f }));
+        nextFiles[idx] = {
+          ...cur,
+          cache: { ...cur.cache, lastAccessedAt: nowIso },
+        };
+        return { nextFiles };
+      }, 2),
+    ).catch(() => {});
   }
 
   /**
    * 为 neco-linux 外部文件解析可读取的 Vault 加密块 ID：
    * - 命中有效缓存直接返回（neco-drive 离线也可用）；
-   * - 未命中时若在线则单飞合并触发 push_to_vault 回填缓存并落盘 files.json。
+   * - 未命中时若在线则单飞合并触发 push_to_vault 回填缓存并落盘 files.json；
+   * - 每个 Vault 阶段独立通过 runWithAuth 执行，避免跨最长 180 秒的 neco-drive 传输复用过期短期 token。
    */
-  async function ensureExternalFileCacheBlobId(auth, file) {
+  async function ensureExternalFileCacheBlobId(runWithAuth, accountId, file) {
     if (isCacheResidentAndValid(file)) {
-      touchExternalCacheAccessBestEffort(auth, file.id);
+      touchExternalCacheAccessBestEffort(runWithAuth, accountId, file.id);
       return file.cache.blobId;
     }
     if (file.size > maxFileBytes) {
@@ -1571,11 +1574,11 @@ export function createAiDeskServer(options = {}) {
       );
     }
     requireNecoDriveOnline(
-      auth.account.id,
+      accountId,
       '该文件存储在 neco-linux 且当前未缓存，宿主机离线暂时无法拉取。',
     );
 
-    const state = getNecoDriveState(auth.account.id);
+    const state = getNecoDriveState(accountId);
     const fillKey = `${file.id}:${file.sha256}`;
     const inflight = state.inflightCacheFills.get(fillKey);
     if (inflight) {
@@ -1583,22 +1586,29 @@ export function createAiDeskServer(options = {}) {
     }
 
     const fillPromise = (async () => {
-      await evictExternalCacheIfNeeded(auth, {
-        neededBytes: file.size,
-        isCacheAdd: true,
-        protectFileIds: new Set([file.id]),
-      });
+      await runWithAuth((auth) =>
+        evictExternalCacheIfNeeded(auth, {
+          neededBytes: file.size,
+          isCacheAdd: true,
+          protectFileIds: new Set([file.id]),
+        }),
+      );
 
       const cacheBlobId = `blob_${randomBytes(16).toString('hex')}`;
       const chunkCount = computeChunkCount(file.size);
-      const upload = await vault.initBlobUpload(auth.accessToken, {
-        blobId: cacheBlobId,
-        totalPlainBytes: file.size,
-        chunkCount,
-      });
+      const upload = await runWithAuth((auth) =>
+        vault.initBlobUpload(auth.accessToken, {
+          blobId: cacheBlobId,
+          totalPlainBytes: file.size,
+          chunkCount,
+        }),
+      );
+
+      const abortUploadFresh = () =>
+        runWithAuth((auth) => vault.abortBlobUpload(auth.accessToken, upload.uploadId)).catch(() => {});
 
       try {
-        const { promise } = dispatchNecoDriveJob(auth.account.id, {
+        const { promise } = dispatchNecoDriveJob(accountId, {
           type: 'push_to_vault',
           wirePayload: {
             fileId: file.id,
@@ -1617,75 +1627,79 @@ export function createAiDeskServer(options = {}) {
             uploadId: upload.uploadId,
             blobId: cacheBlobId,
           },
-          onTimeoutCleanup: () => vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {}),
+          onTimeoutCleanup: abortUploadFresh,
         });
         await promise;
       } catch (err) {
-        await vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {});
+        await abortUploadFresh();
         throw err;
       }
 
       const nowIso = new Date(now()).toISOString();
       let updated;
       try {
-        updated = await updateFilesManifestWithRetry(auth, (files) => {
-          const idx = files.findIndex((f) => f.id === file.id);
-          if (idx < 0) {
-            throw new HttpError(404, 'not-found', '找不到该文件。');
-          }
-          const cur = files[idx];
-          if (cur.backend !== 'neco-linux' || cur.sha256 !== file.sha256) {
-            if (cur.backend === 'visuhive' && cur.sha256 === file.sha256 && cur.blobId) {
-              return {
-                skipWrite: true,
-                stale: true,
-                resolvedBlobId: cur.blobId,
-                oldCacheBlobId: null,
-                nextFiles: files,
-              };
+        updated = await runWithAuth((auth) =>
+          updateFilesManifestWithRetry(auth, (files) => {
+            const idx = files.findIndex((f) => f.id === file.id);
+            if (idx < 0) {
+              throw new HttpError(404, 'not-found', '找不到该文件。');
             }
-            throw new HttpError(409, 'conflict', '文件在缓存回填期间已被更新或移动，请重试。', {
-              error: 'conflict',
-            });
-          }
-          const oldCacheBlobId = cur.cache?.blobId && cur.cache.blobId !== cacheBlobId
-            ? cur.cache.blobId
-            : null;
-          const nextFiles = files.map((f) => ({ ...f }));
-          nextFiles[idx] = {
-            ...cur,
-            cache: {
-              state: 'resident',
-              blobId: cacheBlobId,
-              cachedSha256: file.sha256,
-              cachedAt: nowIso,
-              lastAccessedAt: nowIso,
-            },
-          };
-          return {
-            nextFiles,
-            stale: false,
-            resolvedBlobId: cacheBlobId,
-            oldCacheBlobId,
-          };
-        });
+            const cur = files[idx];
+            if (cur.backend !== 'neco-linux' || cur.sha256 !== file.sha256) {
+              if (cur.backend === 'visuhive' && cur.sha256 === file.sha256 && cur.blobId) {
+                return {
+                  skipWrite: true,
+                  stale: true,
+                  resolvedBlobId: cur.blobId,
+                  oldCacheBlobId: null,
+                  nextFiles: files,
+                };
+              }
+              throw new HttpError(409, 'conflict', '文件在缓存回填期间已被更新或移动，请重试。', {
+                error: 'conflict',
+              });
+            }
+            const oldCacheBlobId = cur.cache?.blobId && cur.cache.blobId !== cacheBlobId
+              ? cur.cache.blobId
+              : null;
+            const nextFiles = files.map((f) => ({ ...f }));
+            nextFiles[idx] = {
+              ...cur,
+              cache: {
+                state: 'resident',
+                blobId: cacheBlobId,
+                cachedSha256: file.sha256,
+                cachedAt: nowIso,
+                lastAccessedAt: nowIso,
+              },
+            };
+            return {
+              nextFiles,
+              stale: false,
+              resolvedBlobId: cacheBlobId,
+              oldCacheBlobId,
+            };
+          }),
+        );
       } catch (err) {
-        await deleteBlobIgnore404(auth, cacheBlobId);
+        await runWithAuth((auth) => deleteBlobIgnore404(auth, cacheBlobId)).catch(() => {});
         throw err;
       }
 
       if (updated.stale) {
-        await deleteBlobIgnore404(auth, cacheBlobId);
+        await runWithAuth((auth) => deleteBlobIgnore404(auth, cacheBlobId)).catch(() => {});
         return updated.resolvedBlobId;
       }
 
       if (updated.oldCacheBlobId) {
-        await deleteBlobIgnore404(auth, updated.oldCacheBlobId);
+        await runWithAuth((auth) => deleteBlobIgnore404(auth, updated.oldCacheBlobId)).catch(() => {});
       }
-      await evictExternalCacheIfNeeded(auth, {
-        protectFileIds: new Set([file.id]),
-        protectBlobIds: new Set([cacheBlobId]),
-      }).catch(() => {});
+      await runWithAuth((auth) =>
+        evictExternalCacheIfNeeded(auth, {
+          protectFileIds: new Set([file.id]),
+          protectBlobIds: new Set([cacheBlobId]),
+        }),
+      ).catch(() => {});
 
       return cacheBlobId;
     })().finally(() => {
@@ -1696,7 +1710,7 @@ export function createAiDeskServer(options = {}) {
     return fillPromise;
   }
 
-  async function resolveReadableBlobId(auth, file, { usePreview = false } = {}) {
+  async function resolveReadableBlobId(runWithAuth, accountId, file, { usePreview = false } = {}) {
     if (usePreview) {
       if (!file.previewBlobId) {
         throw new HttpError(404, 'no-preview', '该文件没有可用的在线预览件。');
@@ -1710,7 +1724,7 @@ export function createAiDeskServer(options = {}) {
       return file.blobId;
     }
     if (file.backend === 'neco-linux') {
-      return ensureExternalFileCacheBlobId(auth, file);
+      return ensureExternalFileCacheBlobId(runWithAuth, accountId, file);
     }
     throw new HttpError(501, 'unsupported-backend', `暂不支持在线读取后端「${file.backend}」的文件。`, {
       error: 'unsupported-backend',
@@ -3255,21 +3269,21 @@ export function createAiDeskServer(options = {}) {
       ? body.previewSize
       : null;
 
-    const result = await runWithAuth(async (auth) => {
-      // 若指定 replaceId，在落盘提交前再次强校验 protected 与 secret 权限
-      let existingBefore = null;
+    // 阶段 1：预检 replaceId 的保护锁与密钥权限（未消费 uploadId，失败直接中止上传）
+    const { existingBefore, accountId } = await runWithAuth(async (auth) => {
+      let existing = null;
       if (replaceId) {
         const preSnap = await readFilesManifestSafe(auth);
-        existingBefore = preSnap.files.find((f) => f.id === replaceId) || null;
-        if (existingBefore) {
-          if (isMcp && auth.keyTier !== 'internal' && existingBefore.access === 'secret') {
+        existing = preSnap.files.find((f) => f.id === replaceId) || null;
+        if (existing) {
+          if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
             await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
             if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
             throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
               error: 'secret-forbidden',
             });
           }
-          if (existingBefore.protected === true) {
+          if (existing.protected === true) {
             await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
             if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
             throw new HttpError(
@@ -3281,79 +3295,86 @@ export function createAiDeskServer(options = {}) {
           }
         }
       }
+      return { existingBefore: existing, accountId: auth.account.id };
+    });
 
-      const mainDone = await vault.completeBlobUpload(auth.accessToken, uploadId);
-      let usage = mainDone.usage;
-      let resolvedPreviewSize = previewSize;
-      if (previewUploadId) {
-        const previewDone = await vault.completeBlobUpload(auth.accessToken, previewUploadId);
-        if (previewDone.usage) usage = previewDone.usage;
-        if (resolvedPreviewSize === null && Number.isSafeInteger(previewDone.blob?.sizePlain)) {
-          resolvedPreviewSize = previewDone.blob.sizePlain;
-        }
+    // 阶段 2：独立提交 Vault 分块上传（消费 uploadId；绝不与长等待任务同处一次 runWithAuth 重入）
+    const commitMain = await runWithAuth((auth) => vault.completeBlobUpload(auth.accessToken, uploadId));
+    let usage = commitMain.usage;
+    let resolvedPreviewSize = previewSize;
+    if (previewUploadId) {
+      const previewDone = await runWithAuth((auth) => vault.completeBlobUpload(auth.accessToken, previewUploadId));
+      if (previewDone.usage) usage = previewDone.usage;
+      if (resolvedPreviewSize === null && Number.isSafeInteger(previewDone.blob?.sizePlain)) {
+        resolvedPreviewSize = previewDone.blob.sizePlain;
+      }
+    }
+
+    const cleanupCommittedBlobsFresh = async () => {
+      await runWithAuth((auth) => deleteBlobIgnore404(auth, blobId)).catch(() => {});
+      if (previewBlobId) {
+        await runWithAuth((auth) => deleteBlobIgnore404(auth, previewBlobId)).catch(() => {});
+      }
+    };
+
+    const nowIso = new Date(now()).toISOString();
+    const newId = replaceId || `file_${randomBytes(8).toString('hex')}`;
+    let result;
+
+    // 阶段 3a：覆盖 neco-linux 后端文件（每个 Vault 阶段独立 runWithAuth，长等待不复用过期 token）
+    if (existingBefore && existingBefore.backend === 'neco-linux') {
+      if (!isNecoDriveOnline(accountId)) {
+        await cleanupCommittedBlobsFresh();
+        throw new HttpError(
+          503,
+          'neco-drive-offline',
+          '该文件存储在 neco-linux，宿主机离线暂时无法覆盖替换。',
+          { error: 'neco-drive-offline' },
+        );
       }
 
-      const nowIso = new Date(now()).toISOString();
-      const newId = replaceId || `file_${randomBytes(8).toString('hex')}`;
+      let newSourceRef;
+      try {
+        const { promise } = dispatchNecoDriveJob(accountId, {
+          type: 'pull_from_vault',
+          wirePayload: {
+            fileId: existingBefore.id,
+            blobId,
+            size,
+            sha256,
+            chunkCount: computeChunkCount(size),
+            chunkPlainBytes: CHUNK_PLAIN_BYTES,
+          },
+          serverMeta: {
+            fileId: existingBefore.id,
+            blobId,
+            size,
+            sha256,
+            chunkCount: computeChunkCount(size),
+          },
+        });
+        const pullRes = await promise;
+        newSourceRef = pullRes.sourceRef;
+      } catch (err) {
+        await cleanupCommittedBlobsFresh();
+        throw err;
+      }
 
-      // 若覆盖的是 neco-linux 后端文件：先确保 neco-drive 在线并拉取新块落盘
-      if (existingBefore && existingBefore.backend === 'neco-linux') {
-        if (!isNecoDriveOnline(auth.account.id)) {
-          await deleteBlobIgnore404(auth, blobId);
-          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
-          throw new HttpError(
-            503,
-            'neco-drive-offline',
-            '该文件存储在 neco-linux，宿主机离线暂时无法覆盖替换。',
-            { error: 'neco-drive-offline' },
-          );
-        }
+      const keepAsCache = size <= autoCacheMaxBytes;
+      const nextCache = keepAsCache
+        ? {
+            state: 'resident',
+            blobId,
+            cachedSha256: sha256,
+            cachedAt: nowIso,
+            lastAccessedAt: nowIso,
+          }
+        : makeEmptyCache();
 
-        let newSourceRef;
-        try {
-          const { promise } = dispatchNecoDriveJob(auth.account.id, {
-            type: 'pull_from_vault',
-            wirePayload: {
-              fileId: existingBefore.id,
-              blobId,
-              size,
-              sha256,
-              chunkCount: computeChunkCount(size),
-              chunkPlainBytes: CHUNK_PLAIN_BYTES,
-            },
-            serverMeta: {
-              fileId: existingBefore.id,
-              blobId,
-              size,
-              sha256,
-              chunkCount: computeChunkCount(size),
-            },
-          });
-          const pullRes = await promise;
-          newSourceRef = pullRes.sourceRef;
-        } catch (err) {
-          await deleteBlobIgnore404(auth, blobId);
-          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
-          throw err;
-        }
-
-        const keepAsCache = size <= autoCacheMaxBytes;
-        const nextCache = keepAsCache
-          ? {
-              state: 'resident',
-              blobId,
-              cachedSha256: sha256,
-              cachedAt: nowIso,
-              lastAccessedAt: nowIso,
-            }
-          : makeEmptyCache();
-
-        let orphanOldCacheBlobId = null;
-        let orphanOldPreviewBlobId = null;
-        let oldSourceRefToGc = null;
-        let updated;
-        try {
-          updated = await updateFilesManifestWithRetry(auth, (files) => {
+      let updated;
+      try {
+        updated = await runWithAuth((auth) =>
+          updateFilesManifestWithRetry(auth, (files) => {
             const nextFiles = files.map((f) => ({ ...f }));
             const idx = nextFiles.findIndex((f) => f.id === newId);
             const existing = idx >= 0 ? nextFiles[idx] : null;
@@ -3373,12 +3394,12 @@ export function createAiDeskServer(options = {}) {
                 { error: 'file-protected' },
               );
             }
-            if (existing.cache?.blobId && existing.cache.blobId !== (keepAsCache ? blobId : null)) {
-              orphanOldCacheBlobId = existing.cache.blobId;
-            }
-            if (existing.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId) {
-              orphanOldPreviewBlobId = existing.previewBlobId;
-            }
+            const orphanOldCacheBlobId = existing.cache?.blobId && existing.cache.blobId !== (keepAsCache ? blobId : null)
+              ? existing.cache.blobId
+              : null;
+            const orphanOldPreviewBlobId = existing.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId
+              ? existing.previewBlobId
+              : null;
             const entry = {
               id: newId,
               backend: 'neco-linux',
@@ -3401,138 +3422,139 @@ export function createAiDeskServer(options = {}) {
               updatedAt: nowIso,
             };
             nextFiles[idx] = entry;
-            if (
+            const oldSourceRefToGc =
               existing.sourceRef
               && existing.sourceRef !== newSourceRef
               && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === existing.sourceRef)
-            ) {
-              oldSourceRefToGc = existing.sourceRef;
-            }
-            return { nextFiles, file: entry };
-          });
-        } catch (err) {
-          await deleteBlobIgnore404(auth, blobId);
-          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
-          throw err;
-        }
-
-        if (!keepAsCache) {
-          const nextUsage = await deleteBlobIgnore404(auth, blobId);
-          if (nextUsage) usage = nextUsage;
-        } else {
-          await evictExternalCacheIfNeeded(auth, {
-            protectFileIds: new Set([newId]),
-            protectBlobIds: new Set([blobId]),
-          }).catch(() => {});
-        }
-        if (orphanOldCacheBlobId) {
-          const nextUsage = await deleteBlobIgnore404(auth, orphanOldCacheBlobId);
-          if (nextUsage) usage = nextUsage;
-        }
-        if (orphanOldPreviewBlobId) {
-          const nextUsage = await deleteBlobIgnore404(auth, orphanOldPreviewBlobId);
-          if (nextUsage) usage = nextUsage;
-        }
-        if (oldSourceRefToGc && isNecoDriveOnline(auth.account.id)) {
-          await dispatchNecoDriveJob(auth.account.id, {
-            type: 'gc_blobs',
-            wirePayload: { unreferencedSourceRefs: [oldSourceRefToGc] },
-          }).promise.catch(() => {});
-        }
-        usage = await vault.getBlobUsage(auth.accessToken).catch(() => usage || ({
-          usedBytes: 0,
-          limitBytes: maxAccountBlobBytes,
-          blobCount: 0,
-          maxFileBytes,
-        }));
-        return {
-          ok: true,
-          file: updated.file,
-          url: buildAiDeskFileUrl(updated.file.id, publicOrigin),
-          usage,
-        };
-      }
-
-      let orphanOldPreviewBlobId = null;
-      let updated;
-      try {
-        updated = await updateFilesManifestWithRetry(auth, (files) => {
-          const nextFiles = files.map((f) => ({ ...f }));
-          const idx = nextFiles.findIndex((f) => f.id === newId);
-          const existing = idx >= 0 ? nextFiles[idx] : null;
-          if (existing) {
-            if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
-              throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
-                error: 'secret-forbidden',
-              });
-            }
-            if (existing.protected === true) {
-              throw new HttpError(
-                403,
-                'file-protected',
-                '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
-                { error: 'file-protected' },
-              );
-            }
-          }
-          if (existing?.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId) {
-            orphanOldPreviewBlobId = existing.previewBlobId;
-          }
-          const entry = {
-            id: newId,
-            backend: 'visuhive',
-            sourceRef: null,
-            blobId,
-            rev: existing ? (existing.rev || 1) + 1 : 1,
-            protected: Boolean(existing?.protected),
-            access: existing?.access || 'normal',
-            cache: null,
-            title,
-            fileName,
-            mimeType,
-            size,
-            sha256,
-            ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
-            ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
-            previewBlobId: previewBlobId || null,
-            ...(resolvedPreviewSize !== null ? { previewSize: resolvedPreviewSize } : {}),
-            createdAt: existing?.createdAt || nowIso,
-            updatedAt: nowIso,
-          };
-          if (idx >= 0) {
-            nextFiles[idx] = entry;
-          } else {
-            nextFiles.push(entry);
-          }
-          return { nextFiles, file: entry };
-        });
+                ? existing.sourceRef
+                : null;
+            return { nextFiles, file: entry, orphanOldCacheBlobId, orphanOldPreviewBlobId, oldSourceRefToGc };
+          }),
+        );
       } catch (err) {
-        await deleteBlobIgnore404(auth, blobId);
-        if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
+        await cleanupCommittedBlobsFresh();
         throw err;
       }
 
-      if (orphanOldPreviewBlobId) {
-        const nextUsage = await deleteBlobIgnore404(auth, orphanOldPreviewBlobId);
+      if (!keepAsCache) {
+        const nextUsage = await runWithAuth((auth) => deleteBlobIgnore404(auth, blobId)).catch(() => null);
+        if (nextUsage) usage = nextUsage;
+      } else {
+        await runWithAuth((auth) =>
+          evictExternalCacheIfNeeded(auth, {
+            protectFileIds: new Set([newId]),
+            protectBlobIds: new Set([blobId]),
+          }),
+        ).catch(() => {});
+      }
+      if (updated.orphanOldCacheBlobId) {
+        const nextUsage = await runWithAuth((auth) => deleteBlobIgnore404(auth, updated.orphanOldCacheBlobId)).catch(() => null);
         if (nextUsage) usage = nextUsage;
       }
-
-      if (!usage) {
-        usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
-          usedBytes: 0,
-          limitBytes: maxAccountBlobBytes,
-          blobCount: 0,
-          maxFileBytes,
-        }));
+      if (updated.orphanOldPreviewBlobId) {
+        const nextUsage = await runWithAuth((auth) => deleteBlobIgnore404(auth, updated.orphanOldPreviewBlobId)).catch(() => null);
+        if (nextUsage) usage = nextUsage;
       }
-
-      return {
+      if (updated.oldSourceRefToGc && isNecoDriveOnline(accountId)) {
+        await dispatchNecoDriveJob(accountId, {
+          type: 'gc_blobs',
+          wirePayload: { unreferencedSourceRefs: [updated.oldSourceRefToGc] },
+        }).promise.catch(() => {});
+      }
+      usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => usage || ({
+        usedBytes: 0,
+        limitBytes: maxAccountBlobBytes,
+        blobCount: 0,
+        maxFileBytes,
+      }));
+      result = {
         ok: true,
         file: updated.file,
         url: buildAiDeskFileUrl(updated.file.id, publicOrigin),
         usage,
       };
-    });
+    } else {
+      // 阶段 3b：新建或覆盖 VisuHive 主存文件
+      let updated;
+      try {
+        updated = await runWithAuth((auth) =>
+          updateFilesManifestWithRetry(auth, (files) => {
+            const nextFiles = files.map((f) => ({ ...f }));
+            const idx = nextFiles.findIndex((f) => f.id === newId);
+            const existing = idx >= 0 ? nextFiles[idx] : null;
+            if (existing) {
+              if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+                throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
+                  error: 'secret-forbidden',
+                });
+              }
+              if (existing.protected === true) {
+                throw new HttpError(
+                  403,
+                  'file-protected',
+                  '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+                  { error: 'file-protected' },
+                );
+              }
+            }
+            const orphanOldPreviewBlobId = existing?.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId
+              ? existing.previewBlobId
+              : null;
+            const entry = {
+              id: newId,
+              backend: 'visuhive',
+              sourceRef: null,
+              blobId,
+              rev: existing ? (existing.rev || 1) + 1 : 1,
+              protected: Boolean(existing?.protected),
+              access: existing?.access || 'normal',
+              cache: null,
+              title,
+              fileName,
+              mimeType,
+              size,
+              sha256,
+              ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
+              ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
+              previewBlobId: previewBlobId || null,
+              ...(resolvedPreviewSize !== null ? { previewSize: resolvedPreviewSize } : {}),
+              createdAt: existing?.createdAt || nowIso,
+              updatedAt: nowIso,
+            };
+            if (idx >= 0) {
+              nextFiles[idx] = entry;
+            } else {
+              nextFiles.push(entry);
+            }
+            return { nextFiles, file: entry, orphanOldPreviewBlobId };
+          }),
+        );
+      } catch (err) {
+        await cleanupCommittedBlobsFresh();
+        throw err;
+      }
+
+      if (updated.orphanOldPreviewBlobId) {
+        const nextUsage = await runWithAuth((auth) => deleteBlobIgnore404(auth, updated.orphanOldPreviewBlobId)).catch(() => null);
+        if (nextUsage) usage = nextUsage;
+      }
+
+      if (!usage) {
+        usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => ({
+          usedBytes: 0,
+          limitBytes: maxAccountBlobBytes,
+          blobCount: 0,
+          maxFileBytes,
+        }));
+      }
+
+      result = {
+        ok: true,
+        file: updated.file,
+        url: buildAiDeskFileUrl(updated.file.id, publicOrigin),
+        usage,
+      };
+    }
 
     sendJson(res, 200, result);
   }
@@ -3601,15 +3623,19 @@ export function createAiDeskServer(options = {}) {
     req.on('aborted', abortChunkOnClose);
 
     try {
-      const out = await withMcpVaultAuth(req, async (auth) => {
+      const runWithMcpAuth = (fn) => withMcpVaultAuth(req, fn);
+      const { file, accountId } = await runWithMcpAuth(async (auth) => {
         const snap = await readFilesManifestSafe(auth);
-        const file = snap.files.find((f) => f.id === fileId);
-        if (!file) {
+        const found = snap.files.find((f) => f.id === fileId);
+        if (!found) {
           throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
         }
-        await ensureMcpSecretFileAccess(auth, file);
-        const targetBlobId = await resolveReadableBlobId(auth, file, { usePreview });
+        await ensureMcpSecretFileAccess(auth, found);
+        return { file: found, accountId: auth.account.id };
+      });
+      const targetBlobId = await resolveReadableBlobId(runWithMcpAuth, accountId, file, { usePreview });
 
+      const out = await runWithMcpAuth(async (auth) => {
         const streamRes = await vault.fetchBlobStream(auth.accessToken, targetBlobId, {
           startChunk: index,
           endChunk: index,
@@ -4553,69 +4579,74 @@ export function createAiDeskServer(options = {}) {
       });
     }
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const transferred = [];
-      const skipped = [];
+    const runWithAuth = (fn) => withVaultAuth(sessionToken, fn);
+    const transferred = [];
+    const skipped = [];
 
-      for (const fileId of ids) {
+    for (const fileId of ids) {
+      const { file, accountId } = await runWithAuth(async (auth) => {
         const snap = await readFilesManifestSafe(auth);
-        const file = snap.files.find((f) => f.id === fileId);
-        if (!file) {
+        const found = snap.files.find((f) => f.id === fileId);
+        if (!found) {
           throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
         }
-        if (file.backend === targetBackend) {
-          skipped.push(fileId);
-          continue;
+        return { file: found, accountId: auth.account.id };
+      });
+
+      if (file.backend === targetBackend) {
+        skipped.push(fileId);
+        continue;
+      }
+      if (isForbiddenSecretBackend(file.access, targetBackend)) {
+        throw new HttpError(400, 'secret-backend-forbidden', '保密文件禁止转移至目标云盘。', {
+          error: 'secret-backend-forbidden',
+        });
+      }
+
+      if (file.backend === 'visuhive' && targetBackend === 'neco-linux') {
+        requireNecoDriveOnline(
+          accountId,
+          '宿主机 neco-drive 离线，暂时无法转移到 neco-linux。',
+        );
+        if (!file.blobId || !FILE_SHA256_RE.test(file.sha256)) {
+          throw new HttpError(400, 'bad-file-state', `文件「${file.title}」缺少云端密文块或 SHA-256，无法转移。`);
         }
-        if (isForbiddenSecretBackend(file.access, targetBackend)) {
-          throw new HttpError(400, 'secret-backend-forbidden', '保密文件禁止转移至目标云盘。', {
-            error: 'secret-backend-forbidden',
-          });
-        }
 
-        if (file.backend === 'visuhive' && targetBackend === 'neco-linux') {
-          requireNecoDriveOnline(
-            auth.account.id,
-            '宿主机 neco-drive 离线，暂时无法转移到 neco-linux。',
-          );
-          if (!file.blobId || !FILE_SHA256_RE.test(file.sha256)) {
-            throw new HttpError(400, 'bad-file-state', `文件「${file.title}」缺少云端密文块或 SHA-256，无法转移。`);
-          }
+        const { promise } = dispatchNecoDriveJob(accountId, {
+          type: 'pull_from_vault',
+          wirePayload: {
+            fileId: file.id,
+            blobId: file.blobId,
+            size: file.size,
+            sha256: file.sha256,
+            chunkCount: computeChunkCount(file.size),
+            chunkPlainBytes: CHUNK_PLAIN_BYTES,
+          },
+          serverMeta: {
+            fileId: file.id,
+            blobId: file.blobId,
+            size: file.size,
+            sha256: file.sha256,
+            chunkCount: computeChunkCount(file.size),
+          },
+        });
+        const pullRes = await promise;
+        const confirmedSourceRef = pullRes.sourceRef;
+        const oldBlobId = file.blobId;
+        const keepAsCache = file.size <= autoCacheMaxBytes;
+        const nowIso = new Date(now()).toISOString();
+        const nextCache = keepAsCache
+          ? {
+              state: 'resident',
+              blobId: oldBlobId,
+              cachedSha256: file.sha256,
+              cachedAt: nowIso,
+              lastAccessedAt: nowIso,
+            }
+          : makeEmptyCache();
 
-          const { promise } = dispatchNecoDriveJob(auth.account.id, {
-            type: 'pull_from_vault',
-            wirePayload: {
-              fileId: file.id,
-              blobId: file.blobId,
-              size: file.size,
-              sha256: file.sha256,
-              chunkCount: computeChunkCount(file.size),
-              chunkPlainBytes: CHUNK_PLAIN_BYTES,
-            },
-            serverMeta: {
-              fileId: file.id,
-              blobId: file.blobId,
-              size: file.size,
-              sha256: file.sha256,
-              chunkCount: computeChunkCount(file.size),
-            },
-          });
-          const pullRes = await promise;
-          const confirmedSourceRef = pullRes.sourceRef;
-          const oldBlobId = file.blobId;
-          const keepAsCache = file.size <= autoCacheMaxBytes;
-          const nowIso = new Date(now()).toISOString();
-          const nextCache = keepAsCache
-            ? {
-                state: 'resident',
-                blobId: oldBlobId,
-                cachedSha256: file.sha256,
-                cachedAt: nowIso,
-                lastAccessedAt: nowIso,
-              }
-            : makeEmptyCache();
-
-          const updated = await updateFilesManifestWithRetry(auth, (files) => {
+        const updated = await runWithAuth((auth) =>
+          updateFilesManifestWithRetry(auth, (files) => {
             const idx = files.findIndex((f) => f.id === fileId);
             if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
             const cur = files[idx];
@@ -4639,47 +4670,53 @@ export function createAiDeskServer(options = {}) {
             };
             nextFiles[idx] = nextItem;
             return { nextFiles, file: nextItem, alreadyDone: false };
-          });
+          }),
+        );
 
-          if (!updated.alreadyDone) {
-            if (keepAsCache) {
-              await evictExternalCacheIfNeeded(auth, {
+        if (!updated.alreadyDone) {
+          if (keepAsCache) {
+            await runWithAuth((auth) =>
+              evictExternalCacheIfNeeded(auth, {
                 protectFileIds: new Set([file.id]),
                 protectBlobIds: new Set([oldBlobId]),
-              }).catch(() => {});
-            } else {
-              await deleteBlobIgnore404(auth, oldBlobId);
-            }
+              }),
+            ).catch(() => {});
+          } else {
+            await runWithAuth((auth) => deleteBlobIgnore404(auth, oldBlobId)).catch(() => {});
           }
-          transferred.push(updated.file);
-          continue;
+        }
+        transferred.push(updated.file);
+        continue;
+      }
+
+      if (file.backend === 'neco-linux' && targetBackend === 'visuhive') {
+        if (file.size > maxFileBytes) {
+          throw new HttpError(
+            413,
+            'blob-too-large',
+            `文件「${file.title}」大小超过 VisuHive 云端单文件上限（${maxFileBytes} 字节）。`,
+            { error: 'blob-too-large' },
+          );
         }
 
-        if (file.backend === 'neco-linux' && targetBackend === 'visuhive') {
-          if (file.size > maxFileBytes) {
-            throw new HttpError(
-              413,
-              'blob-too-large',
-              `文件「${file.title}」大小超过 VisuHive 云端单文件上限（${maxFileBytes} 字节）。`,
-              { error: 'blob-too-large' },
-            );
-          }
+        const canZeroCopy = isCacheResidentAndValid(file);
+        let promotedBlobId = null;
 
-          const canZeroCopy = isCacheResidentAndValid(file);
-          let promotedBlobId = null;
-
-          if (canZeroCopy) {
-            promotedBlobId = file.cache.blobId;
-          } else {
-            requireNecoDriveOnline(
-              auth.account.id,
-              '该文件当前未缓存且宿主机 neco-drive 离线，无法转回 VisuHive 云端主存。',
-            );
-            await evictExternalCacheIfNeeded(auth, {
+        if (canZeroCopy) {
+          promotedBlobId = file.cache.blobId;
+        } else {
+          requireNecoDriveOnline(
+            accountId,
+            '该文件当前未缓存且宿主机 neco-drive 离线，无法转回 VisuHive 云端主存。',
+          );
+          await runWithAuth((auth) =>
+            evictExternalCacheIfNeeded(auth, {
               neededBytes: file.size,
               isCacheAdd: false,
-            }).catch(() => {});
+            }),
+          ).catch(() => {});
 
+          const { uploadId, newBlobId, chunkCount } = await runWithAuth(async (auth) => {
             const curUsage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
               usedBytes: 0,
               limitBytes: maxAccountBlobBytes,
@@ -4694,49 +4731,56 @@ export function createAiDeskServer(options = {}) {
               });
             }
 
-            const newBlobId = `blob_${randomBytes(16).toString('hex')}`;
-            const chunkCount = computeChunkCount(file.size);
+            const blobIdCandidate = `blob_${randomBytes(16).toString('hex')}`;
+            const cc = computeChunkCount(file.size);
             const upload = await vault.initBlobUpload(auth.accessToken, {
-              blobId: newBlobId,
+              blobId: blobIdCandidate,
               totalPlainBytes: file.size,
-              chunkCount,
+              chunkCount: cc,
             });
-            try {
-              const { promise } = dispatchNecoDriveJob(auth.account.id, {
-                type: 'push_to_vault',
-                wirePayload: {
-                  fileId: file.id,
-                  sourceRef: file.sourceRef,
-                  size: file.size,
-                  sha256: file.sha256,
-                  chunkCount,
-                  chunkPlainBytes: CHUNK_PLAIN_BYTES,
-                },
-                serverMeta: {
-                  fileId: file.id,
-                  sourceRef: file.sourceRef,
-                  size: file.size,
-                  sha256: file.sha256,
-                  chunkCount,
-                  uploadId: upload.uploadId,
-                  blobId: newBlobId,
-                },
-                onTimeoutCleanup: () => vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {}),
-              });
-              await promise;
-              promotedBlobId = newBlobId;
-            } catch (err) {
-              await vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {});
-              throw err;
-            }
-          }
+            return { uploadId: upload.uploadId, newBlobId: blobIdCandidate, chunkCount: cc };
+          });
 
-          const oldSourceRef = file.sourceRef;
-          const nowIso = new Date(now()).toISOString();
+          const abortTransferUploadFresh = () =>
+            runWithAuth((auth) => vault.abortBlobUpload(auth.accessToken, uploadId)).catch(() => {});
 
-          let updated;
           try {
-            updated = await updateFilesManifestWithRetry(auth, (files) => {
+            const { promise } = dispatchNecoDriveJob(accountId, {
+              type: 'push_to_vault',
+              wirePayload: {
+                fileId: file.id,
+                sourceRef: file.sourceRef,
+                size: file.size,
+                sha256: file.sha256,
+                chunkCount,
+                chunkPlainBytes: CHUNK_PLAIN_BYTES,
+              },
+              serverMeta: {
+                fileId: file.id,
+                sourceRef: file.sourceRef,
+                size: file.size,
+                sha256: file.sha256,
+                chunkCount,
+                uploadId,
+                blobId: newBlobId,
+              },
+              onTimeoutCleanup: abortTransferUploadFresh,
+            });
+            await promise;
+            promotedBlobId = newBlobId;
+          } catch (err) {
+            await abortTransferUploadFresh();
+            throw err;
+          }
+        }
+
+        const oldSourceRef = file.sourceRef;
+        const nowIso = new Date(now()).toISOString();
+
+        let updated;
+        try {
+          updated = await runWithAuth((auth) =>
+            updateFilesManifestWithRetry(auth, (files) => {
               const idx = files.findIndex((f) => f.id === fileId);
               if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
               const cur = files[idx];
@@ -4777,53 +4821,53 @@ export function createAiDeskServer(options = {}) {
                 && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === oldSourceRef),
               );
               return { nextFiles, file: nextItem, shouldGcOldRef, staleCacheBlobId, alreadyDone: false };
-            });
-          } catch (err) {
-            if (!canZeroCopy && promotedBlobId) {
-              await deleteBlobIgnore404(auth, promotedBlobId);
-            }
-            throw err;
+            }),
+          );
+        } catch (err) {
+          if (!canZeroCopy && promotedBlobId) {
+            await runWithAuth((auth) => deleteBlobIgnore404(auth, promotedBlobId)).catch(() => {});
           }
-
-          if (updated.alreadyDone) {
-            if (!canZeroCopy && promotedBlobId && updated.file.blobId !== promotedBlobId) {
-              await deleteBlobIgnore404(auth, promotedBlobId);
-            }
-          } else {
-            cacheTouchTimestamps.delete(`${auth.account.id}:${fileId}`);
-            if (updated.staleCacheBlobId) {
-              await deleteBlobIgnore404(auth, updated.staleCacheBlobId);
-            }
-            if (updated.shouldGcOldRef && isNecoDriveOnline(auth.account.id)) {
-              await dispatchNecoDriveJob(auth.account.id, {
-                type: 'gc_blobs',
-                wirePayload: { unreferencedSourceRefs: [oldSourceRef] },
-              }).promise.catch(() => {});
-            }
-          }
-
-          transferred.push(updated.file);
-          continue;
+          throw err;
         }
 
-        throw new HttpError(400, 'unsupported-backend', `暂不支持从 ${file.backend} 转移到 ${targetBackend}。`, {
-          error: 'unsupported-backend',
-        });
+        if (updated.alreadyDone) {
+          if (!canZeroCopy && promotedBlobId && updated.file.blobId !== promotedBlobId) {
+            await runWithAuth((auth) => deleteBlobIgnore404(auth, promotedBlobId)).catch(() => {});
+          }
+        } else {
+          cacheTouchTimestamps.delete(`${accountId}:${fileId}`);
+          if (updated.staleCacheBlobId) {
+            await runWithAuth((auth) => deleteBlobIgnore404(auth, updated.staleCacheBlobId)).catch(() => {});
+          }
+          if (updated.shouldGcOldRef && isNecoDriveOnline(accountId)) {
+            await dispatchNecoDriveJob(accountId, {
+              type: 'gc_blobs',
+              wirePayload: { unreferencedSourceRefs: [oldSourceRef] },
+            }).promise.catch(() => {});
+          }
+        }
+
+        transferred.push(updated.file);
+        continue;
       }
 
-      const usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
-        usedBytes: 0,
-        limitBytes: maxAccountBlobBytes,
-        blobCount: 0,
-        maxFileBytes,
-      }));
-      return {
-        ok: true,
-        transferred,
-        skipped,
-        usage,
-      };
-    });
+      throw new HttpError(400, 'unsupported-backend', `暂不支持从 ${file.backend} 转移到 ${targetBackend}。`, {
+        error: 'unsupported-backend',
+      });
+    }
+
+    const usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => ({
+      usedBytes: 0,
+      limitBytes: maxAccountBlobBytes,
+      blobCount: 0,
+      maxFileBytes,
+    }));
+    const result = {
+      ok: true,
+      transferred,
+      skipped,
+      usage,
+    };
 
     sendJson(res, 200, result);
   }
@@ -4849,14 +4893,19 @@ export function createAiDeskServer(options = {}) {
     req.on('aborted', abortIfEarlyClose);
 
     try {
-      const ctx = await withVaultAuth(sessionToken, async (auth) => {
+      const runWithBrowserAuth = (fn) => withVaultAuth(sessionToken, fn);
+      const { file, accountId } = await runWithBrowserAuth(async (auth) => {
         const snap = await readFilesManifestSafe(auth);
-        const file = snap.files.find((f) => f.id === fileId);
-        if (!file) {
+        const found = snap.files.find((f) => f.id === fileId);
+        if (!found) {
           throw new HttpError(404, 'not-found', '找不到该文件。');
         }
+        return { file: found, accountId: auth.account.id };
+      });
 
-        const targetBlobId = await resolveReadableBlobId(auth, file, { usePreview });
+      const targetBlobId = await resolveReadableBlobId(runWithBrowserAuth, accountId, file, { usePreview });
+
+      const ctx = await runWithBrowserAuth(async (auth) => {
 
         // 严格 RFC token/token MIME 白名单清洗，非法值一律回退 application/octet-stream，防 Header 注入与 500
         const effectiveMime = usePreview
@@ -4998,7 +5047,6 @@ export function createAiDeskServer(options = {}) {
 
       const {
         auth,
-        targetBlobId,
         baseHeaders,
         streamRes,
         isPartial,
