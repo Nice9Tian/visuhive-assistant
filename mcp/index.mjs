@@ -13,6 +13,7 @@ import {
 } from './notebook-tools.mjs';
 import {
   visuhiveFileListTool,
+  visuhiveFileUpdateTool,
   visuhiveFileDeleteTool,
 } from './file-tools.mjs';
 import {
@@ -37,7 +38,7 @@ export const ASSISTANT_INSTRUCTIONS =
   + '用户说「记住」「写到记忆里」「查一下你记得的」「长期记忆」时，必须使用独立的 visuhive_memory_* 工具（visuhive_memory_list / visuhive_memory_read / visuhive_memory_write / visuhive_memory_delete），不要将 AI 长期记忆混写入普通记事本（visuhive_notebook_*）。'
   + '新会话需要加载用户长期记忆时，可直接调用无参的 visuhive_memory_read({}) 一次性读取全部置顶核心记忆与其余记忆索引。'
   + '凡涉及提醒、闹钟、定时任务、周期任务，必须使用 visuhive_schedule_create / visuhive_schedule_list / visuhive_schedule_update / visuhive_schedule_delete，严禁使用 CLI 自带的本地定时或自动化工具；创建或修改计划任务后请附上 https://visuhive.com/ai-desk/schedules 链接方便用户在网页端查看或管理。'
-  + '大文件（PPT、PDF、图片、压缩包等）可用 visuhive_file_list 查看清单与空间配额、用 visuhive_file_delete 删除（本机 CLI 桥还提供 visuhive_file_upload / visuhive_file_download / visuhive_notebook_export）。'
+  + '大文件（PPT、PDF、图片、压缩包等）可用 visuhive_file_list 查看清单与空间配额、用 visuhive_file_update 单条或批量更新元数据（标题、分组、摘要；受保护文件仅允许修改或清空摘要，禁止修改标题/分组）、用 visuhive_file_delete 删除（本机 CLI 桥还提供 visuhive_file_upload / visuhive_file_download / visuhive_notebook_export）。'
   + '记事本、文件、记忆与计划任务工具返回结果中均带有在线查看链接（https://visuhive.com/ai-desk/item/<id>、https://visuhive.com/ai-desk/file/<id>、https://visuhive.com/ai-desk/memory/<id>、https://visuhive.com/ai-desk/schedules），在回复用户时可附上对应链接方便用户点击查看或管理。';
 
 export function createAssistantPlugin(options = {}) {
@@ -78,6 +79,7 @@ export function createAssistantPlugin(options = {}) {
       visuhiveNotebookDiffTool,
       visuhiveNotebookRecentChangesTool,
       visuhiveFileListTool,
+      visuhiveFileUpdateTool,
       visuhiveFileDeleteTool,
       visuhiveMemoryListTool,
       visuhiveMemoryReadTool,
@@ -145,9 +147,11 @@ export {
 } from './history.mjs';
 export {
   FILES_MANIFEST_KEY,
+  MAX_BATCH_FILE_UPDATES,
   fileUrl,
   formatBytes,
   visuhiveFileListTool,
+  visuhiveFileUpdateTool,
   visuhiveFileDeleteTool,
 } from './file-tools.mjs';
 export {
