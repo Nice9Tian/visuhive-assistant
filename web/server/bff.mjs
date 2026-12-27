@@ -1099,6 +1099,43 @@ export function createAiDeskServer(options = {}) {
     return { jobId, promise };
   }
 
+  function emptyBlobUsage() {
+    return { usedBytes: 0, limitBytes: maxAccountBlobBytes, blobCount: 0, maxFileBytes };
+  }
+
+  function dispatchPullFromVault(accountId, { fileId, blobId, size, sha256 }) {
+    const chunkCount = computeChunkCount(size);
+    return dispatchNecoDriveJob(accountId, {
+      type: 'pull_from_vault',
+      wirePayload: { fileId, blobId, size, sha256, chunkCount, chunkPlainBytes: CHUNK_PLAIN_BYTES },
+      serverMeta: { fileId, blobId, size, sha256, chunkCount },
+    });
+  }
+
+  function dispatchPushToVault(accountId, { fileId, sourceRef, size, sha256, chunkCount, uploadId, blobId, onTimeoutCleanup }) {
+    return dispatchNecoDriveJob(accountId, {
+      type: 'push_to_vault',
+      wirePayload: { fileId, sourceRef, size, sha256, chunkCount, chunkPlainBytes: CHUNK_PLAIN_BYTES },
+      serverMeta: { fileId, sourceRef, size, sha256, chunkCount, uploadId, blobId },
+      onTimeoutCleanup,
+    });
+  }
+
+  function assertFileReplaceAllowed(auth, existing, isMcp) {
+    if (!existing) return;
+    if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+      throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', { error: 'secret-forbidden' });
+    }
+    if (existing.protected === true) {
+      throw new HttpError(
+        403,
+        'file-protected',
+        '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+        { error: 'file-protected' },
+      );
+    }
+  }
+
   function closeAllNecoDriveStates() {
     for (const state of necoDriveStates.values()) {
       if (state.waitingPoller) {
@@ -1444,12 +1481,7 @@ export function createAiDeskServer(options = {}) {
     auth,
     { neededBytes = 0, isCacheAdd = false, protectFileIds = new Set(), protectBlobIds = new Set() } = {},
   ) {
-    const usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
-      usedBytes: 0,
-      limitBytes: maxAccountBlobBytes,
-      blobCount: 0,
-      maxFileBytes,
-    }));
+    const usage = await vault.getBlobUsage(auth.accessToken).catch(emptyBlobUsage);
     const vaultLimit = usage.limitBytes > 0 ? usage.limitBytes : maxAccountBlobBytes;
     const vaultSoftCap = Math.max(0, vaultLimit - primaryHeadroomBytes);
 
@@ -1608,28 +1640,16 @@ export function createAiDeskServer(options = {}) {
         runWithAuth((auth) => vault.abortBlobUpload(auth.accessToken, upload.uploadId)).catch(() => {});
 
       try {
-        const { promise } = dispatchNecoDriveJob(accountId, {
-          type: 'push_to_vault',
-          wirePayload: {
-            fileId: file.id,
-            sourceRef: file.sourceRef,
-            size: file.size,
-            sha256: file.sha256,
-            chunkCount,
-            chunkPlainBytes: CHUNK_PLAIN_BYTES,
-          },
-          serverMeta: {
-            fileId: file.id,
-            sourceRef: file.sourceRef,
-            size: file.size,
-            sha256: file.sha256,
-            chunkCount,
-            uploadId: upload.uploadId,
-            blobId: cacheBlobId,
-          },
+        await dispatchPushToVault(accountId, {
+          fileId: file.id,
+          sourceRef: file.sourceRef,
+          size: file.size,
+          sha256: file.sha256,
+          chunkCount,
+          uploadId: upload.uploadId,
+          blobId: cacheBlobId,
           onTimeoutCleanup: abortUploadFresh,
-        });
-        await promise;
+        }).promise;
       } catch (err) {
         await abortUploadFresh();
         throw err;
@@ -3112,19 +3132,7 @@ export function createAiDeskServer(options = {}) {
         if (!existing) {
           throw new HttpError(404, 'not-found', `要替换的文件不存在：${replaceId}`);
         }
-        if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
-          throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
-            error: 'secret-forbidden',
-          });
-        }
-        if (existing.protected === true) {
-          throw new HttpError(
-            403,
-            'file-protected',
-            '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
-            { error: 'file-protected' },
-          );
-        }
+        assertFileReplaceAllowed(auth, existing, isMcp);
         if (existing.backend === 'neco-linux') {
           requireNecoDriveOnline(
             auth.account.id,
@@ -3276,22 +3284,12 @@ export function createAiDeskServer(options = {}) {
         const preSnap = await readFilesManifestSafe(auth);
         existing = preSnap.files.find((f) => f.id === replaceId) || null;
         if (existing) {
-          if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+          try {
+            assertFileReplaceAllowed(auth, existing, isMcp);
+          } catch (err) {
             await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
             if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
-            throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
-              error: 'secret-forbidden',
-            });
-          }
-          if (existing.protected === true) {
-            await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
-            if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
-            throw new HttpError(
-              403,
-              'file-protected',
-              '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
-              { error: 'file-protected' },
-            );
+            throw err;
           }
         }
       }
@@ -3335,25 +3333,12 @@ export function createAiDeskServer(options = {}) {
 
       let newSourceRef;
       try {
-        const { promise } = dispatchNecoDriveJob(accountId, {
-          type: 'pull_from_vault',
-          wirePayload: {
-            fileId: existingBefore.id,
-            blobId,
-            size,
-            sha256,
-            chunkCount: computeChunkCount(size),
-            chunkPlainBytes: CHUNK_PLAIN_BYTES,
-          },
-          serverMeta: {
-            fileId: existingBefore.id,
-            blobId,
-            size,
-            sha256,
-            chunkCount: computeChunkCount(size),
-          },
-        });
-        const pullRes = await promise;
+        const pullRes = await dispatchPullFromVault(accountId, {
+          fileId: existingBefore.id,
+          blobId,
+          size,
+          sha256,
+        }).promise;
         newSourceRef = pullRes.sourceRef;
       } catch (err) {
         await cleanupCommittedBlobsFresh();
@@ -3362,13 +3347,7 @@ export function createAiDeskServer(options = {}) {
 
       const keepAsCache = size <= autoCacheMaxBytes;
       const nextCache = keepAsCache
-        ? {
-            state: 'resident',
-            blobId,
-            cachedSha256: sha256,
-            cachedAt: nowIso,
-            lastAccessedAt: nowIso,
-          }
+        ? { state: 'resident', blobId, cachedSha256: sha256, cachedAt: nowIso, lastAccessedAt: nowIso }
         : makeEmptyCache();
 
       let updated;
@@ -3381,19 +3360,7 @@ export function createAiDeskServer(options = {}) {
             if (!existing) {
               throw new HttpError(404, 'not-found', `要替换的文件不存在：${newId}`);
             }
-            if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
-              throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
-                error: 'secret-forbidden',
-              });
-            }
-            if (existing.protected === true) {
-              throw new HttpError(
-                403,
-                'file-protected',
-                '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
-                { error: 'file-protected' },
-              );
-            }
+            assertFileReplaceAllowed(auth, existing, isMcp);
             const orphanOldCacheBlobId = existing.cache?.blobId && existing.cache.blobId !== (keepAsCache ? blobId : null)
               ? existing.cache.blobId
               : null;
@@ -3461,12 +3428,7 @@ export function createAiDeskServer(options = {}) {
           wirePayload: { unreferencedSourceRefs: [updated.oldSourceRefToGc] },
         }).promise.catch(() => {});
       }
-      usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => usage || ({
-        usedBytes: 0,
-        limitBytes: maxAccountBlobBytes,
-        blobCount: 0,
-        maxFileBytes,
-      }));
+      usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => usage || emptyBlobUsage());
       result = {
         ok: true,
         file: updated.file,
@@ -3482,21 +3444,7 @@ export function createAiDeskServer(options = {}) {
             const nextFiles = files.map((f) => ({ ...f }));
             const idx = nextFiles.findIndex((f) => f.id === newId);
             const existing = idx >= 0 ? nextFiles[idx] : null;
-            if (existing) {
-              if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
-                throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
-                  error: 'secret-forbidden',
-                });
-              }
-              if (existing.protected === true) {
-                throw new HttpError(
-                  403,
-                  'file-protected',
-                  '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
-                  { error: 'file-protected' },
-                );
-              }
-            }
+            assertFileReplaceAllowed(auth, existing, isMcp);
             const orphanOldPreviewBlobId = existing?.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId
               ? existing.previewBlobId
               : null;
@@ -3540,12 +3488,7 @@ export function createAiDeskServer(options = {}) {
       }
 
       if (!usage) {
-        usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => ({
-          usedBytes: 0,
-          limitBytes: maxAccountBlobBytes,
-          blobCount: 0,
-          maxFileBytes,
-        }));
+        usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(emptyBlobUsage);
       }
 
       result = {
@@ -4340,12 +4283,7 @@ export function createAiDeskServer(options = {}) {
     const result = await withVaultAuth(sessionToken, async (auth) => {
       const [snap, usage] = await Promise.all([
         readFilesManifestSafe(auth),
-        vault.getBlobUsage(auth.accessToken).catch(() => ({
-          usedBytes: 0,
-          limitBytes: maxAccountBlobBytes,
-          blobCount: 0,
-          maxFileBytes,
-        })),
+        vault.getBlobUsage(auth.accessToken).catch(emptyBlobUsage),
       ]);
       const sorted = sortFilesByUpdatedDesc(snap.files);
       return {
@@ -4525,12 +4463,7 @@ export function createAiDeskServer(options = {}) {
       }
 
       if (!usage) {
-        usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
-          usedBytes: 0,
-          limitBytes: maxAccountBlobBytes,
-          blobCount: 0,
-          maxFileBytes,
-        }));
+        usage = await vault.getBlobUsage(auth.accessToken).catch(emptyBlobUsage);
       }
       return {
         ok: true,
@@ -4612,37 +4545,18 @@ export function createAiDeskServer(options = {}) {
           throw new HttpError(400, 'bad-file-state', `文件「${file.title}」缺少云端密文块或 SHA-256，无法转移。`);
         }
 
-        const { promise } = dispatchNecoDriveJob(accountId, {
-          type: 'pull_from_vault',
-          wirePayload: {
-            fileId: file.id,
-            blobId: file.blobId,
-            size: file.size,
-            sha256: file.sha256,
-            chunkCount: computeChunkCount(file.size),
-            chunkPlainBytes: CHUNK_PLAIN_BYTES,
-          },
-          serverMeta: {
-            fileId: file.id,
-            blobId: file.blobId,
-            size: file.size,
-            sha256: file.sha256,
-            chunkCount: computeChunkCount(file.size),
-          },
-        });
-        const pullRes = await promise;
+        const pullRes = await dispatchPullFromVault(accountId, {
+          fileId: file.id,
+          blobId: file.blobId,
+          size: file.size,
+          sha256: file.sha256,
+        }).promise;
         const confirmedSourceRef = pullRes.sourceRef;
         const oldBlobId = file.blobId;
         const keepAsCache = file.size <= autoCacheMaxBytes;
         const nowIso = new Date(now()).toISOString();
         const nextCache = keepAsCache
-          ? {
-              state: 'resident',
-              blobId: oldBlobId,
-              cachedSha256: file.sha256,
-              cachedAt: nowIso,
-              lastAccessedAt: nowIso,
-            }
+          ? { state: 'resident', blobId: oldBlobId, cachedSha256: file.sha256, cachedAt: nowIso, lastAccessedAt: nowIso }
           : makeEmptyCache();
 
         const updated = await runWithAuth((auth) =>
@@ -4717,12 +4631,7 @@ export function createAiDeskServer(options = {}) {
           ).catch(() => {});
 
           const { uploadId, newBlobId, chunkCount } = await runWithAuth(async (auth) => {
-            const curUsage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
-              usedBytes: 0,
-              limitBytes: maxAccountBlobBytes,
-              blobCount: 0,
-              maxFileBytes,
-            }));
+            const curUsage = await vault.getBlobUsage(auth.accessToken).catch(emptyBlobUsage);
             const needEnc = computeTotalEncBytes(file.size);
             const limit = curUsage.limitBytes > 0 ? curUsage.limitBytes : maxAccountBlobBytes;
             if ((Number(curUsage.usedBytes) || 0) + needEnc > limit) {
@@ -4745,28 +4654,16 @@ export function createAiDeskServer(options = {}) {
             runWithAuth((auth) => vault.abortBlobUpload(auth.accessToken, uploadId)).catch(() => {});
 
           try {
-            const { promise } = dispatchNecoDriveJob(accountId, {
-              type: 'push_to_vault',
-              wirePayload: {
-                fileId: file.id,
-                sourceRef: file.sourceRef,
-                size: file.size,
-                sha256: file.sha256,
-                chunkCount,
-                chunkPlainBytes: CHUNK_PLAIN_BYTES,
-              },
-              serverMeta: {
-                fileId: file.id,
-                sourceRef: file.sourceRef,
-                size: file.size,
-                sha256: file.sha256,
-                chunkCount,
-                uploadId,
-                blobId: newBlobId,
-              },
+            await dispatchPushToVault(accountId, {
+              fileId: file.id,
+              sourceRef: file.sourceRef,
+              size: file.size,
+              sha256: file.sha256,
+              chunkCount,
+              uploadId,
+              blobId: newBlobId,
               onTimeoutCleanup: abortTransferUploadFresh,
-            });
-            await promise;
+            }).promise;
             promotedBlobId = newBlobId;
           } catch (err) {
             await abortTransferUploadFresh();
@@ -4856,12 +4753,7 @@ export function createAiDeskServer(options = {}) {
       });
     }
 
-    const usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(() => ({
-      usedBytes: 0,
-      limitBytes: maxAccountBlobBytes,
-      blobCount: 0,
-      maxFileBytes,
-    }));
+    const usage = await runWithAuth((auth) => vault.getBlobUsage(auth.accessToken)).catch(emptyBlobUsage);
     const result = {
       ok: true,
       transferred,
