@@ -89,6 +89,9 @@ export const PRIMARY_HEADROOM_BYTES = 256 * 1024 * 1024; // 256 MiB
 export const NECO_DRIVE_ONLINE_WINDOW_MS = 45_000;
 export const NECO_DRIVE_MAX_WAIT_MS = 25_000;
 export const NECO_DRIVE_JOB_TIMEOUT_MS = 180_000;
+const CACHE_TOUCH_DEBOUNCE_MS = 60_000;
+const CACHE_TOUCH_MAX_ENTRIES = 2000;
+const NECO_DRIVE_STATES_MAX = 500;
 const MAX_TRANSFER_IDS = 50;
 const CUSTOM_FILE_ID_RE = /^file_[a-zA-Z0-9_-]{4,80}$/;
 const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{20,200}$/;
@@ -915,10 +918,57 @@ export function createAiDeskServer(options = {}) {
   // ---------------- neco-drive 按 accountId 隔离的连接态、长轮询与任务队列 ----------------
   const necoDriveStates = new Map();
   const cacheTouchTimestamps = new Map(); // `${accountId}:${fileId}` -> lastTouchMs
+  const necoDriveIdleEvictMs = Math.max(necoDriveOnlineWindowMs * 4, 5 * 60_000);
+
+  function pruneCacheTouchTimestamps(nowMs) {
+    for (const [k, ts] of cacheTouchTimestamps.entries()) {
+      if (nowMs - ts >= CACHE_TOUCH_DEBOUNCE_MS) {
+        cacheTouchTimestamps.delete(k);
+      }
+    }
+    while (cacheTouchTimestamps.size >= CACHE_TOUCH_MAX_ENTRIES) {
+      const oldestKey = cacheTouchTimestamps.keys().next().value;
+      if (oldestKey === undefined) break;
+      cacheTouchTimestamps.delete(oldestKey);
+    }
+  }
+
+  function isNecoDriveStateIdle(state) {
+    return (
+      state.waitingPoller === null
+      && state.pendingJobs.length === 0
+      && state.activeJobs.size === 0
+      && state.inflightCacheFills.size === 0
+    );
+  }
+
+  function pruneIdleNecoDriveStates(nowMs, excludeAccountId = null) {
+    for (const [acctId, st] of necoDriveStates.entries()) {
+      if (acctId === excludeAccountId) continue;
+      if (!isNecoDriveStateIdle(st)) continue;
+      if (st.lastSeenAtMs === 0 || nowMs - st.lastSeenAtMs > necoDriveIdleEvictMs) {
+        necoDriveStates.delete(acctId);
+      }
+    }
+    if (necoDriveStates.size >= NECO_DRIVE_STATES_MAX) {
+      const idleEntries = [];
+      for (const [acctId, st] of necoDriveStates.entries()) {
+        if (acctId !== excludeAccountId && isNecoDriveStateIdle(st)) {
+          idleEntries.push([acctId, st.lastSeenAtMs]);
+        }
+      }
+      idleEntries.sort((a, b) => a[1] - b[1]);
+      for (const [acctId] of idleEntries) {
+        if (necoDriveStates.size < NECO_DRIVE_STATES_MAX) break;
+        necoDriveStates.delete(acctId);
+      }
+    }
+  }
 
   function getNecoDriveState(accountId) {
     let state = necoDriveStates.get(accountId);
     if (!state) {
+      pruneIdleNecoDriveStates(now(), accountId);
       state = {
         lastSeenAtMs: 0,
         nodeId: null,
@@ -1317,6 +1367,9 @@ export function createAiDeskServer(options = {}) {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const snap = await readFilesManifestSafe(auth);
       const outcome = mutator(snap.files, snap.manifest);
+      if (outcome.skipWrite) {
+        return { version: snap.version, ...outcome };
+      }
       const nextPayload = {
         ...(isPlainObject(snap.manifest) ? snap.manifest : {}),
         version: snap.manifest?.version ?? 1,
@@ -1429,6 +1482,7 @@ export function createAiDeskServer(options = {}) {
         });
 
       const pickedBlobIds = [];
+      const pickedFileIds = [];
       for (const victim of candidates) {
         if (totalCacheBytes <= externalCacheBudgetBytes && projectedVaultUsed <= vaultSoftCap) break;
         const oldBlobId = victim.cache.blobId;
@@ -1436,6 +1490,7 @@ export function createAiDeskServer(options = {}) {
         totalCacheBytes = Math.max(0, totalCacheBytes - (Number(victim.size) || 0));
         projectedVaultUsed = Math.max(0, projectedVaultUsed - (Number(victim.size) || 0));
         if (oldBlobId) pickedBlobIds.push(oldBlobId);
+        pickedFileIds.push(victim.id);
       }
 
       if (pickedBlobIds.length === 0) {
@@ -1452,6 +1507,9 @@ export function createAiDeskServer(options = {}) {
       try {
         await vault.put(auth.accessToken, FILES_MANIFEST_KEY, snap.version, sealed);
         evictedBlobIds = pickedBlobIds;
+        for (const fid of pickedFileIds) {
+          cacheTouchTimestamps.delete(`${auth.account.id}:${fid}`);
+        }
         break;
       } catch (err) {
         if (err instanceof VaultConflictError && attempt < 3) continue;
@@ -1465,19 +1523,23 @@ export function createAiDeskServer(options = {}) {
     return { evictedBlobIds };
   }
 
-  /** 异步最佳努力刷新外部缓存文件的 lastAccessedAt（60 秒防抖，不阻塞下载流）。 */
+  /** 异步最佳努力刷新外部缓存文件的 lastAccessedAt（60 秒防抖 + 容量上限回收，不阻塞下载流）。 */
   function touchExternalCacheAccessBestEffort(auth, fileId) {
     const key = `${auth.account.id}:${fileId}`;
     const nowMs = now();
-    const prev = cacheTouchTimestamps.get(key) || 0;
-    if (nowMs - prev < 60_000) return;
+    const prev = cacheTouchTimestamps.get(key);
+    if (prev !== undefined && nowMs - prev < CACHE_TOUCH_DEBOUNCE_MS) return;
+    if (prev !== undefined) {
+      cacheTouchTimestamps.delete(key);
+    }
+    pruneCacheTouchTimestamps(nowMs);
     cacheTouchTimestamps.set(key, nowMs);
     const nowIso = new Date(nowMs).toISOString();
     void updateFilesManifestWithRetry(auth, (files) => {
       const idx = files.findIndex((f) => f.id === fileId);
-      if (idx < 0) return { nextFiles: files };
+      if (idx < 0) return { skipWrite: true, nextFiles: files };
       const cur = files[idx];
-      if (!isCacheResidentAndValid(cur)) return { nextFiles: files };
+      if (!isCacheResidentAndValid(cur)) return { skipWrite: true, nextFiles: files };
       const nextFiles = files.map((f) => ({ ...f }));
       nextFiles[idx] = {
         ...cur,
@@ -3997,14 +4059,82 @@ export function createAiDeskServer(options = {}) {
       const state = getNecoDriveState(auth.account.id);
       state.lastSeenAtMs = now();
 
+      const resolveImportTarget = (files) => {
+        if (customId) {
+          const byIdIdx = files.findIndex((f) => f.id === customId);
+          if (byIdIdx >= 0) {
+            if (files[byIdIdx].backend !== 'neco-linux') {
+              throw new HttpError(
+                409,
+                'id-conflict',
+                `文件 id「${customId}」已存在于其他存储后端（${files[byIdIdx].backend}），禁止重复注册。`,
+                { error: 'id-conflict' },
+              );
+            }
+            return byIdIdx;
+          }
+        }
+        return files.findIndex(
+          (f) =>
+            f.backend === 'neco-linux'
+            && f.sha256 === sha256
+            && (f.group || '') === (group || '')
+            && f.title === title,
+        );
+      };
+
+      const assertCanMutateExisting = (existing) => {
+        if (!existing) return;
+        if (existing.protected === true) {
+          throw new HttpError(
+            403,
+            'file-protected',
+            '该文件已开启防修改保护（protected），禁止通过 import-register 覆盖或修改。请先在 AI Desk 网页端手动解除保护。',
+            { error: 'file-protected' },
+          );
+        }
+        if (body.protected !== undefined && isProtected !== Boolean(existing.protected)) {
+          throw new HttpError(
+            403,
+            'file-protected',
+            '仅限 AI Desk 网页端修改既有文件的防修改保护（protected）状态。',
+            { error: 'file-protected' },
+          );
+        }
+        if (body.access !== undefined && access !== (existing.access || 'normal')) {
+          throw new HttpError(
+            403,
+            'file-protected',
+            '仅限 AI Desk 网页端修改既有文件的保密级别（access）。',
+            { error: 'file-protected' },
+          );
+        }
+      };
+
+      // 提交缓存块前先预检 ID 冲突与保护锁，拦截时立即取消未提交分块上传
+      try {
+        const preSnap = await readFilesManifestSafe(auth);
+        const preIdx = resolveImportTarget(preSnap.files);
+        if (preIdx >= 0) {
+          assertCanMutateExisting(preSnap.files[preIdx]);
+        }
+      } catch (err) {
+        if (cacheUpload) {
+          await vault.abortBlobUpload(auth.accessToken, cacheUpload.uploadId).catch(() => {});
+        }
+        throw err;
+      }
+
       const nowIso = new Date(now()).toISOString();
       let cache = makeEmptyCache();
+      let cacheUploadCommitted = false;
       if (cacheUpload) {
         await evictExternalCacheIfNeeded(auth, {
           neededBytes: size,
           isCacheAdd: true,
         }).catch(() => {});
         await vault.completeBlobUpload(auth.accessToken, cacheUpload.uploadId);
+        cacheUploadCommitted = true;
         cache = {
           state: 'resident',
           blobId: cacheUpload.blobId,
@@ -4015,57 +4145,66 @@ export function createAiDeskServer(options = {}) {
       }
 
       let replacedOldCacheBlobId = null;
-      const updated = await updateFilesManifestWithRetry(auth, (files) => {
-        const nextFiles = files.map((f) => ({ ...f }));
-        let idx = nextFiles.findIndex(
-          (f) =>
-            f.backend === 'neco-linux'
-            && f.sha256 === sha256
-            && (f.group || '') === (group || '')
-            && f.title === title,
-        );
-        if (idx < 0 && customId) {
-          idx = nextFiles.findIndex((f) => f.id === customId && f.backend === 'neco-linux');
-        }
+      let updated;
+      try {
+        updated = await updateFilesManifestWithRetry(auth, (files) => {
+          const nextFiles = files.map((f) => ({ ...f }));
+          const idx = resolveImportTarget(nextFiles);
+          const deduplicated = idx >= 0;
+          const existing = deduplicated ? nextFiles[idx] : null;
+          assertCanMutateExisting(existing);
 
-        const deduplicated = idx >= 0;
-        const existing = deduplicated ? nextFiles[idx] : null;
-        if (existing?.cache?.blobId && cacheUpload && existing.cache.blobId !== cacheUpload.blobId) {
-          replacedOldCacheBlobId = existing.cache.blobId;
-        }
-        const effectiveCache = cacheUpload
-          ? cache
-          : (existing?.cache ? { ...existing.cache } : makeEmptyCache());
+          if (!deduplicated && customId && nextFiles.some((f) => f.id === customId)) {
+            throw new HttpError(
+              409,
+              'id-conflict',
+              `文件 id「${customId}」已存在，禁止重复注册。`,
+              { error: 'id-conflict' },
+            );
+          }
 
-        const entry = {
-          id: existing ? existing.id : (customId || `file_${randomBytes(8).toString('hex')}`),
-          backend: 'neco-linux',
-          sourceRef,
-          blobId: null,
-          rev: existing ? (existing.rev || 1) + 1 : 1,
-          protected: body.protected !== undefined ? isProtected : Boolean(existing?.protected),
-          access: body.access !== undefined ? access : (existing?.access || 'normal'),
-          cache: effectiveCache,
-          title,
-          fileName,
-          mimeType,
-          size,
-          sha256,
-          ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
-          ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
-          previewBlobId: existing?.previewBlobId ?? null,
-          ...(existing?.previewSize !== undefined ? { previewSize: existing.previewSize } : {}),
-          createdAt: existing?.createdAt || nowIso,
-          updatedAt: nowIso,
-        };
+          if (existing?.cache?.blobId && cacheUpload && existing.cache.blobId !== cacheUpload.blobId) {
+            replacedOldCacheBlobId = existing.cache.blobId;
+          }
+          const effectiveCache = cacheUpload
+            ? cache
+            : (existing?.cache ? { ...existing.cache } : makeEmptyCache());
 
-        if (deduplicated) {
-          nextFiles[idx] = entry;
-        } else {
-          nextFiles.push(entry);
+          const entry = {
+            id: existing ? existing.id : (customId || `file_${randomBytes(8).toString('hex')}`),
+            backend: 'neco-linux',
+            sourceRef,
+            blobId: null,
+            rev: existing ? (existing.rev || 1) + 1 : 1,
+            protected: existing ? Boolean(existing.protected) : isProtected,
+            access: existing ? (existing.access || 'normal') : access,
+            cache: effectiveCache,
+            title,
+            fileName,
+            mimeType,
+            size,
+            sha256,
+            ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
+            ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
+            previewBlobId: existing?.previewBlobId ?? null,
+            ...(existing?.previewSize !== undefined ? { previewSize: existing.previewSize } : {}),
+            createdAt: existing?.createdAt || nowIso,
+            updatedAt: nowIso,
+          };
+
+          if (deduplicated) {
+            nextFiles[idx] = entry;
+          } else {
+            nextFiles.push(entry);
+          }
+          return { nextFiles, file: entry, deduplicated };
+        });
+      } catch (err) {
+        if (cacheUploadCommitted && cacheUpload?.blobId) {
+          await deleteBlobIgnore404(auth, cacheUpload.blobId);
         }
-        return { nextFiles, file: entry, deduplicated };
-      });
+        throw err;
+      }
 
       if (replacedOldCacheBlobId) {
         await deleteBlobIgnore404(auth, replacedOldCacheBlobId);
@@ -4280,6 +4419,7 @@ export function createAiDeskServer(options = {}) {
         return { nextFiles, removed, shouldGcSourceRef };
       });
 
+      cacheTouchTimestamps.delete(`${auth.account.id}:${fileId}`);
       const blobsToDelete = new Set();
       if (updated.removed.blobId) blobsToDelete.add(updated.removed.blobId);
       if (updated.removed.cache?.blobId) blobsToDelete.add(updated.removed.cache.blobId);
@@ -4420,7 +4560,12 @@ export function createAiDeskServer(options = {}) {
             if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
             const cur = files[idx];
             if (cur.backend === 'neco-linux') {
-              return { nextFiles: files, file: cur, alreadyDone: true };
+              return { skipWrite: true, nextFiles: files, file: cur, alreadyDone: true };
+            }
+            if (cur.backend !== 'visuhive' || cur.blobId !== oldBlobId || cur.sha256 !== file.sha256) {
+              throw new HttpError(409, 'conflict', '文件在转移期间已被并发修改，请刷新后重试。', {
+                error: 'conflict',
+              });
             }
             const nextFiles = files.map((f) => ({ ...f }));
             const nextItem = {
@@ -4527,44 +4672,74 @@ export function createAiDeskServer(options = {}) {
           }
 
           const oldSourceRef = file.sourceRef;
-          const staleCacheBlobId = !canZeroCopy && file.cache?.blobId && file.cache.blobId !== promotedBlobId
-            ? file.cache.blobId
-            : null;
           const nowIso = new Date(now()).toISOString();
 
-          const updated = await updateFilesManifestWithRetry(auth, (files) => {
-            const idx = files.findIndex((f) => f.id === fileId);
-            if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
-            const cur = files[idx];
-            if (cur.backend === 'visuhive') {
-              return { nextFiles: files, file: cur, shouldGcOldRef: false };
+          let updated;
+          try {
+            updated = await updateFilesManifestWithRetry(auth, (files) => {
+              const idx = files.findIndex((f) => f.id === fileId);
+              if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
+              const cur = files[idx];
+              if (cur.backend === 'visuhive') {
+                return { skipWrite: true, nextFiles: files, file: cur, shouldGcOldRef: false, staleCacheBlobId: null, alreadyDone: true };
+              }
+              if (cur.backend !== 'neco-linux' || cur.sha256 !== file.sha256 || cur.sourceRef !== oldSourceRef) {
+                throw new HttpError(409, 'conflict', '文件在转移期间已被并发修改，请刷新后重试。', {
+                  error: 'conflict',
+                });
+              }
+              if (canZeroCopy) {
+                if (!isCacheResidentAndValid(cur) || cur.cache.blobId !== promotedBlobId) {
+                  throw new HttpError(
+                    409,
+                    'cache-evicted',
+                    '外部缓存已在并发操作中被淘汰或变更，请重试以从 neco-linux 重新拉取。',
+                    { error: 'cache-evicted' },
+                  );
+                }
+              }
+              const staleCacheBlobId = !canZeroCopy && cur.cache?.blobId && cur.cache.blobId !== promotedBlobId
+                ? cur.cache.blobId
+                : null;
+              const nextFiles = files.map((f) => ({ ...f }));
+              const nextItem = {
+                ...cur,
+                backend: 'visuhive',
+                blobId: promotedBlobId,
+                sourceRef: null,
+                cache: null,
+                rev: (cur.rev || 1) + 1,
+                updatedAt: nowIso,
+              };
+              nextFiles[idx] = nextItem;
+              const shouldGcOldRef = Boolean(
+                oldSourceRef
+                && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === oldSourceRef),
+              );
+              return { nextFiles, file: nextItem, shouldGcOldRef, staleCacheBlobId, alreadyDone: false };
+            });
+          } catch (err) {
+            if (!canZeroCopy && promotedBlobId) {
+              await deleteBlobIgnore404(auth, promotedBlobId);
             }
-            const nextFiles = files.map((f) => ({ ...f }));
-            const nextItem = {
-              ...cur,
-              backend: 'visuhive',
-              blobId: promotedBlobId,
-              sourceRef: null,
-              cache: null,
-              rev: (cur.rev || 1) + 1,
-              updatedAt: nowIso,
-            };
-            nextFiles[idx] = nextItem;
-            const shouldGcOldRef = Boolean(
-              oldSourceRef
-              && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === oldSourceRef),
-            );
-            return { nextFiles, file: nextItem, shouldGcOldRef };
-          });
-
-          if (staleCacheBlobId) {
-            await deleteBlobIgnore404(auth, staleCacheBlobId);
+            throw err;
           }
-          if (updated.shouldGcOldRef && isNecoDriveOnline(auth.account.id)) {
-            await dispatchNecoDriveJob(auth.account.id, {
-              type: 'gc_blobs',
-              wirePayload: { unreferencedSourceRefs: [oldSourceRef] },
-            }).promise.catch(() => {});
+
+          if (updated.alreadyDone) {
+            if (!canZeroCopy && promotedBlobId && updated.file.blobId !== promotedBlobId) {
+              await deleteBlobIgnore404(auth, promotedBlobId);
+            }
+          } else {
+            cacheTouchTimestamps.delete(`${auth.account.id}:${fileId}`);
+            if (updated.staleCacheBlobId) {
+              await deleteBlobIgnore404(auth, updated.staleCacheBlobId);
+            }
+            if (updated.shouldGcOldRef && isNecoDriveOnline(auth.account.id)) {
+              await dispatchNecoDriveJob(auth.account.id, {
+                type: 'gc_blobs',
+                wirePayload: { unreferencedSourceRefs: [oldSourceRef] },
+              }).promise.catch(() => {});
+            }
           }
 
           transferred.push(updated.file);

@@ -2659,10 +2659,12 @@ test('File Hub v2 全链路：模拟 neco-drive（转移零拷贝/释放主存/L
     assert.equal(imp1.json.file.protected, true);
     assert.equal(imp1.json.file.access, 'secret');
 
-    const imp2 = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+    // 受保护文件禁止被 import-register 再次覆盖/解锁/改保密级别（返回 403 file-protected）
+    const impProtBlocked = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
       method: 'POST',
       headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
       body: JSON.stringify({
+        id: imp1.json.file.id,
         fileName: 'degree_ja.pdf',
         title: '学位认证报告日语译文',
         mimeType: 'application/pdf',
@@ -2670,21 +2672,211 @@ test('File Hub v2 全链路：模拟 neco-drive（转移零拷贝/释放主存/L
         sha256: impSha,
         sourceRef: impRef,
         group: '出願共通・証明書',
+        protected: false,
+        access: 'normal',
+      }),
+    });
+    assert.equal(impProtBlocked.status, 403);
+    assert.equal(impProtBlocked.json.error, 'file-protected');
+
+    // 未受保护文件幂等去重原地更新摘要（且禁止通过 import-register 篡改既有条目的 protected/access）
+    const impUnprotBuf = Buffer.from('unprotected syllabus pdf');
+    const impUnprotSha = createHash('sha256').update(impUnprotBuf).digest('hex');
+    const impUnprotRef = `${impUnprotSha.slice(0, 2)}/${impUnprotSha}`;
+    drive.localBlobs.set(impUnprotRef, impUnprotBuf);
+
+    const impUnprot1 = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'syllabus.pdf',
+        title: '课程大纲',
+        mimeType: 'application/pdf',
+        size: impUnprotBuf.length,
+        sha256: impUnprotSha,
+        sourceRef: impUnprotRef,
+        group: '课程',
+      }),
+    });
+    assert.equal(impUnprot1.status, 200, impUnprot1.text);
+    assert.equal(impUnprot1.json.deduplicated, false);
+
+    const impUnprot2 = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'syllabus.pdf',
+        title: '课程大纲',
+        mimeType: 'application/pdf',
+        size: impUnprotBuf.length,
+        sha256: impUnprotSha,
+        sourceRef: impUnprotRef,
+        group: '课程',
         summary: '第二次导入更新摘要',
       }),
     });
-    assert.equal(imp2.status, 200, imp2.text);
-    assert.equal(imp2.json.deduplicated, true);
-    assert.equal(imp2.json.file.id, imp1.json.file.id, '幂等去重应原地更新不重复建项');
-    assert.equal(imp2.json.file.summary, '第二次导入更新摘要');
+    assert.equal(impUnprot2.status, 200, impUnprot2.text);
+    assert.equal(impUnprot2.json.deduplicated, true);
+    assert.equal(impUnprot2.json.file.id, impUnprot1.json.file.id, '幂等去重应原地更新不重复建项');
+    assert.equal(impUnprot2.json.file.summary, '第二次导入更新摘要');
+
+    // 11. 审查回归：customId 与非 neco-linux 文件（fPrimary）冲突时返回 409 id-conflict，不产生重复 id，且清理未提交 cacheUpload
+    const upInitConflict = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'dup.pdf', size: impUnprotBuf.length }),
+    });
+    assert.equal(upInitConflict.status, 200);
+    const idConflictRes = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: fPrimary.id,
+        fileName: 'dup.pdf',
+        title: '冲突 ID',
+        mimeType: 'application/pdf',
+        size: impUnprotBuf.length,
+        sha256: impUnprotSha,
+        sourceRef: impUnprotRef,
+        cacheUpload: { uploadId: upInitConflict.json.uploadId, blobId: upInitConflict.json.blobId },
+      }),
+    });
+    assert.equal(idConflictRes.status, 409);
+    assert.equal(idConflictRes.json.error, 'id-conflict');
+    assert.equal(world.vault.blobUploads.has(upInitConflict.json.uploadId), false, '冲突拒绝时应中止未提交 cacheUpload');
+    assert.equal(
+      world.vault.readDecrypted('files.json').files.filter((f) => f.id === fPrimary.id).length,
+      1,
+      'files.json 中不得出现重复 id',
+    );
 
     const activeRefs = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/active-refs', {
       headers: { authorization: `Bearer ${internalKey}` },
     });
     assert.equal(activeRefs.status, 200);
     assert.ok(activeRefs.json.sourceRefs.includes(impRef));
+    assert.ok(activeRefs.json.sourceRefs.includes(impUnprotRef));
     assert.ok(activeRefs.json.sourceRefs.includes(movedC.sourceRef));
     assert.ok(!activeRefs.json.sourceRefs.includes(movedA.sourceRef), '已转回 visuhive 的 A 不再出现在 active-refs');
+  } finally {
+    await world.close();
+  }
+});
+
+test('File Hub v2 审查回归：neco-linux -> visuhive 零拷贝转移遭遇并发缓存淘汰时硬拒 409 不丢数据不 GC，push_to_vault 冲突时零块泄漏', async () => {
+  const fakeNow = Date.parse('2026-12-27T14:00:00.000Z');
+  const world = await startAiDeskWorld({ now: () => fakeNow, seedDefault: false });
+  try {
+    const internalKey = `mcpk_neco_race_${'r'.repeat(24)}`;
+    world.mcpSecrets.set(internalKey, {
+      keyId: 'login_neco_race',
+      keyName: 'neco-drive',
+      keyTier: 'internal',
+      account: world.account,
+      dataKey: world.dataKey,
+      revoked: false,
+    });
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const webJsonHeaders = browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true });
+    const drive = createSimulatedNecoDrive(world, internalKey);
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null);
+
+    // 1. 零拷贝分支并发淘汰保护：转移前缓存有效，但在 CAS 提交前缓存已被淘汰并删块
+    const buf1 = Buffer.from('zero-copy-race-file-bytes');
+    const sha1 = createHash('sha256').update(buf1).digest('hex');
+    const ref1 = `${sha1.slice(0, 2)}/${sha1}`;
+    const cacheBlob1 = `blob_${'e'.repeat(32)}`;
+    world.vault.seedBlob(cacheBlob1, buf1);
+    drive.localBlobs.set(ref1, buf1);
+
+    const fRaceZero = world.vault.seedFile({
+      id: 'file_race_zero',
+      backend: 'neco-linux',
+      sourceRef: ref1,
+      title: '零拷贝竞态文件',
+      fileName: 'race-zero.bin',
+      mimeType: 'application/octet-stream',
+      content: buf1,
+      cache: {
+        state: 'resident',
+        blobId: cacheBlob1,
+        cachedSha256: sha1,
+        cachedAt: new Date(fakeNow).toISOString(),
+        lastAccessedAt: new Date(fakeNow).toISOString(),
+      },
+    });
+
+    // 拦截首次 PUT files.json，模拟并发 LRU 在 CAS 前把 cacheBlob1 淘汰并从 Vault 删除
+    let evictedInjected = false;
+    world.vault.beforePut = (key) => {
+      if (key === 'files.json' && !evictedInjected) {
+        evictedInjected = true;
+        const curManifest = world.vault.readDecrypted('files.json');
+        const target = curManifest.files.find((f) => f.id === fRaceZero.id);
+        target.cache = { state: 'none', blobId: null, cachedSha256: null, cachedAt: null, lastAccessedAt: null };
+        world.vault.seed('files.json', curManifest);
+        world.vault.blobs.delete(cacheBlob1);
+      }
+    };
+
+    const zeroRaceRes = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fRaceZero.id], targetBackend: 'visuhive' }),
+    });
+    assert.equal(zeroRaceRes.status, 409);
+    assert.equal(zeroRaceRes.json.error, 'cache-evicted');
+    // 绝不指向已删 blobId，且绝不触发 gc_blobs（本地源完好保留）
+    const afterZero = world.vault.readDecrypted('files.json').files.find((f) => f.id === fRaceZero.id);
+    assert.equal(afterZero.backend, 'neco-linux');
+    assert.equal(afterZero.blobId, null);
+    assert.equal(drive.localBlobs.has(ref1), true, '竞态失败时绝不可触发 gc_blobs 删除本地源');
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null, '不应入队任何 gc_blobs 任务');
+
+    // 2. 非零拷贝 push_to_vault 分支并发内容变更：CAS 发现 sha256 已变，拒绝 409 并清理刚上传的临时 Vault Blob（零泄漏）
+    world.vault.beforePut = null;
+    const buf2 = Buffer.from('push-race-original-bytes');
+    const sha2 = createHash('sha256').update(buf2).digest('hex');
+    const ref2 = `${sha2.slice(0, 2)}/${sha2}`;
+    drive.localBlobs.set(ref2, buf2);
+
+    const fRacePush = world.vault.seedFile({
+      id: 'file_race_push',
+      backend: 'neco-linux',
+      sourceRef: ref2,
+      title: '回填竞态文件',
+      fileName: 'race-push.bin',
+      mimeType: 'application/octet-stream',
+      content: buf2,
+    });
+
+    const blobCountBefore = world.vault.blobs.size;
+    let mutateInjected = false;
+    world.vault.beforePut = (key) => {
+      if (key === 'files.json' && !mutateInjected) {
+        mutateInjected = true;
+        const curManifest = world.vault.readDecrypted('files.json');
+        const target = curManifest.files.find((f) => f.id === fRacePush.id);
+        const newSha = createHash('sha256').update('concurrently-replaced').digest('hex');
+        target.sha256 = newSha;
+        target.sourceRef = `${newSha.slice(0, 2)}/${newSha}`;
+        world.vault.seed('files.json', curManifest);
+      }
+    };
+
+    const pumpPush = drive.pumpJobs(1);
+    const pushRaceRes = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fRacePush.id], targetBackend: 'visuhive' }),
+    });
+    await pumpPush;
+    assert.equal(pushRaceRes.status, 409);
+    assert.equal(pushRaceRes.json.error, 'conflict');
+    assert.equal(world.vault.blobs.size, blobCountBefore, 'push_to_vault CAS 失败后必须立即清理刚上传的 Vault 块，零泄漏');
+    assert.equal(drive.localBlobs.has(ref2), true);
   } finally {
     await world.close();
   }
