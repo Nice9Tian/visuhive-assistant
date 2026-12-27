@@ -15,8 +15,6 @@ export interface UploadTask {
   error: string | null;
   /** 上传成功后的云盘文件记录。 */
   file: FileManifestItem | null;
-  /** 仅图片：本地对象 URL，用于待发附件栏缩略图（移除/卸载时释放）。 */
-  localPreviewUrl: string | null;
 }
 
 interface UseUploadQueueOptions {
@@ -26,8 +24,6 @@ interface UseUploadQueueOptions {
   /** 同时进行的上传数（默认 2）。 */
   concurrency?: number;
 }
-
-const PREVIEWABLE_IMAGE_RE = /^image\/(?:png|jpeg|webp|gif)$/i;
 
 let taskSeq = 0;
 
@@ -57,10 +53,6 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
   const patchTask = useCallback((key: string, patch: Partial<UploadTask>) => {
     commit(tasksRef.current.map((t) => (t.key === key ? { ...t, ...patch } : t)));
   }, [commit]);
-
-  const releasePreview = useCallback((task: UploadTask | undefined) => {
-    if (task?.localPreviewUrl) URL.revokeObjectURL(task.localPreviewUrl);
-  }, []);
 
   const pump = useCallback(() => {
     while (runningRef.current < concurrency && pendingRef.current.length > 0) {
@@ -118,7 +110,6 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
         percent: 0,
         error: null,
         file: null,
-        localPreviewUrl: PREVIEWABLE_IMAGE_RE.test(file.type) ? URL.createObjectURL(file) : null,
       };
       filesRef.current.set(key, file);
       pendingRef.current.push(key);
@@ -136,19 +127,13 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
     pendingRef.current = pendingRef.current.filter((k) => k !== key);
     controllersRef.current.get(key)?.abort();
     filesRef.current.delete(key);
-    releasePreview(tasksRef.current.find((t) => t.key === key));
     commit(tasksRef.current.filter((t) => t.key !== key));
-  }, [commit, releasePreview]);
+  }, [commit]);
 
   /** 移除全部已结束（成功/失败）的任务，仅保留仍在上传的。 */
   const clearFinished = useCallback(() => {
-    const next: UploadTask[] = [];
-    for (const t of tasksRef.current) {
-      if (t.status === 'uploading') next.push(t);
-      else releasePreview(t);
-    }
-    commit(next);
-  }, [commit, releasePreview]);
+    commit(tasksRef.current.filter((t) => t.status === 'uploading'));
+  }, [commit]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -157,9 +142,8 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
       unmountedRef.current = true;
       pendingRef.current = [];
       for (const c of controllers.values()) c.abort();
-      for (const t of tasksRef.current) releasePreview(t);
     };
-  }, [releasePreview]);
+  }, []);
 
   const uploading = tasks.some((t) => t.status === 'uploading');
   return { tasks, addFiles, remove, clearFinished, uploading };

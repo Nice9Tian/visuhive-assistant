@@ -33,7 +33,7 @@ import {
   saveAssistantBoard,
   selectAssistantRoute,
 } from '../api.ts';
-import { useUploadQueue } from '../useUploadQueue.ts';
+import { useUploadQueue, type UploadTask } from '../useUploadQueue.ts';
 import type {
   AccountInfo,
   AssistantAttachment,
@@ -88,6 +88,30 @@ function attachmentBadge(att: { fileName: string; mimeType: string }): string {
   const ext = att.fileName.includes('.') ? att.fileName.split('.').pop() ?? '' : '';
   const label = (ext || guessFileExtension(att.mimeType)).slice(0, 4).toUpperCase();
   return label || 'FILE';
+}
+
+/**
+ * 待发附件缩略图。生产 CSP 为 `img-src 'self'`（不允许 blob:/data:），
+ * 因此上传中只显示类型徽标，上传完成后再用同源内容接口渲染图片，加载失败回退徽标。
+ */
+function DraftThumb({ task }: { task: UploadTask }) {
+  const [broken, setBroken] = useState(false);
+  const fileId = task.status === 'done' && task.file ? task.file.id : null;
+  if (fileId && !broken && INLINE_IMAGE_MIME_RE.test(task.file?.mimeType ?? task.mimeType)) {
+    return (
+      <img
+        className="assistant-draft-chip__thumb"
+        src={buildFileContentUrl(fileId, { disposition: 'inline' })}
+        alt=""
+        onError={() => setBroken(true)}
+      />
+    );
+  }
+  return (
+    <span className="assistant-attachment__badge">
+      {attachmentBadge({ fileName: task.name, mimeType: task.mimeType })}
+    </span>
+  );
 }
 
 function AttachmentItem({
@@ -1547,13 +1571,7 @@ export function AssistantView({
                   className={`assistant-draft-chip assistant-draft-chip--${task.status}`}
                   data-upload-status={task.status}
                 >
-                  {task.localPreviewUrl ? (
-                    <img className="assistant-draft-chip__thumb" src={task.localPreviewUrl} alt="" />
-                  ) : (
-                    <span className="assistant-attachment__badge">
-                      {attachmentBadge({ fileName: task.name, mimeType: task.mimeType })}
-                    </span>
-                  )}
+                  <DraftThumb task={task} />
                   <span className="assistant-draft-chip__text">
                     <span className="assistant-draft-chip__name" title={task.name}>{task.name}</span>
                     {task.status === 'uploading' ? (

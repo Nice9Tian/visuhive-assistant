@@ -2189,6 +2189,14 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
       { timeout: 15_000 },
     );
 
+    // 生产 CSP 为 img-src 'self'：待发缩略图必须是同源内容接口，绝不能出现 blob:/data: 图片
+    const thumbSrcs = await page.$$eval('.assistant-draft-chip__thumb', (els) => els.map((el) => el.getAttribute('src')));
+    assert.equal(thumbSrcs.length, 2, '两张 PNG 上传完成后渲染同源缩略图，txt 保持类型徽标');
+    for (const src of thumbSrcs) {
+      assert.match(src, /^\/api\/ai-desk\/files\/file_[a-f0-9]{16}\/content\?disposition=inline$/);
+    }
+    assert.equal(await page.locator('img[src^="blob:"], img[src^="data:"]').count(), 0);
+
     // 带待发附件栏时：整页不滚动、输入栏不越界、不被底部导航遮挡
     const geo = await composerGeometry();
     assert.equal(geo.scrollY, 0);
