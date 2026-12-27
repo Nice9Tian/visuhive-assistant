@@ -1037,6 +1037,190 @@ export function formatDiffMarkdown(kind, diff) {
   return `${statsLine}\n\n${diff.summaryText || formatTableDiffMarkdown(diff)}`;
 }
 
+// ---------------------------------------------------------------- 精确改动行号 / 行范围提取（供跨条目最近改动总览使用）
+
+const MAX_DISPLAY_SPANS = 4;
+
+function formatSpanList(labels, emptyFallback) {
+  if (!labels.length) return emptyFallback;
+  if (labels.length <= MAX_DISPLAY_SPANS) return labels.join('、');
+  return `${labels.slice(0, MAX_DISPLAY_SPANS).join('、')} 等 ${labels.length} 处`;
+}
+
+/**
+ * 从 Markdown 文档 Diff 中提取零上下文的精确增删改连续行区间（不受 Unified Diff 的 contextLines 扩展影响）。
+ * 返回数组每项为 { type: 'change' | 'delete', oldStart, oldCount, newStart, newCount, label }。
+ */
+export function extractDocChangeSpans(diff) {
+  if (!diff || diff.identical || !Array.isArray(diff.hunks) || diff.hunks.length === 0) {
+    return [];
+  }
+  const spans = [];
+  const pushSpan = (oldStart, oldCount, newStart, newCount) => {
+    if (newCount > 0) {
+      const label = newCount === 1
+        ? `第 ${newStart} 行`
+        : `第 ${newStart}~${newStart + newCount - 1} 行`;
+      spans.push({ type: 'change', oldStart, oldCount, newStart, newCount, label });
+    } else if (oldCount > 0) {
+      const label = oldCount === 1
+        ? `原第 ${oldStart} 行删除`
+        : `原第 ${oldStart}~${oldStart + oldCount - 1} 行删除`;
+      spans.push({ type: 'delete', oldStart, oldCount, newStart, newCount, label });
+    }
+  };
+
+  for (const hunk of diff.hunks) {
+    if (Array.isArray(hunk.lines) && hunk.lines.length > 0) {
+      let i = 0;
+      while (i < hunk.lines.length) {
+        if (hunk.lines[i].type === 'context') {
+          i += 1;
+          continue;
+        }
+        let oldStart = 0;
+        let oldCount = 0;
+        let newStart = 0;
+        let newCount = 0;
+        while (i < hunk.lines.length && hunk.lines[i].type !== 'context') {
+          const line = hunk.lines[i];
+          if (line.type === 'del') {
+            if (oldCount === 0) oldStart = Number(line.oldLine ?? 0);
+            oldCount += 1;
+          } else if (line.type === 'add') {
+            if (newCount === 0) newStart = Number(line.newLine ?? 0);
+            newCount += 1;
+          }
+          i += 1;
+        }
+        pushSpan(oldStart, oldCount, newStart, newCount);
+      }
+    } else {
+      pushSpan(
+        Number(hunk.oldStart ?? 0),
+        Number(hunk.oldCount ?? 0),
+        Number(hunk.newStart ?? 0),
+        Number(hunk.newCount ?? 0),
+      );
+    }
+  }
+  return spans;
+}
+
+/**
+ * 从表格 / 计划表 Diff 中聚合表头变更与连续行号区间。
+ * 返回数组每项为 { type: 'cols' | 'modified' | 'added' | 'removed', start?, end?, label }。
+ */
+export function extractTableChangeSpans(diff) {
+  if (!diff || diff.identical) return [];
+  const spans = [];
+  if (diff.colsChanged) {
+    spans.push({ type: 'cols', label: '表头' });
+  }
+  const changes = Array.isArray(diff.changes) ? diff.changes : [];
+  const runs = [];
+  for (const ch of changes) {
+    const type = ch?.type;
+    if (type !== 'modified' && type !== 'added' && type !== 'removed') continue;
+    const rowNo = Number(type === 'removed' ? ch.oldRow : ch.newRow);
+    if (!Number.isInteger(rowNo) || rowNo < 1) continue;
+    const last = runs[runs.length - 1];
+    if (last && last.type === type && rowNo === last.end + 1) {
+      last.end = rowNo;
+    } else {
+      runs.push({ type, start: rowNo, end: rowNo });
+    }
+  }
+  for (const run of runs) {
+    const range = run.start === run.end ? `${run.start}` : `${run.start}~${run.end}`;
+    let label;
+    if (run.type === 'modified') label = `第 ${range} 行`;
+    else if (run.type === 'added') label = `新增第 ${range} 行`;
+    else label = `删除原第 ${range} 行`;
+    spans.push({ type: run.type, start: run.start, end: run.end, label });
+  }
+  return spans;
+}
+
+/** 为新建 v1（无前置版本）生成精确改动位置与增删统计。 */
+export function summarizeNewPayloadLocation(kind, payload) {
+  const k = historyKindOf(kind);
+  if (k === 'doc') {
+    const text = str(payload?.text);
+    const lines = splitPlainLines(text);
+    const n = lines.length;
+    if (n === 0) {
+      return { location: '空文档（新建）', statsText: '+0 / -0 行', spans: [] };
+    }
+    if (n === 1) {
+      return {
+        location: '第 1 行（新建）',
+        statsText: '+1 / -0 行',
+        spans: [{ type: 'new', newStart: 1, newCount: 1, label: '第 1 行（新建）' }],
+      };
+    }
+    const label = `第 1~${n} 行（新建）`;
+    return {
+      location: label,
+      statsText: `+${n} / -0 行`,
+      spans: [{ type: 'new', newStart: 1, newCount: n, label }],
+    };
+  }
+  const norm = normalizeHistoryPayload('table', payload);
+  const label = `新建表格（${norm.cols.length} 列，${norm.rows.length} 行）`;
+  return {
+    location: label,
+    statsText: `+${norm.rows.length} 行`,
+    spans: [{ type: 'new', label }],
+  };
+}
+
+/** 从 computePayloadDiff 的结果提取精确改动位置与增删统计。 */
+export function summarizeDiffLocation(kind, diff) {
+  const k = historyKindOf(kind);
+  if (k === 'doc') {
+    if (!diff || diff.identical) {
+      return { location: '无行级变化', statsText: '+0 / -0 行', spans: [] };
+    }
+    const spans = extractDocChangeSpans(diff);
+    const added = Number(diff.stats?.added ?? 0);
+    const removed = Number(diff.stats?.removed ?? 0);
+    return {
+      location: formatSpanList(spans.map((s) => s.label), '无行级变化'),
+      statsText: `+${added} / -${removed} 行`,
+      spans,
+    };
+  }
+  if (!diff || diff.identical) {
+    return { location: '无行级变化', statsText: '+0 / -0 / ~0 行', spans: [] };
+  }
+  const spans = extractTableChangeSpans(diff);
+  const addedRows = Number(diff.stats?.addedRows ?? 0);
+  const removedRows = Number(diff.stats?.removedRows ?? 0);
+  const modifiedRows = Number(diff.stats?.modifiedRows ?? 0);
+  const changedCells = Number(diff.stats?.changedCells ?? 0);
+  const rowStats = `+${addedRows} / -${removedRows} / ~${modifiedRows} 行${changedCells > 0 ? `（${changedCells} 处单元格）` : ''}`;
+  let statsText;
+  if (diff.colsChanged && !addedRows && !removedRows && !modifiedRows) {
+    statsText = '表头变更';
+  } else if (diff.colsChanged) {
+    statsText = `表头变更，${rowStats}`;
+  } else {
+    statsText = rowStats;
+  }
+  return {
+    location: formatSpanList(spans.map((s) => s.label), '无行级变化'),
+    statsText,
+    spans,
+  };
+}
+
+/** 统一入口：传 diff 按版本对比提取，否则按新建 v1 payload 提取。 */
+export function summarizeChangeLocation(kind, { diff = null, payload = null } = {}) {
+  if (diff) return summarizeDiffLocation(kind, diff);
+  return summarizeNewPayloadLocation(kind, payload);
+}
+
 // ---------------------------------------------------------------- 自动变更摘要生成
 
 export function generateChangeSummary(kind, prevPayload, nextPayload, { explicitSummary, fallbackAction } = {}) {

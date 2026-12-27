@@ -7,7 +7,7 @@ let w;
 beforeEach(async () => { w = await startWorld(); seedSample(w); });
 afterEach(() => w.close());
 
-test('tools/list：只暴露 5 个只读记事本工具 + visuhive_batch_write，下线旧单步写工具，并校验注解', async () => {
+test('tools/list：只暴露 6 个只读记事本工具 + visuhive_batch_write，下线旧单步写工具，并校验注解', async () => {
   const res = await w.rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   assert.equal(res.status, 200);
   const tools = res.body.result.tools;
@@ -19,6 +19,7 @@ test('tools/list：只暴露 5 个只读记事本工具 + visuhive_batch_write�
     'visuhive_notebook_search',
     'visuhive_notebook_history',
     'visuhive_notebook_diff',
+    'visuhive_notebook_recent_changes',
   ]) {
     assert.ok(byName.has(name), `缺少只读工具 ${name}`);
     assert.equal(byName.get(name).annotations.readOnlyHint, true, `${name} readOnlyHint`);
@@ -59,6 +60,7 @@ test('本地静态 Token 模式（sec_...）下记事本工具与记事本批量
   assert.ok(!names.includes('visuhive_notebook_search'));
   assert.ok(!names.includes('visuhive_notebook_history'));
   assert.ok(!names.includes('visuhive_notebook_diff'));
+  assert.ok(!names.includes('visuhive_notebook_recent_changes'));
   assert.ok(!names.includes('visuhive_batch_write'));
 });
 

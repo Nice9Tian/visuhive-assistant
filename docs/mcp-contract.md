@@ -33,6 +33,8 @@
 - 认人：`/notebook/me` 回的 `kind` 是 notebook 或 mcp 都收；记下写入者 `writer = { kind, loginId, name: deviceName }`。
 - 历史：每次写（PUT、DELETE）都把这一版存进 `item_versions(account_id, key, version, data, size, updated_at, deleted, writer_kind, writer_login, writer_name)`；
   每条只留最新 50 版。现有 `items` 行也加 writer 三列（ALTER 加列，旧行为空）。
+- `GET /api/vault/items`（可选 `?ifHead=<seq>`）→ `{ changed, head, items: [{ key, version, seq, size, updatedAt, deleted, writer }] }`（纯只读元数据列表，不含 `data`）。
+- `GET /api/vault/versions`（`?limit=1..500`，可选 `&keys=k1,k2,...` 或 `&key=...`）→ `{ versions: [{ key, version, size, updatedAt, deleted, writer }] }`（跨条目最近版本元数据列表，按 `updatedAt DESC, version DESC, key ASC` 排序，不含 `data`；客户端在旧版 Vault 返回 404 时自动回退到 `GET /api/vault/items` + 按 `updatedAt` 降序剪枝拉取 `GET /api/vault/items/<key>/versions`）。
 - `GET /api/vault/items/<key>/versions` → `{ versions: [{ version, size, updatedAt, deleted, writer:{kind,loginId,name}|null }] }`，新的在前。
 - `GET /api/vault/items/<key>/versions/<n>` → `{ item: { key, version, updatedAt, deleted, writer, data|null } }`；没有（被裁掉）→ 404 `no-version`。
 - 撤销 = 客户端取旧版、当新版本写回去（历史本身不改，撤销也能再撤销）。
@@ -68,6 +70,9 @@
   - `visuhive_notebook_list(include_archived?, archived_only?)`（默认仅列活跃未归档项；支持按需查看或仅看归档箱，已归档项标注 `[已归档]` 及原分组）
   - `visuhive_notebook_read(id, start_line?, end_line?)`（按 `id` 或唯一标题读取，允许直接读取非 `secret` 的已归档条目并在头部标注 `[已归档]`）
   - `visuhive_notebook_search(query, include_archived?, archived_only?)`（默认仅检索活跃未归档项）
+  - `visuhive_notebook_history(id, limit?)`（合并 `hist_<id>` 增量账本与 Vault 历史，列出单条目整数版本号、时间、写入来源与加密变更摘要）
+  - `visuhive_notebook_diff(id, from_version, to_version?, context_lines?)`（对比单条目任意两版内容差异，省略 `to_version` 对比 HEAD）
+  - `visuhive_notebook_recent_changes(limit?, kind?, include_diff?, context_lines?, include_archived?, archived_only?)`（类似 `git log -n N -p` / `--stat`，一次调用跨所有非保密记事本条目拉取最近 N 次改动，返回时间、条目、版本区间、零上下文精确改动行号/表格行范围、增删统计、修改来源、变更摘要及可选精简 Diff 片段；单次 Diff 超过 80 行自动截断；严格排除 `secret` 条目）
 - 写入统一收口至公共网关暴露的 `visuhive_batch_write({ operations })`（旧的 5 个单步写工具已下线），由 `notebookBatchHandler` 注册 11 种 `op`：
   - 内容操作：`doc_create(title, content, group?, ref_id?)`、`doc_write(id, content)`、`doc_append(id, text)`、`doc_patch(id, old_text, new_text, heading?)`、`table_update_row(id, cells, row?, where?)`、`table_append_rows(id, rows)`。
   - 目录与清单元数据操作：`item_archive(id)`、`item_unarchive(id)`、`item_move_group(id, group)`、`item_rename(id, new_title)`、`group_create(title, id?)`（支持同批次先建分组再移入或新建文档；严守 `plan` 防归档及 `read`/`secret` 权限硬拦截；写入清单时单调推进 `update_time`）。

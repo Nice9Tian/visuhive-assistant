@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { AuthError, ToolError, UpstreamError, defineTool } from 'visuhive-mcp';
 import {
+  LEGACY_BACKFILL_SUMMARY,
   computePayloadDiff,
   formatDiffMarkdown,
   listMergedHistory,
@@ -11,6 +12,8 @@ import {
   recordHistoryWrite,
   resolveVersionPayload,
   sanitizeSummary,
+  summarizeDiffLocation,
+  summarizeNewPayloadLocation,
 } from './history.mjs';
 import {
   findActiveSecretTicket,
@@ -284,6 +287,16 @@ function makeHistoryStore(vault) {
     write: (key, baseVersion, payload) => vault.write(key, baseVersion, payload),
     versions: (key) => (typeof vault.versions === 'function' ? vault.versions(key) : Promise.resolve([])),
     version: (key, n) => (typeof vault.version === 'function' ? vault.version(key, n) : Promise.resolve(null)),
+    listItems: (opts) => (
+      typeof vault.listItems === 'function'
+        ? vault.listItems(opts)
+        : Promise.resolve({ changed: true, head: 0, items: [] })
+    ),
+    recentVersions: (opts) => (
+      typeof vault.recentVersions === 'function'
+        ? vault.recentVersions(opts)
+        : Promise.resolve([])
+    ),
     isConflict: (err) => err instanceof Conflict,
   };
 }
@@ -304,20 +317,26 @@ function formatHistoryWriter(writer) {
   return name || '未记录';
 }
 
+function toHistoryTimestampMs(updatedAt) {
+  if (updatedAt === null || updatedAt === undefined || updatedAt === '') return NaN;
+  if (typeof updatedAt === 'number' && Number.isFinite(updatedAt)) {
+    return updatedAt < 1e11 ? updatedAt * 1000 : updatedAt;
+  }
+  if (typeof updatedAt === 'string') {
+    const trimmed = updatedAt.trim();
+    if (!trimmed) return NaN;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) ? (num < 1e11 ? num * 1000 : num) : NaN;
+    }
+    return Date.parse(trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T'));
+  }
+  return NaN;
+}
+
 function formatHistoryTime(updatedAt) {
   if (updatedAt === null || updatedAt === undefined || updatedAt === '') return '—';
-  let ms = NaN;
-  if (typeof updatedAt === 'number' && Number.isFinite(updatedAt)) {
-    ms = updatedAt < 1e11 ? updatedAt * 1000 : updatedAt;
-  } else if (typeof updatedAt === 'string') {
-    const trimmed = updatedAt.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const num = Number(trimmed);
-      ms = num < 1e11 ? num * 1000 : num;
-    } else {
-      ms = Date.parse(trimmed.replace(' ', 'T'));
-    }
-  }
+  const ms = toHistoryTimestampMs(updatedAt);
   if (!Number.isFinite(ms)) return String(updatedAt);
   const d = new Date(ms);
   const pad = (n) => String(n).padStart(2, '0');
@@ -699,6 +718,372 @@ export const visuhiveNotebookDiffTool = defineTool({
       });
       const headLine = header(m, item, ctx?.aideskPublicBase);
       return `${headLine}\n对比版本：v${fromVer} → v${toVer}\n\n${formatDiffMarkdown(item.kind, diff)}`;
+    });
+  },
+});
+
+const MAX_RECENT_DIFF_LINES = 80;
+
+function formatTruncatedDiffDetail(kind, diff, { id, prevVersion, version }) {
+  if (!diff || diff.identical) {
+    return '（两版内容完全一致，无差异）';
+  }
+  const buildHint = (totalLines) => (
+    prevVersion
+      ? `……（共 ${totalLines} 行，已截断前 ${MAX_RECENT_DIFF_LINES} 行；可调用 \`visuhive_notebook_diff({ id: ${JSON.stringify(id)}, from_version: ${prevVersion}, to_version: ${version} })\` 查看完整差异）`
+      : `……（共 ${totalLines} 行，已截断前 ${MAX_RECENT_DIFF_LINES} 行；可调用 \`visuhive_notebook_read({ id: ${JSON.stringify(id)} })\` 或使用 \`visuhive_notebook_diff\` 查看完整内容）`
+  );
+  if (kind === 'doc') {
+    const raw = String(diff.unified ?? '');
+    if (!raw) return '（无文本差异）';
+    const lines = raw.split('\n');
+    if (lines.length > MAX_RECENT_DIFF_LINES) {
+      const clipped = lines.slice(0, MAX_RECENT_DIFF_LINES).join('\n');
+      return `\`\`\`diff\n${clipped}\n\`\`\`\n${buildHint(lines.length)}`;
+    }
+    return `\`\`\`diff\n${raw}\n\`\`\``;
+  }
+  const raw = String(diff.summaryText ?? '');
+  if (!raw) return '（无表格差异）';
+  const lines = raw.split('\n');
+  if (lines.length > MAX_RECENT_DIFF_LINES) {
+    const clipped = lines.slice(0, MAX_RECENT_DIFF_LINES).join('\n');
+    return `${clipped}\n${buildHint(lines.length)}`;
+  }
+  return raw;
+}
+
+export const visuhiveNotebookRecentChangesTool = defineTool({
+  name: 'visuhive_notebook_recent_changes',
+  title: 'VisuHive Notebook Recent Changes',
+  description:
+    '跨所有记事本条目像 git log -n N 一样查看最近 N 次文档/表格改动，一次调用即可返回每次改动的时间、条目、类型、版本区间、'
+    + '精确改动行号/表格行范围（如 第 100~106 行）、增删统计、修改来源、变更摘要及可选的精简 Diff 片段。'
+    + '默认仅包含未归档活跃条目，保密（secret）条目严格排除。',
+  mode: 'read',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      limit: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 50,
+        description: '可选：返回的最近改动条数（默认 10，范围 1..50）',
+      },
+      kind: {
+        type: 'string',
+        enum: ['all', 'doc', 'sheet', 'plan'],
+        description: '可选：按类型过滤（all=全部，doc=Markdown 文档，sheet=表格，plan=计划表格；默认 all）',
+      },
+      include_diff: {
+        type: 'boolean',
+        description: '可选：是否附带每次改动的具体 Diff 详情（默认 true；设为 false 仅输出改动总览表与精确行号范围）',
+      },
+      context_lines: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 10,
+        description: '可选：include_diff=true 时 Markdown Unified Diff 上下文行数（默认 2，范围 0..10）',
+      },
+      include_archived: {
+        type: 'boolean',
+        description: '可选：是否包含已归档条目（默认 false）',
+      },
+      archived_only: {
+        type: 'boolean',
+        description: '可选：是否仅查看已归档条目（默认 false，优先于 include_archived）',
+      },
+    },
+  },
+  isVisible: hasNotebookAuth,
+  async handler(args, ctx) {
+    return runWithVaultErrors(async () => {
+      const rawLimit = args?.limit ?? 10;
+      const limit = Math.max(1, Math.min(50, Number.isInteger(rawLimit) ? rawLimit : 10));
+      const kind = typeof args?.kind === 'string' ? args.kind : 'all';
+      const includeDiff = args?.include_diff !== false;
+      const rawContextLines = args?.context_lines ?? 2;
+      const contextLines = Math.max(0, Math.min(10, Number.isInteger(rawContextLines) ? rawContextLines : 2));
+      const includeArchived = Boolean(args?.include_archived);
+      const archivedOnly = Boolean(args?.archived_only);
+
+      const vault = requireVault(ctx);
+      const { payload: m } = await loadManifest(vault);
+      const allVisible = visibleItems(m);
+      const archiveFiltered = filterItemsByArchive(allVisible, {
+        include_archived: includeArchived,
+        archived_only: archivedOnly,
+      });
+      const candidateItems = kind === 'all'
+        ? archiveFiltered
+        : archiveFiltered.filter((i) => i.kind === kind);
+
+      if (!candidateItems.length) {
+        if (archivedOnly) return '归档箱里没有符合条件的记事本条目。';
+        if (kind !== 'all') return `记事本里没有符合类型（${KINDS[kind] || kind}）的可见条目。`;
+        return '记事本里没有可以查看的表格或文档。';
+      }
+
+      const candidateById = new Map(candidateItems.map((i) => [String(i.id), i]));
+      const store = makeHistoryStore(vault);
+      const fetchLimit = Math.min(500, Math.max(limit * 3, 50));
+      const rawRecent = await store.recentVersions({
+        keys: [...candidateById.keys()],
+        limit: fetchLimit,
+      });
+
+      const seenVer = new Set();
+      const filtered = [];
+      for (const v of Array.isArray(rawRecent) ? rawRecent : []) {
+        const key = String(v?.key ?? '');
+        const ver = Number(v?.version);
+        if (!candidateById.has(key)) continue;
+        if (v?.deleted) continue;
+        if (!Number.isInteger(ver) || ver < 1) continue;
+        const dedupId = `${key}#${ver}`;
+        if (seenVer.has(dedupId)) continue;
+        seenVer.add(dedupId);
+        const tsMs = toHistoryTimestampMs(v.updatedAt);
+        filtered.push({
+          key,
+          version: ver,
+          updatedAt: v.updatedAt ?? null,
+          tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+          writer: v.writer ?? null,
+        });
+      }
+
+      filtered.sort((a, b) => (
+        (b.tsMs - a.tsMs)
+        || (b.version - a.version)
+        || a.key.localeCompare(b.key)
+      ));
+
+      const selected = filtered.slice(0, limit);
+      if (!selected.length) {
+        return '记事本暂无历史改动记录。';
+      }
+
+      // 仅对入选的去重条目加载一次 hist_<id> 账本（O(K)，K <= limit）
+      const uniqueIds = [...new Set(selected.map((e) => e.key))];
+      const itemState = new Map();
+      await mapLimit(uniqueIds, 6, async (id) => {
+        const item = candidateById.get(id);
+        const ledgerRes = await loadHistoryLedger(store, id, item.kind);
+        const commitsByVer = new Map();
+        const knownNonDeleted = new Set();
+        for (const c of ledgerRes.ledger.commits) {
+          commitsByVer.set(c.version, c);
+          knownNonDeleted.add(c.version);
+        }
+        for (const e of filtered) {
+          if (e.key === id) knownNonDeleted.add(e.version);
+        }
+        itemState.set(id, {
+          item,
+          ledgerExists: ledgerRes.exists,
+          ledger: ledgerRes.ledger,
+          commitsByVer,
+          knownNonDeleted,
+          vaultVersions: null, // 按需懒加载（仅当缺少紧邻前置版本时才调一次 store.versions）
+        });
+      });
+
+      const payloadCache = new Map();
+      const getVersionPayload = async (id, ver) => {
+        const cacheKey = `${id}#${ver}`;
+        if (payloadCache.has(cacheKey)) return payloadCache.get(cacheKey);
+        const st = itemState.get(id);
+        let result;
+        try {
+          const resolved = await resolveVersionPayload(store, id, st.item.kind, ver, { ledger: st.ledger });
+          result = { ok: true, resolved };
+        } catch (err) {
+          if (err instanceof Unreadable) {
+            result = { ok: false, unreadable: true };
+          } else {
+            throw err;
+          }
+        }
+        payloadCache.set(cacheKey, result);
+        return result;
+      };
+
+      const ensureVaultVersions = async (id) => {
+        const st = itemState.get(id);
+        if (st.vaultVersions !== null) return st.vaultVersions;
+        let list = [];
+        try {
+          list = await store.versions(id);
+        } catch {
+          list = [];
+        }
+        st.vaultVersions = Array.isArray(list) ? list : [];
+        for (const v of st.vaultVersions) {
+          const ver = Number(v?.version);
+          if (Number.isInteger(ver) && ver >= 1 && !v.deleted) {
+            st.knownNonDeleted.add(ver);
+          }
+        }
+        return st.vaultVersions;
+      };
+
+      const findPrevVersion = async (id, version) => {
+        if (version <= 1) return { prevVersion: null, isNew: true };
+        const st = itemState.get(id);
+        const findLargestBelow = () => {
+          let best = null;
+          for (const v of st.knownNonDeleted) {
+            if (v < version && (best === null || v > best)) best = v;
+          }
+          return best;
+        };
+
+        if (st.knownNonDeleted.has(version - 1)) {
+          return { prevVersion: version - 1, isNew: false };
+        }
+        // 若账本中已有当前版本且存在前序提交，直接使用账本中的紧邻非删除版本（无需额外请求 Vault）
+        if (st.ledgerExists && st.commitsByVer.has(version)) {
+          const below = findLargestBelow();
+          if (below !== null) return { prevVersion: below, isNew: false };
+        }
+        const vaultVers = await ensureVaultVersions(id);
+        const below = findLargestBelow();
+        if (below !== null) return { prevVersion: below, isNew: false };
+        // 若 v-1 明确是删除墓碑且无更早有效版本，则视为重新新建；否则为前置版本已被 Vault 裁剪
+        const prevIsDeletedTombstone = vaultVers.some(
+          (v) => Number(v?.version) === version - 1 && Boolean(v?.deleted),
+        );
+        return { prevVersion: null, isNew: prevIsDeletedTombstone };
+      };
+
+      const entries = [];
+      for (const sel of selected) {
+        const id = sel.key;
+        const st = itemState.get(id);
+        const item = st.item;
+        const ledgerCommit = st.commitsByVer.get(sel.version) || null;
+        const updatedAt = sel.updatedAt ?? ledgerCommit?.updatedAt ?? null;
+        const writer = ledgerCommit?.writer || sel.writer || null;
+        const summary = ledgerCommit?.summary || LEGACY_BACKFILL_SUMMARY;
+
+        const { prevVersion, isNew } = await findPrevVersion(id, sel.version);
+        const curSnap = await getVersionPayload(id, sel.version);
+
+        let versionLabel = prevVersion ? `v${prevVersion} → v${sel.version}` : (isNew ? `v${sel.version}（新建）` : `v${sel.version}`);
+        let location = '—';
+        let statsText = '—';
+        let detailBody = '';
+
+        if (!curSnap.ok && curSnap.unreadable) {
+          location = '内容无法解密';
+          statsText = '—';
+          detailBody = '（内容无法解密，无法生成差异详情）';
+        } else if (!curSnap.resolved || curSnap.resolved.deleted || curSnap.resolved.payload == null) {
+          location = curSnap.resolved?.kindMismatch ? '格式不兼容' : '内容不可用';
+          statsText = '—';
+          detailBody = `（${location}，无法生成差异详情）`;
+        } else if (isNew) {
+          const loc = summarizeNewPayloadLocation(item.kind, curSnap.resolved.payload);
+          location = loc.location;
+          statsText = loc.statsText;
+          if (includeDiff) {
+            if (item.kind === 'doc') {
+              const curText = str(curSnap.resolved.payload.text);
+              if (!curText) {
+                detailBody = '（新建空文档）';
+              } else {
+                const newDiff = computePayloadDiff('doc', { text: '' }, curSnap.resolved.payload, {
+                  fromVersion: 0,
+                  toVersion: sel.version,
+                  contextLines: 0,
+                });
+                detailBody = formatTruncatedDiffDetail('doc', newDiff, { id, prevVersion: null, version: sel.version });
+              }
+            } else {
+              const newDiff = computePayloadDiff(item.kind, { cols: [], rows: [] }, curSnap.resolved.payload, {
+                fromVersion: 0,
+                toVersion: sel.version,
+              });
+              detailBody = formatTruncatedDiffDetail(item.kind, newDiff, { id, prevVersion: null, version: sel.version });
+            }
+          }
+        } else if (prevVersion === null) {
+          location = '前置版本已裁剪';
+          statsText = '—';
+          detailBody = '（前置版本已被保险箱裁剪且无历史账本记录，无法计算行级差异）';
+        } else {
+          const prevSnap = await getVersionPayload(id, prevVersion);
+          if (!prevSnap.ok && prevSnap.unreadable) {
+            location = '内容无法解密';
+            statsText = '—';
+            detailBody = '（前置版本无法解密，无法生成差异详情）';
+          } else if (!prevSnap.resolved || prevSnap.resolved.deleted || prevSnap.resolved.payload == null) {
+            versionLabel = `v${sel.version}`;
+            location = prevSnap.resolved?.kindMismatch ? '格式不兼容' : '前置版本已裁剪';
+            statsText = '—';
+            detailBody = '（前置版本已被保险箱裁剪且无历史账本记录，无法计算行级差异）';
+          } else {
+            const diff = computePayloadDiff(item.kind, prevSnap.resolved.payload, curSnap.resolved.payload, {
+              fromVersion: prevVersion,
+              toVersion: sel.version,
+              contextLines: includeDiff ? contextLines : 0,
+            });
+            const loc = summarizeDiffLocation(item.kind, diff);
+            location = loc.location;
+            statsText = loc.statsText;
+            if (includeDiff) {
+              detailBody = formatTruncatedDiffDetail(item.kind, diff, { id, prevVersion, version: sel.version });
+            }
+          }
+        }
+
+        const itemLabel = isArchivedItem(item)
+          ? `[已归档] ${item.title || item.id} (\`${item.id}\`)`
+          : `${item.title || item.id} (\`${item.id}\`)`;
+
+        entries.push({
+          id,
+          item,
+          itemLabel,
+          timeText: formatHistoryTime(updatedAt),
+          kindText: KINDS[item.kind],
+          versionLabel,
+          location,
+          statsText,
+          writerText: formatHistoryWriter(writer),
+          summary,
+          url: itemUrl(id, ctx?.aideskPublicBase),
+          detailBody,
+        });
+      }
+
+      const lines = [
+        `最近 ${entries.length} 次记事本改动：`,
+        '',
+        '| # | 时间 | 条目 | 类型 | 版本 | 改动位置 | 增删统计 | 修改来源 | 变更摘要 |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      ];
+      entries.forEach((e, idx) => {
+        lines.push(
+          `| ${idx + 1} | ${mdCell(e.timeText)} | ${mdCell(e.itemLabel)} | ${mdCell(e.kindText)} | ${mdCell(e.versionLabel)} | ${mdCell(e.location)} | ${mdCell(e.statsText)} | ${mdCell(e.writerText)} | ${mdCell(e.summary)} |`,
+        );
+      });
+
+      if (includeDiff) {
+        entries.forEach((e, idx) => {
+          lines.push(
+            '',
+            `### ${idx + 1}. ${e.itemLabel} · ${e.versionLabel}（${e.location}）`,
+            `时间：${e.timeText} ｜ 来源：${e.writerText} ｜ 统计：${e.statsText} ｜ 摘要：${e.summary}`,
+            `在线查看：${e.url}`,
+            '',
+            e.detailBody,
+          );
+        });
+      }
+
+      return lines.join('\n');
     });
   },
 });
