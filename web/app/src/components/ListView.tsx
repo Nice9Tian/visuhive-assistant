@@ -1232,7 +1232,7 @@ export function ListView({
                 placeholder={
                   isTreeMode
                     ? (effectiveFolderPath.length === 0
-                      ? '目录路径（可选，如 作品帰档/高中作品）'
+                      ? '目录路径（可选，如 作品归档/高中作品）'
                       : `在「${effectiveFolderPath.join('/')}」下新建子目录（可选，如 作品）`)
                     : '分组（可选，如 docs）'
                 }
