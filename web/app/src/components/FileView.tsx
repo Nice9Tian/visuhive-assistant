@@ -7,6 +7,7 @@ import {
   formatUpdatedAt,
   uploadFileInChunks,
 } from '../api.ts';
+import { resolveFileHierarchyPath } from '../fileHierarchy.ts';
 import type {
   BlobUsageInfo,
   FileAccess,
@@ -123,6 +124,10 @@ export function FileView({
   const canInlinePdf = Boolean(file && (isPdf || hasPdfPreview));
   const usePreviewQuery = Boolean(file && !isPdf && hasPdfPreview);
   const badge = file ? getFileTypeBadge(file) : null;
+  const hierarchyPath = file ? resolveFileHierarchyPath(file) : null;
+  const displayTitle = hierarchyPath
+    ? hierarchyPath.leafTitle
+    : (loading ? '加载中…' : requestedFileId);
 
   const downloadUrl = file ? buildFileContentUrl(file.id, { disposition: 'attachment' }) : '';
   const inlineUrl = file
@@ -233,7 +238,7 @@ export function FileView({
 
           <div className="top-bar__title-group">
             <h1 className="top-bar__title" title={file?.title || requestedFileId || ''}>
-              {file ? file.title : (loading ? '加载中…' : requestedFileId)}
+              {displayTitle}
             </h1>
             <div className="top-bar__sub">
               {file && <span className="version-pill">{formatFileSize(file.size)}</span>}
@@ -323,7 +328,12 @@ export function FileView({
               )}
               <span className="meta-chip">{file.fileName}</span>
               <span className="meta-chip">{formatFileSize(file.size)}</span>
-              {file.group && <span className="meta-chip">{file.group}</span>}
+              {hierarchyPath && hierarchyPath.folderSegments.length > 0 && (
+                <span className="meta-chip meta-chip--folder" data-testid="file-detail-folder-path">
+                  <span aria-hidden="true">📁 </span>
+                  {hierarchyPath.folderSegments.join(' / ')}
+                </span>
+              )}
               {file.updatedAt && (
                 <span className="meta-text">更新于 {formatUpdatedAt(file.updatedAt)}</span>
               )}
@@ -452,7 +462,9 @@ export function FileView({
                       {badge.label}
                     </span>
                   )}
-                  <h2 className="file-info-card__title">{file.title}</h2>
+                  <h2 className="file-info-card__title" title={file.title}>
+                    {hierarchyPath?.leafTitle || file.title}
+                  </h2>
                   <p className="file-info-card__filename">{file.fileName}</p>
                 </div>
 
@@ -465,10 +477,10 @@ export function FileView({
                     <dt>MIME 类型</dt>
                     <dd>{file.mimeType}</dd>
                   </div>
-                  {file.group && (
+                  {hierarchyPath && hierarchyPath.folderSegments.length > 0 && (
                     <div>
-                      <dt>分组</dt>
-                      <dd>{file.group}</dd>
+                      <dt>所属目录</dt>
+                      <dd>{hierarchyPath.folderSegments.join(' / ')}</dd>
                     </div>
                   )}
                   {file.updatedAt && (
@@ -520,6 +532,9 @@ export function FileView({
                 maxLength={200}
                 autoFocus
               />
+              <span className="modal-field__hint">
+                支持用「子目录/文件名」调整子层级路径（如：高中作品/作品/素描.jpg）
+              </span>
             </div>
             <div className="modal-field">
               <label htmlFor="file-group-input" className="modal-field__label">分组（可选）</label>

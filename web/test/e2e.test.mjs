@@ -345,10 +345,11 @@ test('E2E-6: 手机视口切换「文件」列表、存储配额、深链 /ai-de
   try {
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
 
-    // 分段控件切到「文件」
+    // 分段控件切到「文件」并切至平铺视图以校验平铺模式无退化
     const filesTab = page.getByRole('tab', { name: /文件/ });
     await filesTab.waitFor({ state: 'visible' });
     await filesTab.click();
+    await page.getByTestId('files-view-mode-flat').click();
 
     // 校验配额进度条与文件列表
     const quotaCard = page.locator('.quota-card');
@@ -2089,8 +2090,9 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
   try {
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
 
-    // ---- 入口一：「文件」页点击上传（指定分组 docs），跨 4 MiB 多块文件校验浏览器端流式 SHA-256 ----
+    // ---- 入口一：「文件」页切至平铺视图点击上传（指定分组 docs），跨 4 MiB 多块文件校验浏览器端流式 SHA-256 ----
     await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByTestId('files-view-mode-flat').click();
     await page.locator('#files-upload-btn').waitFor({ state: 'visible' });
     await page.locator('#files-upload-group-input').fill('docs');
     const bigBuf = randomBytes(4 * 1024 * 1024 + 1234);
@@ -2319,8 +2321,9 @@ test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防
     });
     assert.equal(allowedRes.status, 200);
 
-    // 2. 切到「文件」页：核验 neco-linux 状态指示点、后端徽标、本地源、🔒已保护与保密徽标
+    // 2. 切到「文件」页（平铺视图）：核验 neco-linux 状态指示点、后端徽标、本地源、🔒已保护与保密徽标
     await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByTestId('files-view-mode-flat').click();
     await page.getByTestId('neco-drive-status').waitFor({ state: 'visible' });
     assert.match(await page.getByTestId('neco-drive-status').innerText(), /neco-linux 离线/);
 
@@ -2363,6 +2366,206 @@ test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防
     // 验证点击 necoFile 不会报错
     await page.goto(`${world.bffOrigin}/ai-desk/file/${necoFile.id}`, { waitUntil: 'networkidle' });
     await page.getByTestId('file-controls-bar').waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E-19: 文件页默认目录树层级卡片、面包屑与详情返回保持、当前目录联动上传、跨目录搜索跳转与文件夹多选批量转移', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  world.vault.seedFile({
+    id: 'file_tree_01',
+    title: '高中作品/作品/2014-10-01 155735.jpg',
+    fileName: '2014-10-01 155735.jpg',
+    mimeType: 'image/png',
+    content: TINY_PNG,
+    group: '作品帰档',
+    protected: true,
+  });
+  world.vault.seedFile({
+    id: 'file_tree_02',
+    title: '高中作品/作品/2014-10-02 180000.jpg',
+    fileName: '2014-10-02 180000.jpg',
+    mimeType: 'image/png',
+    content: Buffer.concat([TINY_PNG, Buffer.from('extra-bytes')]),
+    group: '作品帰档',
+  });
+  world.vault.seedFile({
+    id: 'file_tree_03',
+    title: '猿辅导作品/宣传图.png',
+    fileName: '宣传图.png',
+    mimeType: 'image/png',
+    content: TINY_PNG,
+    group: '作品帰档',
+    access: 'secret',
+  });
+  world.vault.seedFile({
+    id: 'file_tree_04',
+    title: '角色表演课.pptx',
+    fileName: '角色表演课.pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    content: Buffer.from('PK\x03\x04pptx-tree'),
+    group: '作品帰档',
+    backend: 'neco-linux',
+  });
+  world.vault.seedFile({
+    id: 'file_tree_root',
+    title: '顶层备忘.txt',
+    fileName: 'memo.txt',
+    mimeType: 'text/plain',
+    content: Buffer.from('root-memo'),
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    await page.getByRole('tab', { name: /文件/ }).click();
+
+    // 1. 默认处于「目录」视图：展示一级文件夹卡片与未分组直属文件卡片，不展示平铺芯片栏
+    const treeModeBtn = page.getByTestId('files-view-mode-tree');
+    await treeModeBtn.waitFor({ state: 'visible' });
+    assert.equal(await treeModeBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.getByTestId('file-group-chips').count(), 0);
+    assert.equal(await page.getByTestId('files-up-btn').count(), 0);
+
+    const archiveFolder = page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档"]');
+    await archiveFolder.waitFor({ state: 'visible' });
+    const archiveText = await archiveFolder.innerText();
+    assert.match(archiveText, /4 个文件/);
+    assert.match(archiveText, /2 个子目录/);
+    assert.match(archiveText, /🔒 含受保护/);
+    assert.match(archiveText, /含保密/);
+
+    // 根目录直属文件可见，深层文件不直接平铺在根目录
+    await page.locator('.file-card', { hasText: '顶层备忘.txt' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.file-card').count(), 1);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth),
+      false,
+      '手机视口目录卡片不得产生横向滚动溢出',
+    );
+
+    // 2. 逐级进入 作品帰档 -> 高中作品 -> 作品，并校验面包屑与干净文件名
+    await archiveFolder.click();
+    await page.getByTestId('files-up-btn').waitFor({ state: 'visible' });
+    const breadcrumbs = page.getByTestId('files-breadcrumbs');
+    assert.match(await breadcrumbs.innerText(), /全部文件[\s\S]*作品帰档/);
+    await page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档/高中作品"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档/猿辅导作品"]').waitFor({ state: 'visible' });
+    await page.locator('.file-card', { hasText: '角色表演课.pptx' }).waitFor({ state: 'visible' });
+
+    await page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档/高中作品"]').click();
+    await page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档/高中作品/作品"]').click();
+    assert.equal(
+      await breadcrumbs.locator('[data-breadcrumb-depth="3"]').getAttribute('aria-current'),
+      'location',
+    );
+    assert.equal(await breadcrumbs.locator('[data-breadcrumb-depth="3"]').innerText(), '作品');
+
+    const leafCard = page.locator('.file-card', { hasText: '2014-10-01 155735.jpg' });
+    await leafCard.waitFor({ state: 'visible' });
+    assert.equal(await leafCard.locator('.item-card__title').innerText(), '2014-10-01 155735.jpg');
+    assert.equal(await page.locator('.file-card').count(), 2);
+
+    // 3. 点进 FileView 预览后返回，必须仍停留在「作品帰档 / 高中作品 / 作品」
+    await leafCard.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/file/file_tree_01');
+    await page.getByTestId('file-detail-folder-path').waitFor({ state: 'visible' });
+    assert.match(await page.getByTestId('file-detail-folder-path').innerText(), /作品帰档 \/ 高中作品 \/ 作品/);
+    assert.equal(await page.locator('.top-bar__title').innerText(), '2014-10-01 155735.jpg');
+
+    await page.getByRole('button', { name: '返回文件列表' }).click();
+    await page.locator('.file-card', { hasText: '2014-10-01 155735.jpg' }).waitFor({ state: 'visible' });
+    assert.equal(await breadcrumbs.locator('[data-breadcrumb-depth="3"]').innerText(), '作品');
+    assert.equal(
+      await breadcrumbs.locator('[data-breadcrumb-depth="3"]').getAttribute('aria-current'),
+      'location',
+    );
+
+    // 4. 点「← 上一级」回到「作品帰档 / 高中作品」，测试当前目录直传与新建子目录上传
+    await page.getByTestId('files-up-btn').click();
+    assert.equal(await breadcrumbs.locator('[data-breadcrumb-depth="2"]').innerText(), '高中作品');
+    assert.equal(await breadcrumbs.locator('[data-breadcrumb-depth="3"]').count(), 0);
+
+    // (a) 直接在当前层级上传（不填额外子目录）
+    await page.locator('#files-upload-input').setInputFiles({
+      name: 'direct-in-hs.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('direct in high school'),
+    });
+    const queue = page.getByTestId('files-upload-queue');
+    await queue.locator('[data-upload-status="done"]').first().waitFor({ state: 'visible', timeout: 15_000 });
+    await page.locator('.file-card', { hasText: 'direct-in-hs.txt' }).waitFor({ state: 'visible' });
+    const afterDirect = world.vault.readDecrypted('files.json').files.find((f) => f.fileName === 'direct-in-hs.txt');
+    assert.equal(afterDirect.group, '作品帰档');
+    assert.equal(afterDirect.title, '高中作品/direct-in-hs.txt');
+
+    // (b) 填写子目录「作品」上传
+    await page.locator('#files-upload-group-input').fill('作品');
+    await page.locator('#files-upload-input').setInputFiles({
+      name: 'in-sub-work.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('nested in work'),
+    });
+    await queue.locator('[data-upload-status="done"]').first().waitFor({ state: 'visible', timeout: 15_000 });
+    const afterSub = world.vault.readDecrypted('files.json').files.find((f) => f.fileName === 'in-sub-work.txt');
+    assert.equal(afterSub.group, '作品帰档');
+    assert.equal(afterSub.title, '高中作品/作品/in-sub-work.txt');
+    assert.match(
+      await page.locator('[data-testid="file-folder-card"][data-folder-path="作品帰档/高中作品/作品"]').innerText(),
+      /3 个文件/,
+    );
+
+    // 5. 子目录内搜索未命中时一键「在全部文件中搜索」，并点击路径芯片直接跳进目标目录
+    const searchInput = page.getByRole('searchbox', { name: '搜索文件' });
+    await searchInput.fill('宣传图');
+    const searchAllBtn = page.getByTestId('files-search-all-btn');
+    await searchAllBtn.waitFor({ state: 'visible' });
+    assert.match(await searchAllBtn.innerText(), /在全部文件中搜索（共 1 项）/);
+    await searchAllBtn.click();
+    const pathChip = page.getByTestId('file-search-path-chip').first();
+    await pathChip.waitFor({ state: 'visible' });
+    assert.match(await pathChip.innerText(), /作品帰档 \/ 猿辅导作品/);
+    await pathChip.click();
+    assert.equal(await searchInput.inputValue(), '');
+    assert.equal(await breadcrumbs.locator('[data-breadcrumb-depth="2"]').innerText(), '猿辅导作品');
+
+    // 点击面包屑首项「全部文件」回到根目录
+    await breadcrumbs.locator('[data-breadcrumb-depth="0"]').click();
+    assert.equal(await page.getByTestId('files-up-btn').count(), 0);
+
+    // 6. 开启「云盘转移」多选模式：一键勾选文件夹卡片选中全部 6 个后代文件，并验证半选（indeterminate）状态与批量转移弹窗
+    await page.getByTestId('files-batch-transfer-toggle').click();
+    await page.getByTestId('files-batch-bar').waitFor({ state: 'visible' });
+    const archiveCheck = page.locator('[data-folder-wrap="作品帰档"] [data-testid="folder-select-checkbox"]');
+    await archiveCheck.click();
+    assert.match(await page.getByTestId('files-batch-bar').innerText(), /已选 6 项/);
+    assert.match(await page.getByTestId('files-batch-transfer-submit').innerText(), /转移所选（6）/);
+
+    // 多选过程中点击文件夹右侧「进入 ›」下钻取消 1 项，退回根目录验证半选 indeterminate=true
+    await page.locator('[data-folder-wrap="作品帰档"] [data-testid="folder-enter-in-select"]').click();
+    await page.locator('.file-card', { hasText: '角色表演课.pptx' }).click();
+    assert.match(await page.getByTestId('files-batch-bar').innerText(), /已选 5 项/);
+    await page.getByTestId('files-up-btn').click();
+    const checkState = await archiveCheck.evaluate((el) => ({
+      checked: el.checked,
+      indeterminate: el.indeterminate,
+    }));
+    assert.deepEqual(checkState, { checked: false, indeterminate: true });
+
+    // 再点一次复选框重新全选 6 项并打开批量转移弹窗确认数量精确匹配
+    await archiveCheck.click();
+    assert.match(await page.getByTestId('files-batch-transfer-submit').innerText(), /转移所选（6）/);
+    await page.getByTestId('files-batch-transfer-submit').click();
+    await page.locator('.modal-card', { hasText: '6 个文件' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '取消' }).click();
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);
