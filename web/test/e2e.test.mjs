@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -2042,6 +2042,218 @@ test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切�
       await page.getByTestId('schedule-delete-confirm').click();
     }
     await page.locator('.schedules-empty').waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context?.close();
+    await world.close();
+  }
+});
+
+test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（按钮/粘贴/拖拽）强制归入 temp 组、纯附件发送、气泡缩略图与取消回收', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+  const PNG_1X1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+
+  async function runnerPost(ep, payload) {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/${ep}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+
+  async function composerGeometry() {
+    return page.evaluate(() => {
+      const composer = document.querySelector('.assistant-composer')?.getBoundingClientRect();
+      const nav = document.querySelector('nav.bottom-nav')?.getBoundingClientRect();
+      return {
+        scrollY: window.scrollY,
+        innerHeight: window.innerHeight,
+        docScrollHeight: document.documentElement.scrollHeight,
+        composerBottom: composer ? composer.bottom : null,
+        composerTop: composer ? composer.top : null,
+        navTop: nav ? nav.top : null,
+      };
+    });
+  }
+
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+
+    // ---- 入口一：「文件」页点击上传（指定分组 docs），跨 4 MiB 多块文件校验浏览器端流式 SHA-256 ----
+    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.locator('#files-upload-btn').waitFor({ state: 'visible' });
+    await page.locator('#files-upload-group-input').fill('docs');
+    const bigBuf = randomBytes(4 * 1024 * 1024 + 1234);
+    await page.locator('#files-upload-input').setInputFiles([
+      { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('你好，云盘上传') },
+      { name: 'big.bin', mimeType: 'application/octet-stream', buffer: bigBuf },
+    ]);
+    const queue = page.getByTestId('files-upload-queue');
+    await queue.locator('[data-upload-status="done"]').nth(1).waitFor({ state: 'visible', timeout: 20_000 });
+    assert.equal(await queue.locator('[data-upload-status="error"]').count(), 0);
+
+    await page.locator('.file-card', { hasText: 'notes.txt' }).waitFor({ state: 'visible' });
+    await page.locator('.file-card', { hasText: 'big.bin' }).waitFor({ state: 'visible' });
+    assert.match(await page.locator('.quota-card__meta').innerText(), /2 个文件/);
+
+    const manifestAfterFiles = world.vault.readDecrypted('files.json');
+    const bigEntry = manifestAfterFiles.files.find((f) => f.fileName === 'big.bin');
+    assert.equal(bigEntry.group, 'docs');
+    assert.equal(bigEntry.size, bigBuf.length);
+    assert.equal(bigEntry.sha256, createHash('sha256').update(bigBuf).digest('hex'), '浏览器增量 SHA-256 必须与 Node 一致');
+    assert.equal(world.vault.blobs.get(bigEntry.blobId).chunkCount, 2);
+    assert.equal(world.vault.blobUploads.size, 0);
+
+    // 分组芯片筛选：docs 芯片带计数；点击后仅显示该组；「全部」恢复
+    const docsChip = page.locator('[data-group-chip="docs"]');
+    await docsChip.waitFor({ state: 'visible' });
+    assert.match(await docsChip.innerText(), /docs\s*2/);
+    assert.equal(await page.locator('[data-group-chip="temp"]').count(), 0);
+    await docsChip.click();
+    assert.equal(await docsChip.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.file-card').count(), 2);
+    await page.locator('[data-group-chip="all"]').click();
+    assert.equal(await page.locator('.file-card').count(), 2);
+
+    // ---- 入口二：Assistant 聊天上传 ----
+    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    await assistantNavBtn.click();
+    await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
+    await page.locator('#assistant-attach-btn').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#assistant-attach-btn').getAttribute('aria-label'), '上传图片或文件');
+    const sendBtn = page.locator('.assistant-send-btn');
+    assert.equal(await sendBtn.isDisabled(), true, '无文字无附件时发送按钮禁用');
+
+    // 取消：拦截分块请求使其挂起，点「取消」后浏览器 abort 并 DELETE 回收服务端 .part
+    const heldRoutes = [];
+    await page.route('**/api/ai-desk/files/uploads/*/chunk/*', (route) => {
+      heldRoutes.push(route);
+    });
+    await page.locator('#assistant-file-input').setInputFiles({
+      name: 'cancel-me.png',
+      mimeType: 'image/png',
+      buffer: PNG_1X1,
+    });
+    const draftBar = page.getByTestId('assistant-draft-attachments');
+    await draftBar.locator('[data-upload-status="uploading"]').waitFor({ state: 'visible' });
+    assert.equal(await sendBtn.isDisabled(), true, '上传中禁止发送');
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 50 && heldRoutes.length === 0; i++) await page.waitForTimeout(50);
+    assert.equal(world.vault.blobUploads.size, 1, '取消前服务端存在 1 个进行中的上传');
+    await draftBar.getByRole('button', { name: '取消' }).click();
+    await page.locator('[data-testid="assistant-draft-attachments"]').waitFor({ state: 'detached' });
+    for (let i = 0; i < 50 && world.vault.blobUploads.size > 0; i++) await page.waitForTimeout(50);
+    assert.equal(world.vault.blobUploads.size, 0, '取消后服务端 .part 必须被回收');
+    await page.unroute('**/api/ai-desk/files/uploads/*/chunk/*');
+
+    // 方式 1：按钮选择 PNG（强制 temp 组）
+    await page.locator('#assistant-file-input').setInputFiles({
+      name: 'shot.png',
+      mimeType: 'image/png',
+      buffer: PNG_1X1,
+    });
+    await draftBar.locator('[data-upload-status="done"]').first().waitFor({ state: 'visible', timeout: 15_000 });
+    assert.equal(await sendBtn.isEnabled(), true, '只有附件、没有文字时也可发送');
+    assert.match(await draftBar.innerText(), /temp/);
+
+    // 方式 2：粘贴截图（无文件名 -> paste-YYYYMMDD-HHmmss.png）
+    await page.locator('#assistant-message-input').evaluate((el, bytes) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array(bytes)], '', { type: 'image/png' }));
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, [...PNG_1X1]);
+    await page.locator('.assistant-draft-chip__name', { hasText: /^paste-\d{8}-\d{6}\.png$/ }).waitFor({ state: 'visible' });
+
+    // 方式 3：拖拽文件到聊天区域
+    await page.locator('.assistant-shell').evaluate((el) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new TextEncoder().encode('拖拽上传的文本')], 'drop.txt', { type: 'text/plain' }));
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        el.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      }
+    });
+    await page.locator('.assistant-draft-chip__name', { hasText: 'drop.txt' }).waitFor({ state: 'visible' });
+    await page.waitForFunction(
+      () => document.querySelectorAll('.assistant-draft-chip[data-upload-status="done"]').length === 3,
+      undefined,
+      { timeout: 15_000 },
+    );
+
+    // 带待发附件栏时：整页不滚动、输入栏不越界、不被底部导航遮挡
+    const geo = await composerGeometry();
+    assert.equal(geo.scrollY, 0);
+    assert.ok(geo.docScrollHeight <= geo.innerHeight + 1, `文档高度 ${geo.docScrollHeight} 不应超出视口 ${geo.innerHeight}`);
+    assert.ok(geo.composerBottom <= geo.innerHeight + 1, '输入栏不得越出视口底部');
+    assert.ok(geo.composerBottom <= geo.navTop + 1, '输入栏不得压在底部导航之下');
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth),
+      false,
+    );
+
+    // 三个文件都已落在 temp 组，Vault 内只有密文
+    const tempFiles = world.vault.readDecrypted('files.json').files.filter((f) => f.group === 'temp');
+    assert.deepEqual(tempFiles.map((f) => f.fileName).sort(), ['drop.txt', 'shot.png', tempFiles.find((f) => f.fileName.startsWith('paste-')).fileName].sort());
+    assert.equal(tempFiles.length, 3);
+
+    // 不输入文字，直接发送
+    await sendBtn.click();
+    const userBubble = page.locator('.assistant-msg--user').last();
+    await userBubble.locator('img').first().waitFor({ state: 'visible' });
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll('.assistant-msg--user .assistant-attachment--image img')];
+      return imgs.length === 2 && imgs.every((i) => i.complete && i.naturalWidth === 1);
+    }, undefined, { timeout: 10_000 });
+    assert.equal(await userBubble.locator('.assistant-user-text').count(), 0, '纯附件消息不渲染空文本块');
+    assert.equal(await userBubble.locator('[data-testid="assistant-attachment-file"]').count(), 1);
+    assert.match(await userBubble.locator('[data-testid="assistant-attachment-file"]').innerText(), /drop\.txt/);
+    const dlHref = await userBubble.locator('[data-testid="assistant-attachment-file"] a').getAttribute('href');
+    assert.match(dlHref, /^\/api\/ai-desk\/files\/file_[a-f0-9]+\/content\?disposition=attachment$/);
+    assert.equal(await page.getByTestId('assistant-draft-attachments').count(), 0, '发送后待发附件栏清空');
+
+    // 模拟 Runner 领单：收到 group=temp 的 attachments，content 为空
+    const claim = await runnerPost('runner/poll', { timeoutMs: 0 });
+    assert.equal(claim.job.userMessage.content, '');
+    assert.equal(claim.job.userMessage.attachments.length, 3);
+    for (const att of claim.job.userMessage.attachments) {
+      assert.equal(att.group, 'temp');
+      assert.match(att.fileId, /^file_[a-f0-9]{16}$/);
+    }
+    await runnerPost('runner/complete', { runId: claim.job.runId, kind: 'turn', status: 'done', content: '已收到 3 个附件' });
+    await page.locator('.assistant-msg--assistant .assistant-bubble__markdown', { hasText: '已收到 3 个附件' }).waitFor({ state: 'visible' });
+
+    // 点击缩略图跳转到文件详情页预览
+    await userBubble.locator('.assistant-attachment--image').first().click();
+    await page.waitForURL((u) => /^\/ai-desk\/file\/file_[a-f0-9]+$/.test(u.pathname));
+    await page.locator('img').first().waitFor({ state: 'attached' });
+
+    // 切回「文件」页：temp 文件夹组立即可见（含 3 个聊天上传文件），筛选后只剩这 3 个
+    await page.locator('nav.bottom-nav button', { hasText: '列表' }).click();
+    await page.getByRole('tab', { name: /文件/ }).click();
+    const tempChip = page.locator('[data-group-chip="temp"]');
+    await tempChip.waitFor({ state: 'visible' });
+    assert.match(await tempChip.innerText(), /temp\s*3/);
+    await tempChip.click();
+    assert.equal(await page.locator('.file-card').count(), 3);
+    await page.locator('.file-card', { hasText: 'shot.png' }).waitFor({ state: 'visible' });
+    await page.locator('.file-card', { hasText: 'drop.txt' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.file-card', { hasText: 'notes.txt' }).count(), 0);
+    await page.locator('[data-group-chip="all"]').click();
+    assert.equal(await page.locator('.file-card').count(), 5);
+
+    // 刷新后消息历史仍带附件缩略图（/state 透传）
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await page.locator('.assistant-msg--user .assistant-attachment--image img').first().waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.assistant-msg--user .assistant-attachment--image').count(), 2);
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);

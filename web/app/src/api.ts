@@ -1,4 +1,5 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
+import { Sha256Hasher } from './sha256.ts';
 import type {
   AssistantMessagesResponse,
   AssistantScheduleStatus,
@@ -31,7 +32,10 @@ import type {
   SecretAccessActionResponse,
   SecretAccessResponse,
   SelectAssistantRouteResponse,
+  UploadFileResponse,
 } from './types.ts';
+
+export { Sha256Hasher };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -246,6 +250,123 @@ export function deleteFile(
   });
 }
 
+/** 单个云盘文件上限（与服务端 `MAX_FILE_BYTES` 对齐）。 */
+export const MAX_UPLOAD_FILE_BYTES = 512 * 1024 * 1024;
+/** 默认分块明文字节数；实际以服务端 `init` 返回的 `chunkPlainBytes` 为准。 */
+export const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export interface UploadProgressInfo {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+interface UploadInitResponse {
+  ok: true;
+  uploadId: string;
+  blobId: string;
+  chunkCount: number;
+  chunkPlainBytes: number;
+}
+
+function abortError(): ApiError {
+  return new ApiError(0, 'aborted', '已取消上传。');
+}
+
+/**
+ * 浏览器同域 4 MiB 分块加密上传：每次只 `slice` 一块并增量计算 SHA-256，
+ * 不会一次性把整个文件读入内存。中途取消或任一分块失败都会尽力回收服务端 `.part`。
+ */
+export async function uploadFileInChunks(params: {
+  file: File;
+  csrfToken: string;
+  group?: string;
+  title?: string;
+  summary?: string;
+  signal?: AbortSignal;
+  onProgress?: (info: UploadProgressInfo) => void;
+}): Promise<UploadFileResponse> {
+  const { file, csrfToken, signal } = params;
+  if (file.size > MAX_UPLOAD_FILE_BYTES) {
+    throw new ApiError(413, 'blob-too-large', '文件大小不能超过 512 MB');
+  }
+  if (signal?.aborted) throw abortError();
+
+  const fileName = (file.name || 'upload.bin').replace(/[\r\n\0]/g, '').trim().slice(0, 260) || 'upload.bin';
+  const mimeType = /^[A-Za-z0-9][\w.+-]*\/[A-Za-z0-9][\w.+-]*$/.test(file.type) ? file.type : undefined;
+  const authHeaders = { 'x-csrf-token': csrfToken };
+
+  const init = await requestJson<UploadInitResponse>('/api/ai-desk/files/uploads/init', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...authHeaders },
+    body: JSON.stringify({ fileName, ...(mimeType ? { mimeType } : {}), size: file.size }),
+    ...(signal ? { signal } : {}),
+  });
+
+  const abortRemote = () => {
+    void fetch(`/api/ai-desk/files/uploads/${encodeURIComponent(init.uploadId)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: authHeaders,
+    }).catch(() => {});
+  };
+
+  try {
+    const chunkBytes = Number.isSafeInteger(init.chunkPlainBytes) && init.chunkPlainBytes > 0
+      ? init.chunkPlainBytes
+      : UPLOAD_CHUNK_BYTES;
+    const hasher = new Sha256Hasher();
+    const report = (loadedBytes: number) => {
+      params.onProgress?.({
+        loadedBytes,
+        totalBytes: file.size,
+        percent: file.size === 0 ? 100 : Math.min(100, Math.floor((loadedBytes / file.size) * 100)),
+      });
+    };
+    report(0);
+
+    for (let index = 0; index < init.chunkCount; index++) {
+      if (signal?.aborted) throw abortError();
+      const start = index * chunkBytes;
+      const end = Math.min(file.size, start + chunkBytes);
+      const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      hasher.update(bytes);
+      const isLast = index === init.chunkCount - 1;
+      await requestJson<{ ok: true }>(
+        `/api/ai-desk/files/uploads/${encodeURIComponent(init.uploadId)}/chunk/${index}?blobId=${encodeURIComponent(init.blobId)}&isLast=${isLast ? 1 : 0}`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/octet-stream', ...authHeaders },
+          body: bytes,
+          ...(signal ? { signal } : {}),
+        },
+      );
+      report(end);
+    }
+
+    if (signal?.aborted) throw abortError();
+    return await requestJson<UploadFileResponse>('/api/ai-desk/files/uploads/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        uploadId: init.uploadId,
+        blobId: init.blobId,
+        fileName,
+        size: file.size,
+        sha256: hasher.digestHex(),
+        ...(mimeType ? { mimeType } : {}),
+        ...(params.group ? { group: params.group } : {}),
+        ...(params.title ? { title: params.title } : {}),
+        ...(params.summary ? { summary: params.summary } : {}),
+      }),
+    });
+  } catch (err) {
+    abortRemote();
+    if (signal?.aborted) throw abortError();
+    throw err;
+  }
+}
+
 export function fetchMemories(): Promise<MemoriesResponse> {
   return requestJson<MemoriesResponse>('/api/ai-desk/memories');
 }
@@ -348,9 +469,13 @@ export function postAssistantMessage(params: {
   content: string;
   route?: string;
   forceNewSession?: boolean;
+  attachments?: Array<{ fileId: string }>;
   csrfToken: string;
 }): Promise<PostAssistantMessageResponse> {
   const body: Record<string, unknown> = { content: params.content };
+  if (params.attachments && params.attachments.length > 0) {
+    body.attachments = params.attachments.map((a) => ({ fileId: a.fileId }));
+  }
   if (params.route) body.route = params.route;
   if (params.forceNewSession) body.forceNewSession = true;
   return requestJson<PostAssistantMessageResponse>('/api/ai-desk/assistant/messages', {

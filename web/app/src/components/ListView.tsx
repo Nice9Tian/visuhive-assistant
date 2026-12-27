@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import type { NotebookGroup, NotebookKind } from '@visuhive/assistant';
 import { formatFileSize, formatUpdatedAt, formatWriter } from '../api.ts';
 import type {
@@ -9,6 +9,7 @@ import type {
   ManifestItemSummary,
   MemoryManifestItem,
 } from '../types.ts';
+import { useUploadQueue } from '../useUploadQueue.ts';
 import { DeleteItemModal } from './DeleteItemModal.tsx';
 import { getFileTypeBadge } from './FileView.tsx';
 
@@ -33,6 +34,8 @@ interface ListViewProps {
   memoriesLoading: boolean;
   memoriesError: string | null;
   statusMessage: string | null;
+  csrfToken: string;
+  onFileUploaded: (file: FileManifestItem, usage: BlobUsageInfo) => void;
   onSelectListSection: (section: ListSection) => void;
   onRefresh: () => void;
   onOpenItem: (item: ManifestItemSummary) => void;
@@ -54,6 +57,8 @@ const KIND_LABELS: Record<NotebookKind, string> = {
 };
 
 const DEFAULT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
+const FILTER_ALL = '__all__';
+const FILTER_UNGROUPED = '__ungrouped__';
 
 export function ListView({
   account,
@@ -76,6 +81,8 @@ export function ListView({
   memoriesLoading,
   memoriesError,
   statusMessage,
+  csrfToken,
+  onFileUploaded,
   onSelectListSection,
   onRefresh,
   onOpenItem,
@@ -90,6 +97,12 @@ export function ListView({
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiveQuery, setArchiveQuery] = useState('');
   const [fileQuery, setFileQuery] = useState('');
+  const [fileGroupFilter, setFileGroupFilter] = useState<string>(FILTER_ALL);
+  const [uploadGroup, setUploadGroup] = useState('');
+  const [fileDragActive, setFileDragActive] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFileUploaded });
   const [memoryQuery, setMemoryQuery] = useState('');
 
   // 新建分组弹窗
@@ -253,10 +266,53 @@ export function ListView({
     }
   };
 
+  const fileGroupStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    let ungrouped = 0;
+    for (const file of files) {
+      const g = (file.group || '').trim();
+      if (!g) ungrouped += 1;
+      else counts.set(g, (counts.get(g) ?? 0) + 1);
+    }
+    const groupsSorted = [...counts.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    return { groups: groupsSorted, ungrouped };
+  }, [files]);
+
+  // 当前筛选的分组已无文件时自动回到「全部」，避免出现空白列表。
+  const effectiveGroupFilter = useMemo(() => {
+    if (fileGroupFilter === FILTER_ALL) return FILTER_ALL;
+    if (fileGroupFilter === FILTER_UNGROUPED) {
+      return fileGroupStats.ungrouped > 0 ? FILTER_UNGROUPED : FILTER_ALL;
+    }
+    return fileGroupStats.groups.some((g) => g.name === fileGroupFilter) ? fileGroupFilter : FILTER_ALL;
+  }, [fileGroupFilter, fileGroupStats]);
+
+  const handleStartUpload = (picked: File[]) => {
+    if (picked.length === 0) return;
+    const typed = uploadGroup.trim().slice(0, 80);
+    const group = typed
+      || (effectiveGroupFilter !== FILTER_ALL && effectiveGroupFilter !== FILTER_UNGROUPED
+        ? effectiveGroupFilter
+        : undefined);
+    uploadQueue.clearFinished();
+    uploadQueue.addFiles(picked, group ? { group } : {});
+  };
+
+  const hasFilesInDrag = (e: ReactDragEvent<HTMLElement>) =>
+    Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
   const filteredFiles = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
-    if (!q) return files;
-    return files.filter((file) => {
+    const byGroup = effectiveGroupFilter === FILTER_ALL
+      ? files
+      : files.filter((file) => {
+          const g = (file.group || '').trim();
+          return effectiveGroupFilter === FILTER_UNGROUPED ? !g : g === effectiveGroupFilter;
+        });
+    if (!q) return byGroup;
+    return byGroup.filter((file) => {
       const badge = getFileTypeBadge(file);
       const hay = [
         file.title,
@@ -271,7 +327,7 @@ export function ListView({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [fileQuery, files]);
+  }, [effectiveGroupFilter, fileQuery, files]);
 
   const filteredMemories = useMemo(() => {
     const q = memoryQuery.trim().toLowerCase();
@@ -806,7 +862,34 @@ export function ListView({
             )}
           </>
         ) : listSection === 'files' ? (
-          <>
+          <div
+            className={`files-dropzone${fileDragActive ? ' is-drag-active' : ''}`}
+            data-testid="files-dropzone"
+            onDragEnter={(e) => {
+              if (!hasFilesInDrag(e)) return;
+              e.preventDefault();
+              dragDepthRef.current += 1;
+              setFileDragActive(true);
+            }}
+            onDragOver={(e) => {
+              if (!hasFilesInDrag(e)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+            }}
+            onDragLeave={(e) => {
+              if (!hasFilesInDrag(e)) return;
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) setFileDragActive(false);
+            }}
+            onDrop={(e) => {
+              if (!hasFilesInDrag(e)) return;
+              e.preventDefault();
+              dragDepthRef.current = 0;
+              setFileDragActive(false);
+              handleStartUpload(Array.from(e.dataTransfer.files));
+            }}
+          >
+            {fileDragActive && <div className="files-dropzone__hint" aria-hidden="true">松开上传到云盘</div>}
             <div className="quota-card" aria-label="存储配额">
               <div className="quota-card__top">
                 <span className="quota-card__label">
@@ -856,6 +939,136 @@ export function ListView({
               )}
             </div>
 
+            <div className="files-upload-bar">
+              <input
+                id="files-upload-group-input"
+                type="text"
+                className="search-input files-upload-bar__group"
+                list="files-upload-group-list"
+                value={uploadGroup}
+                maxLength={80}
+                onChange={(e) => setUploadGroup(e.target.value)}
+                placeholder="分组（可选，如 docs）"
+                aria-label="上传到分组"
+              />
+              <datalist id="files-upload-group-list">
+                {fileGroupStats.groups.map((g) => (
+                  <option key={g.name} value={g.name} />
+                ))}
+              </datalist>
+              <button
+                type="button"
+                id="files-upload-btn"
+                className="btn btn--primary btn--compact"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                上传文件
+              </button>
+              <input
+                ref={fileInputRef}
+                id="files-upload-input"
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  const picked = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  handleStartUpload(picked);
+                }}
+              />
+            </div>
+
+            {uploadQueue.tasks.length > 0 && (
+              <ul className="upload-queue" aria-label="上传队列" data-testid="files-upload-queue">
+                {uploadQueue.tasks.map((task) => (
+                  <li key={task.key} className={`upload-queue__item upload-queue__item--${task.status}`} data-upload-status={task.status}>
+                    <div className="upload-queue__row">
+                      <span className="upload-queue__name">{task.name}</span>
+                      <span className="upload-queue__meta">
+                        {formatFileSize(task.size)}
+                        {task.group ? ` · ${task.group}` : ''}
+                      </span>
+                      {task.status === 'uploading' ? (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--xs"
+                          onClick={() => uploadQueue.remove(task.key)}
+                        >
+                          取消
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--xs"
+                          aria-label={`移除 ${task.name}`}
+                          onClick={() => uploadQueue.remove(task.key)}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    {task.status === 'uploading' ? (
+                      <div
+                        className="quota-bar upload-queue__bar"
+                        role="progressbar"
+                        aria-valuenow={task.percent}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`${task.name} 上传进度`}
+                      >
+                        <div className="quota-bar__fill quota-bar__fill--normal" style={{ width: `${task.percent}%` }} />
+                      </div>
+                    ) : task.status === 'error' ? (
+                      <div className="upload-queue__error" role="alert">{task.error}</div>
+                    ) : (
+                      <div className="upload-queue__done">已上传完成</div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {files.length > 0 && (
+              <div className="file-group-chips" role="group" aria-label="按文件夹组筛选" data-testid="file-group-chips">
+                <button
+                  type="button"
+                  className={`file-group-chip${effectiveGroupFilter === FILTER_ALL ? ' is-active' : ''}`}
+                  data-group-chip="all"
+                  aria-pressed={effectiveGroupFilter === FILTER_ALL}
+                  onClick={() => setFileGroupFilter(FILTER_ALL)}
+                >
+                  全部
+                  <span className="file-group-chip__count">{files.length}</span>
+                </button>
+                {fileGroupStats.groups.map((g) => (
+                  <button
+                    key={g.name}
+                    type="button"
+                    className={`file-group-chip${effectiveGroupFilter === g.name ? ' is-active' : ''}`}
+                    data-group-chip={g.name}
+                    aria-pressed={effectiveGroupFilter === g.name}
+                    onClick={() => setFileGroupFilter(g.name)}
+                  >
+                    <span aria-hidden="true">📁 </span>
+                    {g.name}
+                    <span className="file-group-chip__count">{g.count}</span>
+                  </button>
+                ))}
+                {fileGroupStats.ungrouped > 0 && (
+                  <button
+                    type="button"
+                    className={`file-group-chip${effectiveGroupFilter === FILTER_UNGROUPED ? ' is-active' : ''}`}
+                    data-group-chip="ungrouped"
+                    aria-pressed={effectiveGroupFilter === FILTER_UNGROUPED}
+                    onClick={() => setFileGroupFilter(FILTER_UNGROUPED)}
+                  >
+                    未分组
+                    <span className="file-group-chip__count">{fileGroupStats.ungrouped}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {filesError && (
               <div className="alert-banner alert-banner--error" role="alert">
                 <span>{filesError}</span>
@@ -874,7 +1087,7 @@ export function ListView({
               <div className="empty-card">
                 <p className="empty-card__title">还没有上传的文件</p>
                 <p className="empty-card__desc">
-                  可通过本机 MCP 工具 visuhive_file_upload 上传 PPT、PDF、图片或数据包，随后在此预览与下载。
+                  点击上方「上传文件」或把文件拖进来即可上传（单文件最大 512 MB，端到端加密保存）；也可通过本机 MCP 工具 visuhive_file_upload 上传 PPT、PDF、图片或数据包，随后在此预览与下载。
                 </p>
               </div>
             ) : filteredFiles.length === 0 ? (
@@ -926,7 +1139,7 @@ export function ListView({
                 })}
               </div>
             )}
-          </>
+          </div>
         ) : (
           <>
             <div className="memory-toolbar">

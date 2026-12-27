@@ -1872,3 +1872,281 @@ test('Web BFF 保密条目临时读取授权（/api/ai-desk/secret-access）：�
     await world.close();
   }
 });
+
+function browserUploadHeaders(origin, sessionToken, csrf, { json = false } = {}) {
+  return {
+    cookie: `vh_session=${sessionToken}`,
+    origin,
+    'sec-fetch-site': 'same-origin',
+    'x-csrf-token': csrf,
+    'content-type': json ? 'application/json' : 'application/octet-stream',
+  };
+}
+
+async function browserUploadFile(world, { sessionToken, csrf, fileName, mimeType, content, group, title }) {
+  const init = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+    method: 'POST',
+    headers: browserUploadHeaders(world.bffOrigin, sessionToken, csrf, { json: true }),
+    body: JSON.stringify({ fileName, mimeType, size: content.length }),
+  });
+  assert.equal(init.status, 200, init.text);
+  assert.equal(init.json.chunkPlainBytes, CHUNK_PLAIN_BYTES);
+  for (let i = 0; i < init.json.chunkCount; i++) {
+    const start = i * CHUNK_PLAIN_BYTES;
+    const slice = content.subarray(start, Math.min(content.length, start + CHUNK_PLAIN_BYTES));
+    const put = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/files/uploads/${encodeURIComponent(init.json.uploadId)}/chunk/${i}?blobId=${encodeURIComponent(init.json.blobId)}&isLast=${i === init.json.chunkCount - 1 ? 1 : 0}`,
+      {
+        method: 'PUT',
+        headers: browserUploadHeaders(world.bffOrigin, sessionToken, csrf),
+        body: slice,
+      },
+    );
+    assert.equal(put.status, 200, put.text);
+  }
+  const complete = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/complete', {
+    method: 'POST',
+    headers: browserUploadHeaders(world.bffOrigin, sessionToken, csrf, { json: true }),
+    body: JSON.stringify({
+      uploadId: init.json.uploadId,
+      blobId: init.json.blobId,
+      fileName,
+      mimeType,
+      size: content.length,
+      sha256: createHash('sha256').update(content).digest('hex'),
+      ...(group ? { group } : {}),
+      ...(title ? { title } : {}),
+    }),
+  });
+  return { init, complete };
+}
+
+test('浏览器 Cookie+CSRF 分块上传：跨 4 MiB 多块、0 字节、SHA-256、Vault 密文零明文、temp 分组、CSRF/Origin/Cookie 拦截与 DELETE 取消回收', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+
+    // 1. 鉴权矩阵：无 Cookie 401、缺/错 CSRF 403、跨 Origin 403、init 非 JSON 415；MCP Bearer 不能调用浏览器接口
+    const initBody = JSON.stringify({ fileName: 'a.txt', size: 3 });
+    const noCookie = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: { origin: world.bffOrigin, 'content-type': 'application/json', 'x-csrf-token': csrf },
+      body: initBody,
+    });
+    assert.equal(noCookie.status, 401);
+    const mcpBearer = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${world.mcpKey}`,
+        origin: world.bffOrigin,
+        'content-type': 'application/json',
+      },
+      body: initBody,
+    });
+    assert.equal(mcpBearer.status, 401);
+    for (const badCsrf of [undefined, 'bad-token']) {
+      const h = browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true });
+      if (badCsrf === undefined) delete h['x-csrf-token'];
+      else h['x-csrf-token'] = badCsrf;
+      const r = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+        method: 'POST',
+        headers: h,
+        body: initBody,
+      });
+      assert.equal(r.status, 403);
+      assert.equal(r.json.code, 'bad-csrf');
+    }
+    const badOrigin = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: {
+        ...browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true }),
+        origin: 'https://evil.example',
+      },
+      body: initBody,
+    });
+    assert.equal(badOrigin.status, 403);
+    const badCt = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf),
+      body: initBody,
+    });
+    assert.equal(badCt.status, 415);
+    const wrongMethod = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      headers: { cookie },
+    });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(world.vault.blobUploads.size, 0, '被拦截的请求不得向 Vault 开启任何上传');
+
+    // 2. 超 512 MiB init 返回 413 blob-too-large，非法 size 返回 400
+    const tooBig = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true }),
+      body: JSON.stringify({ fileName: 'huge.bin', size: 512 * 1024 * 1024 + 1 }),
+    });
+    assert.equal(tooBig.status, 413);
+    assert.equal(tooBig.json.code, 'blob-too-large');
+    const badSize = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true }),
+      body: JSON.stringify({ fileName: 'x.bin', size: -1 }),
+    });
+    assert.equal(badSize.status, 400);
+
+    // 3. 跨 4 MiB 多块（2 块）上传，归入 temp 分组
+    const marker = Buffer.from('PLAINTEXT_MARKER_SHOULD_NEVER_HIT_VAULT_0123456789');
+    const big = Buffer.concat([randomBytes(CHUNK_PLAIN_BYTES - 100), marker, randomBytes(4096)]);
+    const { init, complete } = await browserUploadFile(world, {
+      sessionToken: world.sessionToken,
+      csrf,
+      fileName: 'shot.png',
+      mimeType: 'image/png',
+      content: big,
+      group: 'temp',
+    });
+    assert.equal(init.json.chunkCount, 2);
+    assert.equal(complete.status, 200, complete.text);
+    assert.equal(complete.json.ok, true);
+    assert.equal(complete.json.file.group, 'temp');
+    assert.equal(complete.json.file.size, big.length);
+    assert.equal(complete.json.file.mimeType, 'image/png');
+    assert.equal(complete.json.file.sha256, createHash('sha256').update(big).digest('hex'));
+    assert.match(complete.json.file.id, /^file_[a-f0-9]{16}$/);
+    assert.equal(complete.json.url, `https://visuhive.com/ai-desk/file/${complete.json.file.id}`);
+    assert.ok(complete.json.usage.usedBytes >= big.length);
+
+    // Vault 内仅有密文：明文标记（跨块边界附近）绝不出现
+    const stored = world.vault.blobs.get(complete.json.file.blobId);
+    assert.ok(stored, 'Vault 应保存加密 Blob');
+    assert.equal(stored.data.includes(marker), false, 'Vault Blob 不得包含明文');
+    assert.equal(stored.sizePlain, big.length);
+
+    // 清单已写入，且通过浏览器内容接口可逐字节解密回读
+    const list = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: { cookie } });
+    assert.equal(list.json.files.length, 1);
+    assert.equal(list.json.files[0].group, 'temp');
+    const readBack = await fetch(`${world.bffOrigin}/api/ai-desk/files/${complete.json.file.id}/content?disposition=inline`, {
+      headers: { cookie },
+    });
+    assert.equal(readBack.status, 200);
+    assert.match(readBack.headers.get('content-disposition'), /^inline;/);
+    assert.ok(Buffer.from(await readBack.arrayBuffer()).equals(big));
+
+    // 4. 0 字节文件：1 个空块，isLast=1
+    const empty = await browserUploadFile(world, {
+      sessionToken: world.sessionToken,
+      csrf,
+      fileName: 'empty.txt',
+      content: Buffer.alloc(0),
+    });
+    assert.equal(empty.init.json.chunkCount, 1);
+    assert.equal(empty.complete.status, 200, empty.complete.text);
+    assert.equal(empty.complete.json.file.size, 0);
+    assert.equal(empty.complete.json.file.mimeType, 'text/plain');
+    assert.equal(empty.complete.json.file.group, undefined);
+
+    // 5. 单块超过 4 MiB 立即 413；complete 缺 CSRF 403
+    const initOver = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true }),
+      body: JSON.stringify({ fileName: 'over.bin', size: 10 }),
+    });
+    const overChunk = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/uploads/${encodeURIComponent(initOver.json.uploadId)}/chunk/0?blobId=${encodeURIComponent(initOver.json.blobId)}&isLast=1`,
+      {
+        method: 'PUT',
+        headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf),
+        body: Buffer.alloc(CHUNK_PLAIN_BYTES + 1),
+      },
+    );
+    assert.equal(overChunk.status, 413);
+    const chunkNoCsrf = await fetch(
+      `${world.bffOrigin}/api/ai-desk/files/uploads/${encodeURIComponent(initOver.json.uploadId)}/chunk/0?blobId=${encodeURIComponent(initOver.json.blobId)}&isLast=1`,
+      {
+        method: 'PUT',
+        headers: { cookie, origin: world.bffOrigin, 'content-type': 'application/octet-stream' },
+        body: Buffer.alloc(10),
+      },
+    );
+    assert.equal(chunkNoCsrf.status, 403);
+    const completeNoCsrf = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/complete', {
+      method: 'POST',
+      headers: { cookie, origin: world.bffOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(completeNoCsrf.status, 403);
+
+    // 6. DELETE 取消：先写 1 块再取消，Vault 回收 .part；重复取消幂等 200；缺 CSRF 403
+    assert.equal(world.vault.blobUploads.has(initOver.json.uploadId), true);
+    const delNoCsrf = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/files/uploads/${encodeURIComponent(initOver.json.uploadId)}`,
+      { method: 'DELETE', headers: { cookie, origin: world.bffOrigin } },
+    );
+    assert.equal(delNoCsrf.status, 403);
+    assert.equal(world.vault.blobUploads.has(initOver.json.uploadId), true);
+    for (let i = 0; i < 2; i++) {
+      const del = await apiJson(
+        world.bffOrigin,
+        `/api/ai-desk/files/uploads/${encodeURIComponent(initOver.json.uploadId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            cookie,
+            origin: world.bffOrigin,
+            'sec-fetch-site': 'same-origin',
+            'x-csrf-token': csrf,
+          },
+        },
+      );
+      assert.equal(del.status, 200);
+      assert.deepEqual(del.json, { ok: true });
+    }
+    assert.equal(world.vault.blobUploads.size, 0, '取消后不应残留任何上传会话');
+    assert.equal(world.vault.blobs.has(initOver.json.blobId), false);
+
+    // 7. 既有 /files/:fileId 的 PATCH/DELETE 路由不受影响（uploads 路由先于它匹配）
+    const patch = await apiJson(world.bffOrigin, `/api/ai-desk/files/${complete.json.file.id}`, {
+      method: 'PATCH',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true }),
+      body: JSON.stringify({ group: 'docs' }),
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.json.file.group, 'docs');
+  } finally {
+    await world.close();
+  }
+});
+
+test('前端纯 TS 流式 Sha256Hasher 与 Node crypto 一致：0 字节、64 字节块边界、任意切片与 >4 MiB', async () => {
+  const { Sha256Hasher } = await import('../app/src/sha256.ts');
+  const sizes = [0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000, CHUNK_PLAIN_BYTES + 7];
+  const steps = [1, 7, 64, 63, 65, 1000, 4096];
+  for (const size of sizes) {
+    const data = randomBytes(size);
+    const hasher = new Sha256Hasher();
+    let offset = 0;
+    let k = 0;
+    while (offset < size) {
+      const step = steps[k++ % steps.length];
+      hasher.update(data.subarray(offset, Math.min(size, offset + step)));
+      offset += step;
+    }
+    assert.equal(
+      hasher.digestHex(),
+      createHash('sha256').update(data).digest('hex'),
+      `size=${size} 的增量 SHA-256 必须与 Node crypto 一致`,
+    );
+  }
+  assert.equal(
+    new Sha256Hasher().digestHex(),
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  );
+  const abc = new Sha256Hasher().update(new TextEncoder().encode('abc')).digestHex();
+  assert.equal(abc, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  const done = new Sha256Hasher();
+  done.digestHex();
+  assert.throws(() => done.update(new Uint8Array(1)));
+});

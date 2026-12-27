@@ -2435,7 +2435,8 @@ export function createAiDeskServer(options = {}) {
 
   // ---------------- MCP 密钥鉴权二进制分块接口（/api/ai-desk/mcp-blobs/*） ----------------
 
-  async function handleMcpUploadInit(req, res) {
+  // 上传核心：MCP Bearer 与浏览器 Cookie+CSRF 两个入口共用，仅 `runWithAuth` 与是否允许预览分块不同。
+  async function uploadInitCore(req, res, runWithAuth, { allowPreview }) {
     const body = await readJsonBodyWithLimit(req, 256 * 1024);
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
@@ -2454,7 +2455,7 @@ export function createAiDeskServer(options = {}) {
     }
 
     let previewSize = null;
-    if (body.previewSize !== undefined && body.previewSize !== null) {
+    if (allowPreview && body.previewSize !== undefined && body.previewSize !== null) {
       if (typeof body.previewSize !== 'number' || !Number.isSafeInteger(body.previewSize) || body.previewSize < 0) {
         throw new HttpError(400, 'bad-preview-size', 'previewSize 必须是非负整数。');
       }
@@ -2468,7 +2469,7 @@ export function createAiDeskServer(options = {}) {
       ? body.replaceId.trim()
       : null;
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
+    const result = await runWithAuth(async (auth) => {
       let replaceBlobId;
       let replacePreviewBlobId;
       if (replaceId) {
@@ -2523,7 +2524,16 @@ export function createAiDeskServer(options = {}) {
     sendJson(res, 200, result);
   }
 
-  async function handleMcpUploadChunk(req, res, rawUploadId, rawIndex, urlObj) {
+  async function handleMcpUploadInit(req, res) {
+    return uploadInitCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true });
+  }
+
+  async function handleUploadInit(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    return uploadInitCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false });
+  }
+
+  async function uploadChunkCore(req, res, runWithAuth, rawUploadId, rawIndex, urlObj) {
     const uploadId = decodeItemIdParam(rawUploadId);
     if (!/^\d+$/.test(rawIndex)) {
       throw new HttpError(400, 'bad-chunk-index', '分块序号必须是非负整数。');
@@ -2541,7 +2551,7 @@ export function createAiDeskServer(options = {}) {
 
     const plainBuf = await readRawBodyWithLimit(req, CHUNK_PLAIN_BYTES);
 
-    const chunk = await withMcpVaultAuth(req, async (auth) => {
+    const chunk = await runWithAuth(async (auth) => {
       const frameBuf = sealBlobChunk(plainBuf, {
         dataKey: auth.dataKey.key,
         keyId: auth.dataKey.keyId,
@@ -2556,7 +2566,16 @@ export function createAiDeskServer(options = {}) {
     sendJson(res, 200, { ok: true, chunk });
   }
 
-  async function handleMcpUploadComplete(req, res) {
+  async function handleMcpUploadChunk(req, res, rawUploadId, rawIndex, urlObj) {
+    return uploadChunkCore(req, res, (fn) => withMcpVaultAuth(req, fn), rawUploadId, rawIndex, urlObj);
+  }
+
+  async function handleUploadChunk(req, res, rawUploadId, rawIndex, urlObj) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    return uploadChunkCore(req, res, (fn) => withVaultAuth(sessionToken, fn), rawUploadId, rawIndex, urlObj);
+  }
+
+  async function uploadCompleteCore(req, res, runWithAuth, { allowPreview }) {
     const body = await readJsonBodyWithLimit(req, 256 * 1024);
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
@@ -2581,17 +2600,17 @@ export function createAiDeskServer(options = {}) {
     const replaceId = typeof body.replaceId === 'string' && body.replaceId.trim() ? body.replaceId.trim() : null;
     const group = typeof body.group === 'string' && body.group.trim() ? body.group.trim().slice(0, 80) : undefined;
     const summary = typeof body.summary === 'string' && body.summary.trim() ? body.summary.trim().slice(0, 1000) : undefined;
-    const previewUploadId = typeof body.previewUploadId === 'string' && body.previewUploadId.trim()
+    const previewUploadId = allowPreview && typeof body.previewUploadId === 'string' && body.previewUploadId.trim()
       ? body.previewUploadId.trim()
       : null;
-    const previewBlobId = typeof body.previewBlobId === 'string' && body.previewBlobId.trim()
+    const previewBlobId = allowPreview && typeof body.previewBlobId === 'string' && body.previewBlobId.trim()
       ? body.previewBlobId.trim()
       : null;
-    const previewSize = typeof body.previewSize === 'number' && Number.isSafeInteger(body.previewSize) && body.previewSize >= 0
+    const previewSize = allowPreview && typeof body.previewSize === 'number' && Number.isSafeInteger(body.previewSize) && body.previewSize >= 0
       ? body.previewSize
       : null;
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
+    const result = await runWithAuth(async (auth) => {
       const mainDone = await vault.completeBlobUpload(auth.accessToken, uploadId);
       let usage = mainDone.usage;
       let resolvedPreviewSize = previewSize;
@@ -2662,9 +2681,18 @@ export function createAiDeskServer(options = {}) {
     sendJson(res, 200, result);
   }
 
-  async function handleMcpAbortUpload(req, res, rawUploadId) {
+  async function handleMcpUploadComplete(req, res) {
+    return uploadCompleteCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true });
+  }
+
+  async function handleUploadComplete(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    return uploadCompleteCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false });
+  }
+
+  async function abortUploadCore(res, runWithAuth, rawUploadId) {
     const uploadId = decodeItemIdParam(rawUploadId);
-    await withMcpVaultAuth(req, async (auth) => {
+    await runWithAuth(async (auth) => {
       try {
         await vault.abortBlobUpload(auth.accessToken, uploadId);
       } catch (err) {
@@ -2673,6 +2701,15 @@ export function createAiDeskServer(options = {}) {
       }
     });
     sendJson(res, 200, { ok: true });
+  }
+
+  async function handleMcpAbortUpload(req, res, rawUploadId) {
+    return abortUploadCore(res, (fn) => withMcpVaultAuth(req, fn), rawUploadId);
+  }
+
+  async function handleAbortUpload(req, res, rawUploadId) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    return abortUploadCore(res, (fn) => withVaultAuth(sessionToken, fn), rawUploadId);
   }
 
   async function handleMcpGetFileMeta(req, res, rawFileId) {
@@ -3302,6 +3339,7 @@ export function createAiDeskServer(options = {}) {
     cryptCtx,
     withVaultAuth,
     withMcpVaultAuth,
+    readFilesManifestSafe,
     requireSessionToken,
     requireSessionAndCsrf,
     readJsonBodyWithLimit,
@@ -3475,6 +3513,37 @@ export function createAiDeskServer(options = {}) {
       }
 
       // ---- 浏览器会话文件接口 (/api/ai-desk/files*) ----
+      // 分块上传路由必须位于 `/files/:fileId` 之前，避免被误匹配。
+      if (pathname === '/api/ai-desk/files/uploads/init') {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleUploadInit(req, res);
+      }
+
+      if (pathname === '/api/ai-desk/files/uploads/complete') {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleUploadComplete(req, res);
+      }
+
+      const uploadChunkMatch = /^\/api\/ai-desk\/files\/uploads\/([^/]+)\/chunk\/([^/]+)$/.exec(pathname);
+      if (uploadChunkMatch) {
+        if (req.method !== 'PUT') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 PUT。' }, { allow: 'PUT' });
+        }
+        return await handleUploadChunk(req, res, uploadChunkMatch[1], uploadChunkMatch[2], urlObj);
+      }
+
+      const uploadAbortMatch = /^\/api\/ai-desk\/files\/uploads\/([^/]+)$/.exec(pathname);
+      if (uploadAbortMatch) {
+        if (req.method !== 'DELETE') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 DELETE。' }, { allow: 'DELETE' });
+        }
+        return await handleAbortUpload(req, res, uploadAbortMatch[1]);
+      }
+
       if (pathname === '/api/ai-desk/files') {
         if (req.method !== 'GET') {
           return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });

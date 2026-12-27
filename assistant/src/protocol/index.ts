@@ -20,6 +20,13 @@ export const DEFAULT_ASSISTANT_ROUTE = 'opencode:deepseek/deepseek-flash';
 export const MAX_ASSISTANT_MESSAGES = 200;
 export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
 export const MAX_ASSISTANT_BOARD_CHARS = 8_000;
+/** 单条聊天消息最多携带的附件数。 */
+export const MAX_ASSISTANT_ATTACHMENTS = 10;
+/** 聊天界面上传的文件统一归入的云盘文件夹组。 */
+export const ASSISTANT_CHAT_UPLOAD_GROUP = 'temp';
+/** 单个云盘文件上限（与 `mcp/blob-crypto.mjs` 的 `MAX_FILE_BYTES` 对齐）。 */
+export const MAX_ASSISTANT_ATTACHMENT_BYTES = 512 * 1024 * 1024;
+const ASSISTANT_ATTACHMENT_FILE_ID_RE = /^file_[a-zA-Z0-9_-]{4,80}$/;
 export const MEMORY_ID_RE = /^mem_[a-z0-9_-]{4,64}$/;
 export const DEFAULT_MEMORY_CATEGORY = 'general';
 export const MAX_MEMORY_CONTENT_BYTES = 256 * 1024;
@@ -165,6 +172,16 @@ export interface AssistantCliSessionState {
   lastSeenMessageId: string;
 }
 
+/** 聊天消息附件：仅保存云盘文件引用（二进制走 Vault Blob，不进入会话文档）。 */
+export interface AssistantAttachment {
+  fileId: string;
+  fileName: string;
+  title?: string;
+  mimeType: string;
+  size: number;
+  group?: string;
+}
+
 export interface AssistantMessage {
   id: string;
   runId: string;
@@ -182,6 +199,7 @@ export interface AssistantMessage {
   triggerSource?: 'user' | 'schedule';
   scheduleId?: string | null;
   scheduleTitle?: string | null;
+  attachments?: AssistantAttachment[];
 }
 
 export const ASSISTANT_SCHEDULE_TRIGGER_TYPES = ['once', 'cron', 'interval'] as const;
@@ -1074,6 +1092,59 @@ export function normalizeAssistantScheduleDoc(
 
 export function isValidMemoryId(value: unknown): value is string {
   return typeof value === 'string' && MEMORY_ID_RE.test(value);
+}
+
+const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*(?:\s*;.*)?$/i;
+
+/** 规范化单个聊天附件；任一必需字段非法时返回 `null`。 */
+export function normalizeAssistantAttachment(raw: unknown): AssistantAttachment | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.fileId !== 'string') return null;
+  const fileId = r.fileId.trim();
+  if (!fileId || !ASSISTANT_ATTACHMENT_FILE_ID_RE.test(fileId)) return null;
+  if (typeof r.fileName !== 'string') return null;
+  const fileName = r.fileName.replace(/[\r\n\0]/g, '').trim().slice(0, 260);
+  if (!fileName) return null;
+  const size = r.size;
+  if (
+    typeof size !== 'number' ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    size > MAX_ASSISTANT_ATTACHMENT_BYTES
+  ) {
+    return null;
+  }
+  let mimeType = 'application/octet-stream';
+  if (typeof r.mimeType === 'string') {
+    const cleaned = r.mimeType.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 160);
+    if (cleaned && MIME_RE.test(cleaned)) mimeType = cleaned;
+  }
+  const out: AssistantAttachment = { fileId, fileName, mimeType, size };
+  if (typeof r.title === 'string') {
+    const title = r.title.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 200);
+    if (title) out.title = title;
+  }
+  if (typeof r.group === 'string') {
+    const group = r.group.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 80);
+    if (group) out.group = group;
+  }
+  return out;
+}
+
+/** 规范化附件数组：非法项丢弃、按 `fileId` 去重、最多保留 `MAX_ASSISTANT_ATTACHMENTS` 项。 */
+export function normalizeAssistantAttachments(raw: unknown): AssistantAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AssistantAttachment[] = [];
+  for (const item of raw) {
+    const att = normalizeAssistantAttachment(item);
+    if (!att || seen.has(att.fileId)) continue;
+    seen.add(att.fileId);
+    out.push(att);
+    if (out.length >= MAX_ASSISTANT_ATTACHMENTS) break;
+  }
+  return out;
 }
 
 /** 规范化记忆分类：去控制字符、收尾去空白、缺省回退 `'general'`。 */

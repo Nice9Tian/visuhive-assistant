@@ -1,4 +1,5 @@
 import type {
+  AssistantAttachment,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessageStatus,
@@ -19,6 +20,7 @@ import type {
 } from '@visuhive/assistant';
 
 export type {
+  AssistantAttachment,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessageStatus,
@@ -122,6 +124,13 @@ export interface CreateGroupResponse {
 export interface FilesResponse {
   ok: true;
   files: FileManifestItem[];
+  usage: BlobUsageInfo;
+}
+
+export interface UploadFileResponse {
+  ok: true;
+  file: FileManifestItem;
+  url: string;
   usage: BlobUsageInfo;
 }
 

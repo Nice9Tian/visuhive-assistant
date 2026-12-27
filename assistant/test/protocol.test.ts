@@ -10,7 +10,11 @@ import {
   DEFAULT_SCHEDULE_TZ,
   FILES_MANIFEST_KEY,
   MANIFEST_KEY,
+  ASSISTANT_CHAT_UPLOAD_GROUP,
+  MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_BOARD_CHARS,
+  normalizeAssistantAttachment,
+  normalizeAssistantAttachments,
   MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
   MAX_ASSISTANT_SCHEDULES,
@@ -832,4 +836,89 @@ test('normalizeAssistantScheduleDoc：去重、过滤非法 ID/类型、补全 n
   assert.equal(second.nextRunAt, null);
   assert.equal(second.source, 'migrated:opencode');
   assert.equal(second.sourceRef, 'oc-job-42');
+});
+
+test('assistant attachment constants', () => {
+  assert.equal(MAX_ASSISTANT_ATTACHMENTS, 10);
+  assert.equal(ASSISTANT_CHAT_UPLOAD_GROUP, 'temp');
+});
+
+test('normalizeAssistantAttachment: 合法字段与可选项', () => {
+  const att = normalizeAssistantAttachment({
+    fileId: '  file_abcd1234  ',
+    fileName: 'a\r\nb\0.png',
+    title: '  截图  ',
+    mimeType: 'image/png',
+    size: 1234,
+    group: ' temp ',
+    extra: 'ignored',
+  });
+  assert.deepEqual(att, {
+    fileId: 'file_abcd1234',
+    fileName: 'ab.png',
+    title: '截图',
+    mimeType: 'image/png',
+    size: 1234,
+    group: 'temp',
+  });
+});
+
+test('normalizeAssistantAttachment: 非法 fileId / 大小 / 文件名被拒绝', () => {
+  const base = { fileId: 'file_abcd1234', fileName: 'x.txt', mimeType: 'text/plain', size: 1 };
+  assert.ok(normalizeAssistantAttachment(base));
+  assert.equal(normalizeAssistantAttachment({ ...base, fileId: 'abcd1234' }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, fileId: 'file_ab' }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, fileId: 'file_../etc' }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, fileId: 42 }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, fileName: '' }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, fileName: '\r\n' }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, size: -1 }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, size: 1.5 }), null);
+  assert.equal(normalizeAssistantAttachment({ ...base, size: 512 * 1024 * 1024 + 1 }), null);
+  assert.ok(normalizeAssistantAttachment({ ...base, size: 512 * 1024 * 1024 }));
+  assert.ok(normalizeAssistantAttachment({ ...base, size: 0 }));
+  assert.equal(normalizeAssistantAttachment(null), null);
+  assert.equal(normalizeAssistantAttachment('file_abcd1234'), null);
+  assert.equal(normalizeAssistantAttachment([]), null);
+});
+
+test('normalizeAssistantAttachment: MIME 回退与截断', () => {
+  const base = { fileId: 'file_abcd1234', fileName: 'x.bin', size: 1 };
+  assert.equal(normalizeAssistantAttachment(base)?.mimeType, 'application/octet-stream');
+  assert.equal(
+    normalizeAssistantAttachment({ ...base, mimeType: 'not a mime' })?.mimeType,
+    'application/octet-stream',
+  );
+  assert.equal(
+    normalizeAssistantAttachment({ ...base, mimeType: 'text/plain\r\n' })?.mimeType,
+    'text/plain',
+  );
+  const long = normalizeAssistantAttachment({
+    ...base,
+    fileName: 'n'.repeat(400),
+    title: 't'.repeat(400),
+    group: 'g'.repeat(400),
+  });
+  assert.equal(long?.fileName.length, 260);
+  assert.equal(long?.title?.length, 200);
+  assert.equal(long?.group?.length, 80);
+  const blank = normalizeAssistantAttachment({ ...base, title: '  ', group: '' });
+  assert.equal('title' in (blank ?? {}), false);
+  assert.equal('group' in (blank ?? {}), false);
+});
+
+test('normalizeAssistantAttachments: 去重与最多 10 项', () => {
+  assert.deepEqual(normalizeAssistantAttachments(undefined), []);
+  assert.deepEqual(normalizeAssistantAttachments('x'), []);
+  const mk = (i: number) => ({
+    fileId: `file_item${String(i).padStart(3, '0')}`,
+    fileName: `f${i}.txt`,
+    mimeType: 'text/plain',
+    size: i,
+  });
+  const dup = normalizeAssistantAttachments([mk(1), mk(1), { bad: true }, mk(2)]);
+  assert.deepEqual(dup.map((a) => a.fileId), ['file_item001', 'file_item002']);
+  const many = normalizeAssistantAttachments(Array.from({ length: 15 }, (_, i) => mk(i)));
+  assert.equal(many.length, MAX_ASSISTANT_ATTACHMENTS);
+  assert.equal(many[9].fileId, 'file_item009');
 });

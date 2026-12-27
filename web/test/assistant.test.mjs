@@ -1159,3 +1159,173 @@ test('计划任务 BFF 全链路：CRUD、零明文加密、长轮询唤醒同�
     await world.close();
   }
 });
+
+test('Assistant 消息附件：纯附件空文本发送、账号归属强校验、权威字段覆盖客户端伪造、Runner poll/state/messages 完整透传', async () => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  const bob = world.addAccount({ id: 'acc_attach_b', name: 'Bob' });
+  try {
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const hdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, boot.json.csrfToken);
+    const bootB = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', {
+      headers: { cookie: `vh_session=${bob.sessionToken}` },
+    });
+    const hdrsB = browserWriteHeaders(world.bffOrigin, bob.sessionToken, bootB.json.csrfToken);
+
+    const png = world.vault.seedFile({
+      id: 'file_shotpng001',
+      title: '聊天截图',
+      fileName: 'shot.png',
+      mimeType: 'image/png',
+      content: Buffer.from('fake-png-bytes'),
+      group: 'temp',
+    });
+    const doc = world.vault.seedFile({
+      id: 'file_reportdoc1',
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      content: Buffer.from('%PDF-fake'),
+    });
+    const postMsg = (headers, payload) =>
+      apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+
+    // 1. 参数校验：空文本且无附件 400；attachments 非数组 400；缺 fileId 400；超过 10 个 400
+    const empty = await postMsg(hdrs, { content: '   ' });
+    assert.equal(empty.status, 400);
+    assert.equal(empty.json.code, 'bad-content');
+    const emptyArr = await postMsg(hdrs, { content: '', attachments: [] });
+    assert.equal(emptyArr.status, 400);
+    assert.equal(emptyArr.json.code, 'bad-content');
+    const notArray = await postMsg(hdrs, { content: 'x', attachments: 'file_shotpng001' });
+    assert.equal(notArray.status, 400);
+    assert.equal(notArray.json.code, 'bad-attachments');
+    const noFileId = await postMsg(hdrs, { content: 'x', attachments: [{ name: 'a' }] });
+    assert.equal(noFileId.status, 400);
+    assert.equal(noFileId.json.code, 'bad-attachments');
+    const tooMany = await postMsg(hdrs, {
+      content: 'x',
+      attachments: Array.from({ length: 11 }, (_, i) => ({ fileId: `file_many${String(i).padStart(4, '0')}` })),
+    });
+    assert.equal(tooMany.status, 400);
+    assert.equal(tooMany.json.code, 'too-many-attachments');
+
+    // 2. 不存在的 fileId 与跨账号 fileId 一律 404 attachment-not-found，且不写入会话
+    const ghost = await postMsg(hdrs, { content: '看图', attachments: [{ fileId: 'file_doesnotexist' }] });
+    assert.equal(ghost.status, 404);
+    assert.equal(ghost.json.code, 'attachment-not-found');
+    const crossAccount = await postMsg(hdrsB, { content: '偷看', attachments: [{ fileId: png.id }] });
+    assert.equal(crossAccount.status, 404);
+    assert.equal(crossAccount.json.code, 'attachment-not-found');
+    const partial = await postMsg(hdrs, {
+      content: '一个对一个错',
+      attachments: [{ fileId: png.id }, { fileId: 'file_doesnotexist' }],
+    });
+    assert.equal(partial.status, 404);
+    const stateEmpty = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    assert.deepEqual(stateEmpty.json.session.messages, []);
+    const bobState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', {
+      headers: { cookie: `vh_session=${bob.sessionToken}` },
+    });
+    assert.deepEqual(bobState.json.session.messages, []);
+
+    // 3. 纯附件（空文本）发送成功；客户端伪造的元数据被服务端清单的权威字段覆盖；重复 fileId 去重
+    const sent = await postMsg(hdrs, {
+      content: '',
+      attachments: [
+        { fileId: png.id, fileName: 'evil.exe', mimeType: 'text/html', size: 1, group: 'hacked' },
+        { fileId: png.id },
+      ],
+    });
+    assert.equal(sent.status, 201, sent.text);
+    assert.equal(sent.json.userMessage.content, '');
+    assert.deepEqual(sent.json.userMessage.attachments, [
+      {
+        fileId: 'file_shotpng001',
+        fileName: 'shot.png',
+        title: '聊天截图',
+        mimeType: 'image/png',
+        size: png.size,
+        group: 'temp',
+      },
+    ]);
+    assert.equal(sent.json.assistantMessage.attachments, undefined);
+
+    // 4. Runner 领单：job.userMessage 完整透传 attachments
+    const poll = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(poll.status, 200);
+    assert.equal(poll.json.job.runId, sent.json.runId);
+    assert.equal(poll.json.job.userMessage.content, '');
+    assert.deepEqual(poll.json.job.userMessage.attachments, sent.json.userMessage.attachments);
+
+    // 5. 会话文档内只有文件引用（不含二进制/base64），/state 与 /messages 完整返回 attachments
+    const stored = world.vault.readDecrypted(ASSISTANT_SESSION_KEY);
+    const storedUser = stored.messages.find((m) => m.role === 'user');
+    assert.deepEqual(storedUser.attachments, sent.json.userMessage.attachments);
+    assert.equal(JSON.stringify(stored).includes(Buffer.from('fake-png-bytes').toString('base64')), false);
+
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: sent.json.runId, kind: 'turn', status: 'done', content: '收到图片' }),
+    });
+
+    // 6. 文本 + 多附件第二条消息；附件顺序保持
+    const second = await postMsg(hdrs, {
+      content: '对比这两个文件',
+      attachments: [{ fileId: doc.id }, { fileId: png.id }],
+    });
+    assert.equal(second.status, 201, second.text);
+    assert.deepEqual(
+      second.json.userMessage.attachments.map((a) => a.fileId),
+      ['file_reportdoc1', 'file_shotpng001'],
+    );
+    assert.equal(second.json.userMessage.attachments[0].group, undefined);
+    assert.equal(second.json.userMessage.attachments[0].title, 'report.pdf');
+
+    const state = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
+    const userMsgs = state.json.session.messages.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 2);
+    assert.deepEqual(userMsgs[0].attachments, sent.json.userMessage.attachments);
+    assert.deepEqual(userMsgs[1].attachments, second.json.userMessage.attachments);
+    const asst = state.json.session.messages.filter((m) => m.role === 'assistant');
+    assert.equal(asst.every((m) => m.attachments === undefined), true);
+
+    const page = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages?limit=100', { headers: { cookie } });
+    assert.equal(page.status, 200);
+    const pageUsers = page.json.messages.filter((m) => m.role === 'user');
+    assert.deepEqual(pageUsers.map((m) => m.attachments?.length), [1, 2]);
+    assert.deepEqual(pageUsers[1].attachments, second.json.userMessage.attachments);
+
+    // 7. 无附件的普通消息行为不变（不出现 attachments 字段）
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId: second.json.runId, kind: 'turn', status: 'done', content: 'ok' }),
+    });
+    const plain = await postMsg(hdrs, { content: '纯文本' });
+    assert.equal(plain.status, 201);
+    assert.equal('attachments' in plain.json.userMessage, false);
+    const plainPoll = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST',
+      headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    assert.equal(plainPoll.json.job.userMessage.content, '纯文本');
+    assert.equal('attachments' in plainPoll.json.job.userMessage, false);
+  } finally {
+    await world.close();
+  }
+});
