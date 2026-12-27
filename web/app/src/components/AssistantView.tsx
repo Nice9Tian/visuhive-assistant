@@ -5,10 +5,14 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import {
+  ASSISTANT_CHAT_UPLOAD_GROUP,
   DEFAULT_ASSISTANT_ROUTE,
+  MAX_ASSISTANT_ATTACHMENTS,
   DEFAULT_ASSISTANT_ROUTES,
   MAX_ASSISTANT_BOARD_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
@@ -17,18 +21,22 @@ import {
 import {
   ApiError,
   NotLoggedInError,
+  buildFileContentUrl,
   cancelAssistantRun,
   compactAssistantSession,
   fetchAssistantMessages,
   fetchAssistantSchedules,
   fetchAssistantState,
+  formatFileSize,
   formatUpdatedAt,
   postAssistantMessage,
   saveAssistantBoard,
   selectAssistantRoute,
 } from '../api.ts';
+import { useUploadQueue, type UploadTask } from '../useUploadQueue.ts';
 import type {
   AccountInfo,
+  AssistantAttachment,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessagesPageInfo,
@@ -38,6 +46,8 @@ import type {
   AssistantScheduleItem,
   AssistantSessionDoc,
   AssistantSubView,
+  BlobUsageInfo,
+  FileManifestItem,
 } from '../types.ts';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { SchedulesView } from './SchedulesView.tsx';
@@ -49,6 +59,118 @@ interface AssistantViewProps {
   subView: AssistantSubView;
   onChangeSubView: (subView: AssistantSubView) => void;
   onFlashStatus: (msg: string) => void;
+  /** 聊天上传完成后同步主列表的文件清单与配额，保证切回「文件」页立刻可见。 */
+  onFileUploaded: (file: FileManifestItem, usage: BlobUsageInfo) => void;
+  /** 在文件详情页预览指定文件。 */
+  onOpenFileById: (fileId: string) => void;
+}
+
+const INLINE_IMAGE_MIME_RE = /^image\/(?:png|jpeg|webp|gif)$/i;
+
+function guessFileExtension(mime: string): string {
+  const m = mime.toLowerCase();
+  if (m === 'image/png') return 'png';
+  if (m === 'image/jpeg') return 'jpg';
+  if (m === 'image/webp') return 'webp';
+  if (m === 'image/gif') return 'gif';
+  if (m === 'application/pdf') return 'pdf';
+  if (m === 'text/plain') return 'txt';
+  return 'bin';
+}
+
+function buildPastedFileName(mime: string, now: Date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+  return `paste-${stamp}.${guessFileExtension(mime)}`;
+}
+
+function attachmentBadge(att: { fileName: string; mimeType: string }): string {
+  const ext = att.fileName.includes('.') ? att.fileName.split('.').pop() ?? '' : '';
+  const label = (ext || guessFileExtension(att.mimeType)).slice(0, 4).toUpperCase();
+  return label || 'FILE';
+}
+
+/**
+ * 待发附件缩略图。生产 CSP 为 `img-src 'self'`（不允许 blob:/data:），
+ * 因此上传中只显示类型徽标，上传完成后再用同源内容接口渲染图片，加载失败回退徽标。
+ */
+function DraftThumb({ task }: { task: UploadTask }) {
+  const [broken, setBroken] = useState(false);
+  const fileId = task.status === 'done' && task.file ? task.file.id : null;
+  if (fileId && !broken && INLINE_IMAGE_MIME_RE.test(task.file?.mimeType ?? task.mimeType)) {
+    return (
+      <img
+        className="assistant-draft-chip__thumb"
+        src={buildFileContentUrl(fileId, { disposition: 'inline' })}
+        alt=""
+        onError={() => setBroken(true)}
+      />
+    );
+  }
+  return (
+    <span className="assistant-attachment__badge">
+      {attachmentBadge({ fileName: task.name, mimeType: task.mimeType })}
+    </span>
+  );
+}
+
+function AttachmentItem({
+  att,
+  onOpen,
+}: {
+  att: AssistantAttachment;
+  onOpen: (fileId: string) => void;
+}) {
+  const [imageMissing, setImageMissing] = useState(false);
+  const isImage = INLINE_IMAGE_MIME_RE.test(att.mimeType);
+  if (isImage && !imageMissing) {
+    return (
+      <button
+        type="button"
+        className="assistant-attachment assistant-attachment--image"
+        data-testid="assistant-attachment-image"
+        title={att.fileName}
+        onClick={() => onOpen(att.fileId)}
+      >
+        <img
+          src={buildFileContentUrl(att.fileId, { disposition: 'inline' })}
+          alt={att.fileName}
+          loading="lazy"
+          onError={() => setImageMissing(true)}
+        />
+      </button>
+    );
+  }
+  if (isImage && imageMissing) {
+    return (
+      <div className="assistant-attachment assistant-attachment--missing" data-testid="assistant-attachment-missing">
+        <span className="assistant-attachment__badge">IMG</span>
+        <span className="assistant-attachment__text">
+          <span className="assistant-attachment__name">{att.fileName}</span>
+          <span className="assistant-attachment__meta">图片已从云盘移除</span>
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className="assistant-attachment assistant-attachment--file" data-testid="assistant-attachment-file">
+      <span className="assistant-attachment__badge">{attachmentBadge(att)}</span>
+      <span className="assistant-attachment__text">
+        <span className="assistant-attachment__name" title={att.fileName}>{att.fileName}</span>
+        <span className="assistant-attachment__meta">{formatFileSize(att.size)}</span>
+      </span>
+      <button type="button" className="btn btn--ghost btn--xs" onClick={() => onOpen(att.fileId)}>
+        预览
+      </button>
+      <a
+        className="btn btn--ghost btn--xs"
+        href={buildFileContentUrl(att.fileId, { disposition: 'attachment' })}
+        download={att.fileName}
+      >
+        下载
+      </a>
+    </div>
+  );
 }
 
 interface RouteGroup {
@@ -283,6 +405,8 @@ export function AssistantView({
   subView,
   onChangeSubView,
   onFlashStatus,
+  onFileUploaded,
+  onOpenFileById,
 }: AssistantViewProps) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -331,6 +455,17 @@ export function AssistantView({
 
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
+
+  const [shellDragActive, setShellDragActive] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
+  const shellDragDepthRef = useRef(0);
+  const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFileUploaded });
+  const draftTasks = uploadQueue.tasks;
+  const readyAttachments = useMemo(
+    () => draftTasks.filter((t) => t.status === 'done' && t.file),
+    [draftTasks],
+  );
+  const hasUploadingAttachment = draftTasks.some((t) => t.status === 'uploading');
 
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -856,9 +991,37 @@ export function AssistantView({
     [csrfToken, onFlashStatus, selectedRoute],
   );
 
+  const handleAddFiles = useCallback((picked: File[]) => {
+    if (picked.length === 0) return;
+    const used = draftTasks.filter((t) => t.status !== 'error').length;
+    const slots = Math.max(0, MAX_ASSISTANT_ATTACHMENTS - used);
+    if (picked.length > slots) {
+      setActionError(`单条消息最多携带 ${MAX_ASSISTANT_ATTACHMENTS} 个附件。`);
+    } else {
+      setActionError(null);
+    }
+    const accepted = picked.slice(0, slots).map((f) =>
+      f.name ? f : new File([f], buildPastedFileName(f.type), { type: f.type }),
+    );
+    // 聊天里上传的文件一律归入云盘 temp 文件夹组。
+    uploadQueue.addFiles(accepted, { group: ASSISTANT_CHAT_UPLOAD_GROUP });
+  }, [draftTasks, uploadQueue]);
+
+  const handleInputPaste = useCallback((e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = Array.from(e.clipboardData?.files ?? []);
+    if (pasted.length === 0) return;
+    // 剪贴板仅含文件/截图时拦截默认粘贴；同时含文本时保留文本粘贴。
+    if (!e.clipboardData.getData('text/plain')) e.preventDefault();
+    handleAddFiles(pasted);
+  }, [handleAddFiles]);
+
+  const hasFilesInDrag = (e: ReactDragEvent<HTMLElement>) =>
+    Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
   const handleSend = useCallback(async () => {
     const trimmed = inputText.trim();
-    if (!trimmed || sending || isGenerating) return;
+    const attachmentRefs = readyAttachments.map((t) => ({ fileId: (t.file as FileManifestItem).id }));
+    if ((!trimmed && attachmentRefs.length === 0) || sending || isGenerating || hasUploadingAttachment) return;
     if (trimmed.length > MAX_ASSISTANT_MESSAGE_CHARS) {
       setActionError(`单条消息不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
       return;
@@ -871,9 +1034,11 @@ export function AssistantView({
       const res = await postAssistantMessage({
         content: trimmed,
         route: selectedRoute,
+        ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
         csrfToken,
       });
       setInputText('');
+      uploadQueue.clearFinished();
       setMessageState((prev) => {
         const nextMessages = upsertMessages(prev.messages, [res.userMessage, res.assistantMessage]);
         const added = Math.max(0, nextMessages.length - prev.messages.length);
@@ -889,7 +1054,7 @@ export function AssistantView({
     } finally {
       setSending(false);
     }
-  }, [csrfToken, inputText, isGenerating, scrollTimelineToBottom, selectedRoute, sending]);
+  }, [csrfToken, hasUploadingAttachment, inputText, isGenerating, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
 
   const handleCancel = useCallback(async () => {
     if (canceling || !activeAssistantMsg) return;
@@ -1034,7 +1199,32 @@ export function AssistantView({
   }
 
   return (
-    <div className="page-shell assistant-shell">
+    <div
+      className={`page-shell assistant-shell${shellDragActive ? ' is-drag-active' : ''}`}
+      onDragEnter={(e) => {
+        if (!hasFilesInDrag(e)) return;
+        e.preventDefault();
+        shellDragDepthRef.current += 1;
+        setShellDragActive(true);
+      }}
+      onDragOver={(e) => {
+        if (!hasFilesInDrag(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(e) => {
+        if (!hasFilesInDrag(e)) return;
+        shellDragDepthRef.current = Math.max(0, shellDragDepthRef.current - 1);
+        if (shellDragDepthRef.current === 0) setShellDragActive(false);
+      }}
+      onDrop={(e) => {
+        if (!hasFilesInDrag(e)) return;
+        e.preventDefault();
+        shellDragDepthRef.current = 0;
+        setShellDragActive(false);
+        handleAddFiles(Array.from(e.dataTransfer.files));
+      }}
+    >
       <header className="top-bar assistant-topbar">
         <div className="assistant-topbar__row">
           <div className="assistant-status-group">
@@ -1267,7 +1457,16 @@ export function AssistantView({
                             ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
                           </div>
                         )}
-                        <div className="assistant-user-text">{msg.content}</div>
+                        {msg.content.trim() !== '' && (
+                          <div className="assistant-user-text">{msg.content}</div>
+                        )}
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="assistant-msg-attachments">
+                            {msg.attachments.map((att) => (
+                              <AttachmentItem key={att.fileId} att={att} onOpen={onOpenFileById} />
+                            ))}
+                          </div>
+                        )}
                         <div className="assistant-bubble__foot">
                           <span>{formatUpdatedAt(msg.createdAt)}</span>
                         </div>
@@ -1322,6 +1521,14 @@ export function AssistantView({
                           <p className="assistant-muted-note">已取消本次生成。</p>
                         ) : null}
 
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="assistant-msg-attachments">
+                            {msg.attachments.map((att) => (
+                              <AttachmentItem key={att.fileId} att={att} onOpen={onOpenFileById} />
+                            ))}
+                          </div>
+                        )}
+
                         {msg.status === 'error' && msg.error && (
                           <div className="assistant-msg-error" role="alert">
                             {msg.error}
@@ -1356,7 +1563,85 @@ export function AssistantView({
               </button>
             </div>
           )}
+          {draftTasks.length > 0 && (
+            <div className="assistant-draft-attachments" data-testid="assistant-draft-attachments">
+              {draftTasks.map((task) => (
+                <div
+                  key={task.key}
+                  className={`assistant-draft-chip assistant-draft-chip--${task.status}`}
+                  data-upload-status={task.status}
+                >
+                  <DraftThumb task={task} />
+                  <span className="assistant-draft-chip__text">
+                    <span className="assistant-draft-chip__name" title={task.name}>{task.name}</span>
+                    {task.status === 'uploading' ? (
+                      <span
+                        className="assistant-draft-chip__progress"
+                        role="progressbar"
+                        aria-valuenow={task.percent}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`${task.name} 上传进度`}
+                      >
+                        <span style={{ width: `${task.percent}%` }} />
+                      </span>
+                    ) : task.status === 'error' ? (
+                      <span className="assistant-draft-chip__meta assistant-draft-chip__meta--error" role="alert">
+                        {task.error}
+                      </span>
+                    ) : (
+                      <span className="assistant-draft-chip__meta">
+                        {formatFileSize(task.size)} · <span className="assistant-draft-chip__temp">{ASSISTANT_CHAT_UPLOAD_GROUP}</span>
+                      </span>
+                    )}
+                  </span>
+                  {task.status === 'uploading' ? (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--xs"
+                      onClick={() => uploadQueue.remove(task.key)}
+                    >
+                      取消
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="assistant-draft-chip__remove"
+                      aria-label={`移除 ${task.name}`}
+                      onClick={() => uploadQueue.remove(task.key)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="assistant-input-row">
+            <button
+              type="button"
+              id="assistant-attach-btn"
+              className="btn btn--ghost assistant-attach-btn"
+              aria-label="上传图片或文件"
+              title="上传图片或文件"
+              onClick={() => attachInputRef.current?.click()}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+            </button>
+            <input
+              ref={attachInputRef}
+              id="assistant-file-input"
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = '';
+                handleAddFiles(picked);
+              }}
+            />
             <textarea
               ref={textareaRef}
               id="assistant-message-input"
@@ -1374,11 +1659,17 @@ export function AssistantView({
                 isComposingRef.current = false;
               }}
               onKeyDown={handleInputKeyDown}
+              onPaste={handleInputPaste}
             />
             <button
               type="button"
               className="btn btn--primary assistant-send-btn"
-              disabled={sending || isGenerating || !inputText.trim()}
+              disabled={
+                sending
+                || isGenerating
+                || hasUploadingAttachment
+                || (!inputText.trim() && readyAttachments.length === 0)
+              }
               onClick={() => void handleSend()}
             >
               {sending ? '发送中' : '发送'}

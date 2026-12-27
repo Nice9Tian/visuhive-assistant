@@ -9,6 +9,7 @@ import {
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
   DEFAULT_SCHEDULE_TZ,
+  MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_BOARD_CHARS,
   MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
@@ -27,6 +28,8 @@ import {
   isKnownAssistantRoute,
   isValidIanaTimeZone,
   isValidScheduleId,
+  normalizeAssistantAttachment,
+  normalizeAssistantAttachments,
   normalizeAssistantScheduleDoc,
   parseCronExpression,
 } from '../../assistant/src/protocol/index.ts';
@@ -155,6 +158,8 @@ function normalizeSessionDoc(raw, nowIso) {
     const id = typeof m.id === 'string' && m.id.trim() ? m.id.trim() : '';
     const runId = typeof m.runId === 'string' && m.runId.trim() ? m.runId.trim() : '';
     if (!id || !runId) continue;
+    const attachments = normalizeAssistantAttachments(m.attachments);
+    const attachmentsField = attachments.length > 0 ? { attachments } : {};
     if (m.role === 'user') {
       messages.push({
         id,
@@ -166,6 +171,7 @@ function normalizeSessionDoc(raw, nowIso) {
         ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
         ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
         ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
+        ...attachmentsField,
       });
     } else {
       const route = typeof m.route === 'string' && m.route.trim() ? m.route.trim() : selectedRoute;
@@ -189,6 +195,7 @@ function normalizeSessionDoc(raw, nowIso) {
         ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
         ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
         ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
+        ...attachmentsField,
       });
     }
   }
@@ -230,6 +237,7 @@ export function createAssistantService({
   cryptCtx,
   withVaultAuth,
   withMcpVaultAuth,
+  readFilesManifestSafe,
   requireSessionToken,
   requireSessionAndCsrf,
   readJsonBodyWithLimit,
@@ -677,7 +685,13 @@ export function createAssistantService({
           scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
           scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
           userMessage: userMsg
-            ? { id: userMsg.id, content: userMsg.content }
+            ? {
+                id: userMsg.id,
+                content: userMsg.content,
+                ...(Array.isArray(userMsg.attachments) && userMsg.attachments.length > 0
+                  ? { attachments: userMsg.attachments }
+                  : {}),
+              }
             : { id: '', content: '' },
         };
         return { claimed: true };
@@ -1643,8 +1657,22 @@ export function createAssistantService({
     }
 
     const content = typeof body.content === 'string' ? body.content : '';
-    if (!content.trim()) {
-      throw new HttpError(400, 'bad-content', '消息内容不能为空。');
+    if (body.attachments !== undefined && body.attachments !== null && !Array.isArray(body.attachments)) {
+      throw new HttpError(400, 'bad-attachments', 'attachments 必须是数组。');
+    }
+    const requestedFileIds = [];
+    for (const item of Array.isArray(body.attachments) ? body.attachments : []) {
+      const fileId = isPlainObject(item) && typeof item.fileId === 'string' ? item.fileId.trim() : '';
+      if (!fileId) {
+        throw new HttpError(400, 'bad-attachments', '每个附件都必须包含 fileId。');
+      }
+      if (!requestedFileIds.includes(fileId)) requestedFileIds.push(fileId);
+    }
+    if (requestedFileIds.length > MAX_ASSISTANT_ATTACHMENTS) {
+      throw new HttpError(400, 'too-many-attachments', `单条消息最多携带 ${MAX_ASSISTANT_ATTACHMENTS} 个附件。`);
+    }
+    if (!content.trim() && requestedFileIds.length === 0) {
+      throw new HttpError(400, 'bad-content', '消息内容或附件不能为空。');
     }
     if (content.length > MAX_ASSISTANT_MESSAGE_CHARS) {
       throw new HttpError(400, 'content-too-large', `消息内容不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
@@ -1662,6 +1690,30 @@ export function createAssistantService({
 
       if (requestedRoute !== null && !isKnownAssistantRoute(requestedRoute, effectiveRoutes)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${String(requestedRoute)}`);
+      }
+
+      // 附件必须属于当前登录账号的云盘清单；一律用服务端清单的权威字段，不信任客户端传入的元数据。
+      const resolvedAttachments = [];
+      if (requestedFileIds.length > 0) {
+        const filesSnap = await readFilesManifestSafe(auth);
+        for (const fileId of requestedFileIds) {
+          const hit = filesSnap.files.find((f) => f.id === fileId);
+          if (!hit) {
+            throw new HttpError(404, 'attachment-not-found', '找不到指定的附件文件，可能已被删除。');
+          }
+          const att = normalizeAssistantAttachment({
+            fileId: hit.id,
+            fileName: hit.fileName,
+            ...(hit.title ? { title: hit.title } : {}),
+            mimeType: hit.mimeType,
+            size: hit.size,
+            ...(hit.group ? { group: hit.group } : {}),
+          });
+          if (!att) {
+            throw new HttpError(400, 'bad-attachments', `文件无法作为附件发送：${fileId}`);
+          }
+          resolvedAttachments.push(att);
+        }
       }
 
       const nowIso = new Date(now()).toISOString();
@@ -1691,6 +1743,7 @@ export function createAssistantService({
           content,
           route,
           createdAt: nowIso,
+          ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
         };
         const assistantMessage = {
           id: assistantMsgId,

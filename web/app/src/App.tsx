@@ -595,6 +595,26 @@ export function App() {
     setActiveTab('view');
   }, [resetEditState]);
 
+  const handleFileUploaded = useCallback((file: FileManifestItem, usage: BlobUsageInfo) => {
+    setFiles((prev) => {
+      const idx = prev.findIndex((f) => f.id === file.id);
+      if (idx >= 0) {
+        const next = prev.slice();
+        next[idx] = file;
+        return next;
+      }
+      return [...prev, file];
+    });
+    setFilesUsage(usage);
+  }, []);
+
+  const handleOpenFileById = useCallback((fileId: string) => {
+    if (!files.some((f) => f.id === fileId) && !filesLoading) {
+      void loadFilesList();
+    }
+    handleOpenFile({ id: fileId } as FileManifestItem);
+  }, [files, filesLoading, handleOpenFile, loadFilesList]);
+
   const handleOpenMemory = useCallback((summary: MemoryManifestItem) => {
     const targetPath = buildAiDeskMemoryPath(summary.id);
     if (window.location.pathname !== targetPath) {
@@ -1134,6 +1154,8 @@ export function App() {
             account={account}
             csrfToken={csrfToken}
             statusMessage={statusMessage}
+            onFileUploaded={handleFileUploaded}
+            onOpenFileById={handleOpenFileById}
             subView={assistantSubView}
             onChangeSubView={handleChangeAssistantSubView}
             onFlashStatus={flashStatus}
@@ -1150,6 +1172,8 @@ export function App() {
             error={listError}
             itemMetaBusy={itemMetaBusy}
             itemDeleting={itemDeleting}
+            csrfToken={csrfToken}
+            onFileUploaded={handleFileUploaded}
             files={files}
             filesUsage={filesUsage}
             selectedFileId={selectedFileId}
