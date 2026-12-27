@@ -49,6 +49,7 @@ import type {
   BlobUsageInfo,
   FileAccess,
   FileBackend,
+  FileListViewMode,
   FileManifestItem,
   ListSection,
   LoadedItem,
@@ -166,6 +167,8 @@ export function App() {
   const [filesError, setFilesError] = useState<string | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [fileActionError, setFileActionError] = useState<string | null>(null);
+  const [fileViewMode, setFileViewMode] = useState<FileListViewMode>('tree');
+  const [fileFolderPath, setFileFolderPath] = useState<string[]>([]);
 
   const [loadedItem, setLoadedItem] = useState<LoadedItem | null>(null);
   const [itemLoading, setItemLoading] = useState(initialRouteRef.current.view === 'item');
@@ -1228,6 +1231,10 @@ export function App() {
             selectedFileId={selectedFileId}
             filesLoading={filesLoading}
             filesError={filesError}
+            fileViewMode={fileViewMode}
+            fileFolderPath={fileFolderPath}
+            onChangeFileViewMode={setFileViewMode}
+            onChangeFileFolderPath={setFileFolderPath}
             memories={memories}
             selectedMemoryId={selectedMemoryId}
             memoriesLoading={memoriesLoading}

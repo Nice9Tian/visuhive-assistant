@@ -290,6 +290,7 @@ export interface PutAssistantBoardResponse {
 export type ActiveTab = 'list' | 'view' | 'assistant';
 export type ListSection = 'notebook' | 'files' | 'memory';
 export type ViewMode = 'item' | 'file' | 'memory';
+export type FileListViewMode = 'tree' | 'flat';
 
 export interface ItemHistoryEntry {
   version: number;

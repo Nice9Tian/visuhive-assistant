@@ -10,11 +10,25 @@ export interface UploadTask {
   size: number;
   mimeType: string;
   group: string | undefined;
+  title?: string | undefined;
+  targetPathLabel?: string | undefined;
   status: UploadTaskStatus;
   percent: number;
   error: string | null;
   /** 上传成功后的云盘文件记录。 */
   file: FileManifestItem | null;
+}
+
+export interface AddUploadFilesOptions {
+  group?: string;
+  title?: string;
+  targetPathLabel?: string;
+  resolveTitle?: (file: File) => string | undefined;
+  resolveTarget?: (file: File) => {
+    group?: string;
+    title?: string;
+    targetPathLabel?: string;
+  };
 }
 
 interface UseUploadQueueOptions {
@@ -69,6 +83,7 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
             file,
             csrfToken: csrfRef.current,
             ...(task.group ? { group: task.group } : {}),
+            ...(task.title ? { title: task.title } : {}),
             signal: controller.signal,
             onProgress: (info) => patchTask(key, { percent: info.percent }),
           });
@@ -95,17 +110,25 @@ export function useUploadQueue({ csrfToken, onUploaded, concurrency = 2 }: UseUp
     }
   }, [concurrency, patchTask]);
 
-  const addFiles = useCallback((files: File[], opts: { group?: string } = {}): UploadTask[] => {
+  const addFiles = useCallback((files: File[], opts: AddUploadFilesOptions = {}): UploadTask[] => {
     const created: UploadTask[] = [];
     for (const file of files) {
       taskSeq += 1;
       const key = `upload-${taskSeq}`;
+      const resolved = opts.resolveTarget?.(file);
+      const group = resolved ? resolved.group : opts.group;
+      const title = resolved
+        ? resolved.title
+        : (opts.resolveTitle ? opts.resolveTitle(file) : opts.title);
+      const targetPathLabel = resolved ? resolved.targetPathLabel : opts.targetPathLabel;
       const task: UploadTask = {
         key,
         name: file.name || 'upload.bin',
         size: file.size,
         mimeType: file.type || 'application/octet-stream',
-        group: opts.group,
+        group,
+        title,
+        targetPathLabel,
         status: 'uploading',
         percent: 0,
         error: null,

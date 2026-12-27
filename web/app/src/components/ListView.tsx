@@ -1,11 +1,21 @@
 import { useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import type { NotebookGroup, NotebookKind } from '@visuhive/assistant';
 import { formatFileSize, formatUpdatedAt, formatWriter } from '../api.ts';
+import {
+  buildDirectoryLevel,
+  clampValidFolderPath,
+  encodeUploadTargetPath,
+  isPathPrefix,
+  resolveFileHierarchyPath,
+  splitPathSegments,
+  type FolderCardNode,
+} from '../fileHierarchy.ts';
 import type {
   AccountInfo,
   BlobUsageInfo,
   FileAccess,
   FileBackend,
+  FileListViewMode,
   FileManifestItem,
   ListSection,
   ManifestItemSummary,
@@ -36,6 +46,10 @@ interface ListViewProps {
   selectedFileId: string | null;
   filesLoading: boolean;
   filesError: string | null;
+  fileViewMode: FileListViewMode;
+  fileFolderPath: string[];
+  onChangeFileViewMode: (mode: FileListViewMode) => void;
+  onChangeFileFolderPath: (path: string[]) => void;
   memories: MemoryManifestItem[];
   selectedMemoryId: string | null;
   memoriesLoading: boolean;
@@ -91,6 +105,10 @@ export function ListView({
   selectedFileId,
   filesLoading,
   filesError,
+  fileViewMode,
+  fileFolderPath,
+  onChangeFileViewMode,
+  onChangeFileFolderPath,
   memories,
   selectedMemoryId,
   memoriesLoading,
@@ -310,22 +328,75 @@ export function ListView({
     return fileGroupStats.groups.some((g) => g.name === fileGroupFilter) ? fileGroupFilter : FILTER_ALL;
   }, [fileGroupFilter, fileGroupStats]);
 
+  const effectiveFolderPath = useMemo(
+    () => clampValidFolderPath(files, fileFolderPath),
+    [fileFolderPath, files],
+  );
+
+  const directoryLevel = useMemo(
+    () => buildDirectoryLevel(files, effectiveFolderPath),
+    [effectiveFolderPath, files],
+  );
+
+  const isTreeMode = fileViewMode === 'tree';
+  const trimmedFileQuery = fileQuery.trim();
+  const isTreeSearching = isTreeMode && trimmedFileQuery.length > 0;
+
+  const uploadPreviewSegments = useMemo(
+    () => [...effectiveFolderPath, ...splitPathSegments(uploadGroup)],
+    [effectiveFolderPath, uploadGroup],
+  );
+
   const handleStartUpload = (picked: File[]) => {
     if (picked.length === 0) return;
-    const typed = uploadGroup.trim().slice(0, 80);
-    const group = typed
-      || (effectiveGroupFilter !== FILTER_ALL && effectiveGroupFilter !== FILTER_UNGROUPED
-        ? effectiveGroupFilter
-        : undefined);
+    const typed = uploadGroup.trim();
+    const basePath = isTreeMode
+      ? effectiveFolderPath
+      : (!typed && effectiveGroupFilter !== FILTER_ALL && effectiveGroupFilter !== FILTER_UNGROUPED
+        ? [effectiveGroupFilter]
+        : []);
+    const extraInput = typed;
+
     uploadQueue.clearFinished();
-    uploadQueue.addFiles(picked, group ? { group } : {});
+    uploadQueue.addFiles(picked, {
+      resolveTarget: (file) => {
+        const encoded = encodeUploadTargetPath(basePath, extraInput, file.name);
+        return {
+          group: encoded.group,
+          title: encoded.title,
+          targetPathLabel: encoded.targetSegments.length > 0 ? encoded.targetSegments.join('/') : undefined,
+        };
+      },
+    });
+    if (typed) {
+      setUploadGroup('');
+    }
   };
 
   const hasFilesInDrag = (e: ReactDragEvent<HTMLElement>) =>
     Array.from(e.dataTransfer?.types ?? []).includes('Files');
 
+  const matchesFileQuery = (file: FileManifestItem, qLower: string): boolean => {
+    const badge = getFileTypeBadge(file);
+    const resolved = resolveFileHierarchyPath(file);
+    const hay = [
+      file.title,
+      resolved.leafTitle,
+      resolved.folderPathKey,
+      file.fileName,
+      file.mimeType,
+      file.group || '',
+      file.summary || '',
+      file.id,
+      badge.label,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(qLower);
+  };
+
   const filteredFiles = useMemo(() => {
-    const q = fileQuery.trim().toLowerCase();
+    const q = trimmedFileQuery.toLowerCase();
     const byGroup = effectiveGroupFilter === FILTER_ALL
       ? files
       : files.filter((file) => {
@@ -333,22 +404,196 @@ export function ListView({
           return effectiveGroupFilter === FILTER_UNGROUPED ? !g : g === effectiveGroupFilter;
         });
     if (!q) return byGroup;
-    return byGroup.filter((file) => {
-      const badge = getFileTypeBadge(file);
-      const hay = [
-        file.title,
-        file.fileName,
-        file.mimeType,
-        file.group || '',
-        file.summary || '',
-        file.id,
-        badge.label,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
+    return byGroup.filter((file) => matchesFileQuery(file, q));
+  }, [effectiveGroupFilter, files, trimmedFileQuery]);
+
+  const treeSearchResult = useMemo(() => {
+    if (!isTreeSearching) {
+      return {
+        scopedMatches: [] as Array<{ file: FileManifestItem; resolved: ReturnType<typeof resolveFileHierarchyPath> }>,
+        allMatchCount: 0,
+      };
+    }
+    const q = trimmedFileQuery.toLowerCase();
+    const allMatches: Array<{ file: FileManifestItem; resolved: ReturnType<typeof resolveFileHierarchyPath> }> = [];
+    for (const file of files) {
+      if (matchesFileQuery(file, q)) {
+        allMatches.push({ file, resolved: resolveFileHierarchyPath(file) });
+      }
+    }
+    if (effectiveFolderPath.length === 0) {
+      return { scopedMatches: allMatches, allMatchCount: allMatches.length };
+    }
+    const scopedMatches = allMatches.filter((entry) =>
+      isPathPrefix(entry.resolved.folderSegments, effectiveFolderPath),
+    );
+    return { scopedMatches, allMatchCount: allMatches.length };
+  }, [effectiveFolderPath, files, isTreeSearching, trimmedFileQuery]);
+
+  const validSelectedTransferIds = useMemo(() => {
+    if (selectedTransferIds.length === 0) return [];
+    const existingIds = new Set(files.map((f) => f.id));
+    return selectedTransferIds.filter((id) => existingIds.has(id));
+  }, [files, selectedTransferIds]);
+
+  const selectedIdSet = useMemo(
+    () => new Set(validSelectedTransferIds),
+    [validSelectedTransferIds],
+  );
+
+  const currentScopeFileIds = useMemo(() => {
+    if (isTreeMode) {
+      return isTreeSearching
+        ? treeSearchResult.scopedMatches.map((entry) => entry.file.id)
+        : directoryLevel.descendantIds;
+    }
+    return filteredFiles.map((f) => f.id);
+  }, [directoryLevel.descendantIds, filteredFiles, isTreeMode, isTreeSearching, treeSearchResult.scopedMatches]);
+
+  const allCurrentScopeSelected =
+    currentScopeFileIds.length > 0 && currentScopeFileIds.every((id) => selectedIdSet.has(id));
+
+  const toggleSingleTransferId = (fileId: string) => {
+    setSelectedTransferIds((prev) =>
+      prev.includes(fileId) ? prev.filter((id) => id !== fileId) : [...prev, fileId],
+    );
+  };
+
+  const toggleFolderTransferIds = (folder: FolderCardNode) => {
+    const allSelected =
+      folder.descendantIds.length > 0
+      && folder.descendantIds.every((id) => selectedIdSet.has(id));
+    const idSet = new Set(folder.descendantIds);
+    setSelectedTransferIds((prev) => {
+      if (allSelected) {
+        return prev.filter((id) => !idSet.has(id));
+      }
+      const next = new Set(prev);
+      for (const id of folder.descendantIds) next.add(id);
+      return [...next];
     });
-  }, [effectiveGroupFilter, fileQuery, files]);
+  };
+
+  const renderFileCard = (
+    file: FileManifestItem,
+    opts: {
+      displayTitle: string;
+      pathSegmentsForChip?: string[];
+      showGroupChip: boolean;
+      hideRedundantFileName: boolean;
+    },
+  ) => {
+    const badge = getFileTypeBadge(file);
+    const timeStr = formatUpdatedAt(file.updatedAt || file.createdAt);
+    const isSelected = selectedFileId === file.id;
+    const backend: FileBackend = file.backend || 'visuhive';
+    const isNecoCached = backend === 'neco-linux' && file.cache?.state === 'resident';
+    const isChecked = selectedIdSet.has(file.id);
+    const hasPathChip = Boolean(opts.pathSegmentsForChip && opts.pathSegmentsForChip.length > 0);
+    const onActivate = () => (fileSelectMode ? toggleSingleTransferId(file.id) : onOpenFile(file));
+
+    const cardBody = (
+      <>
+        <div className="item-card__main">
+          <div className="item-card__top">
+            <span className={`kind-badge file-badge--${badge.tone}`}>
+              {badge.label}
+            </span>
+            <span className="item-card__title" title={file.title || file.fileName}>
+              {opts.displayTitle}
+            </span>
+          </div>
+
+          <div className="item-card__meta">
+            <span className={`backend-badge backend-badge--${backend}`}>
+              {getFileBackendLabel(backend)}
+            </span>
+            {backend === 'neco-linux' && (
+              <span className={`cache-tag cache-tag--${isNecoCached ? 'resident' : 'local'}`}>
+                {isNecoCached ? '已缓存' : '本地源'}
+              </span>
+            )}
+            {file.protected && (
+              <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
+            )}
+            {file.access === 'secret' && (
+              <span className="access-tag access-tag--secret">保密</span>
+            )}
+            {hasPathChip && opts.pathSegmentsForChip && (
+              <button
+                type="button"
+                className="meta-chip meta-chip--folder-link"
+                data-testid="file-search-path-chip"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFileQuery('');
+                  onChangeFileFolderPath(opts.pathSegmentsForChip!);
+                }}
+              >
+                <span aria-hidden="true">📁 </span>
+                {opts.pathSegmentsForChip.join(' / ')}
+              </button>
+            )}
+            {(!opts.hideRedundantFileName || file.fileName !== opts.displayTitle) && (
+              <span className="meta-text file-card__name">{file.fileName}</span>
+            )}
+            <span className="meta-chip">{formatFileSize(file.size)}</span>
+            {opts.showGroupChip && file.group && <span className="meta-chip">{file.group}</span>}
+            {file.previewBlobId && <span className="meta-chip meta-chip--accent">可预览</span>}
+            {timeStr && <span className="meta-text">{timeStr}</span>}
+          </div>
+
+          {file.summary && (
+            <p className="file-card__summary">{file.summary}</p>
+          )}
+        </div>
+
+        <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <polyline points="9 18 15 12 9 6" />
+        </svg>
+      </>
+    );
+
+    return (
+      <div key={file.id} className={`file-card-wrap${fileSelectMode ? ' is-selectable' : ''}`}>
+        {fileSelectMode && (
+          <label className="file-select-check">
+            <input
+              type="checkbox"
+              checked={isChecked}
+              onChange={() => toggleSingleTransferId(file.id)}
+              aria-label={`选择 ${opts.displayTitle}`}
+            />
+          </label>
+        )}
+        {hasPathChip ? (
+          <div
+            className={`item-card file-card${isSelected ? ' is-selected' : ''}`}
+            role="button"
+            tabIndex={0}
+            onClick={onActivate}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onActivate();
+              }
+            }}
+          >
+            {cardBody}
+          </div>
+        ) : (
+          <button
+            type="button"
+            className={`item-card file-card${isSelected ? ' is-selected' : ''}`}
+            onClick={onActivate}
+          >
+            {cardBody}
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const filteredMemories = useMemo(() => {
     const q = memoryQuery.trim().toLowerCase();
@@ -982,15 +1227,25 @@ export function ListView({
                 className="search-input files-upload-bar__group"
                 list="files-upload-group-list"
                 value={uploadGroup}
-                maxLength={80}
+                maxLength={150}
                 onChange={(e) => setUploadGroup(e.target.value)}
-                placeholder="分组（可选，如 docs）"
-                aria-label="上传到分组"
+                placeholder={
+                  isTreeMode
+                    ? (effectiveFolderPath.length === 0
+                      ? '目录路径（可选，如 作品归档/高中作品）'
+                      : `在「${effectiveFolderPath.join('/')}」下新建子目录（可选，如 作品）`)
+                    : '分组（可选，如 docs）'
+                }
+                aria-label={isTreeMode ? '上传目标目录' : '上传到分组'}
               />
               <datalist id="files-upload-group-list">
-                {fileGroupStats.groups.map((g) => (
-                  <option key={g.name} value={g.name} />
-                ))}
+                {isTreeMode
+                  ? directoryLevel.folders.map((folder) => (
+                      <option key={folder.pathKey} value={folder.name} />
+                    ))
+                  : fileGroupStats.groups.map((g) => (
+                      <option key={g.name} value={g.name} />
+                    ))}
               </datalist>
               <button
                 type="button"
@@ -1029,90 +1284,187 @@ export function ListView({
               />
             </div>
 
+            {isTreeMode && (effectiveFolderPath.length > 0 || uploadGroup.trim().length > 0) && (
+              <div className="files-upload-target" data-testid="files-upload-target">
+                <span className="files-upload-target__label">上传目标：</span>
+                <span className="files-upload-target__path">
+                  {uploadPreviewSegments.length > 0 ? uploadPreviewSegments.join(' / ') : '根目录（未分组）'}
+                </span>
+              </div>
+            )}
+
             {fileSelectMode && files.length > 0 && (
               <div className="files-batch-bar" data-testid="files-batch-bar">
                 <div className="files-batch-bar__left">
                   <button
                     type="button"
                     className="btn btn--ghost btn--xs"
+                    data-testid="files-batch-select-all"
                     onClick={() => {
-                      const visibleIds = filteredFiles.map((f) => f.id);
-                      const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedTransferIds.includes(id));
-                      setSelectedTransferIds(allSelected ? [] : visibleIds);
+                      if (allCurrentScopeSelected) {
+                        const scopeSet = new Set(currentScopeFileIds);
+                        setSelectedTransferIds((prev) => prev.filter((id) => !scopeSet.has(id)));
+                      } else {
+                        setSelectedTransferIds((prev) => {
+                          const next = new Set(prev);
+                          for (const id of currentScopeFileIds) next.add(id);
+                          return [...next];
+                        });
+                      }
                     }}
                   >
-                    {filteredFiles.length > 0 && filteredFiles.every((f) => selectedTransferIds.includes(f.id))
-                      ? '取消全选'
-                      : '全选当前'}
+                    {allCurrentScopeSelected ? '取消全选' : '全选当前'}
                   </button>
-                  <span className="meta-text">已选 {selectedTransferIds.length} 项</span>
+                  <span className="meta-text">已选 {validSelectedTransferIds.length} 项</span>
                 </div>
                 <button
                   type="button"
                   className="btn btn--primary btn--compact"
-                  disabled={selectedTransferIds.length === 0 || fileBusy}
+                  disabled={validSelectedTransferIds.length === 0 || fileBusy}
                   data-testid="files-batch-transfer-submit"
                   onClick={() => {
                     setBatchTransferError(null);
                     setBatchTransferOpen(true);
                   }}
                 >
-                  转移所选（{selectedTransferIds.length}）
+                  转移所选（{validSelectedTransferIds.length}）
                 </button>
               </div>
             )}
 
             {uploadQueue.tasks.length > 0 && (
               <ul className="upload-queue" aria-label="上传队列" data-testid="files-upload-queue">
-                {uploadQueue.tasks.map((task) => (
-                  <li key={task.key} className={`upload-queue__item upload-queue__item--${task.status}`} data-upload-status={task.status}>
-                    <div className="upload-queue__row">
-                      <span className="upload-queue__name">{task.name}</span>
-                      <span className="upload-queue__meta">
-                        {formatFileSize(task.size)}
-                        {task.group ? ` · ${task.group}` : ''}
-                      </span>
-                      {task.status === 'uploading' ? (
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--xs"
-                          onClick={() => uploadQueue.remove(task.key)}
-                        >
-                          取消
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--xs"
-                          aria-label={`移除 ${task.name}`}
-                          onClick={() => uploadQueue.remove(task.key)}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                    {task.status === 'uploading' ? (
-                      <div
-                        className="quota-bar upload-queue__bar"
-                        role="progressbar"
-                        aria-valuenow={task.percent}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-label={`${task.name} 上传进度`}
-                      >
-                        <div className="quota-bar__fill quota-bar__fill--normal" style={{ width: `${task.percent}%` }} />
+                {uploadQueue.tasks.map((task) => {
+                  const targetLabel = task.targetPathLabel || task.group;
+                  return (
+                    <li key={task.key} className={`upload-queue__item upload-queue__item--${task.status}`} data-upload-status={task.status}>
+                      <div className="upload-queue__row">
+                        <span className="upload-queue__name">{task.name}</span>
+                        <span className="upload-queue__meta">
+                          {formatFileSize(task.size)}
+                          {targetLabel ? ` · ${targetLabel}` : ''}
+                        </span>
+                        {task.status === 'uploading' ? (
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--xs"
+                            onClick={() => uploadQueue.remove(task.key)}
+                          >
+                            取消
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--xs"
+                            aria-label={`移除 ${task.name}`}
+                            onClick={() => uploadQueue.remove(task.key)}
+                          >
+                            ×
+                          </button>
+                        )}
                       </div>
-                    ) : task.status === 'error' ? (
-                      <div className="upload-queue__error" role="alert">{task.error}</div>
-                    ) : (
-                      <div className="upload-queue__done">已上传完成</div>
-                    )}
-                  </li>
-                ))}
+                      {task.status === 'uploading' ? (
+                        <div
+                          className="quota-bar upload-queue__bar"
+                          role="progressbar"
+                          aria-valuenow={task.percent}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-label={`${task.name} 上传进度`}
+                        >
+                          <div className="quota-bar__fill quota-bar__fill--normal" style={{ width: `${task.percent}%` }} />
+                        </div>
+                      ) : task.status === 'error' ? (
+                        <div className="upload-queue__error" role="alert">{task.error}</div>
+                      ) : (
+                        <div className="upload-queue__done">已上传完成</div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
 
-            {files.length > 0 && (
+            <div className="files-nav-bar" data-testid="files-nav-bar">
+              <div className="files-nav-bar__left">
+                {isTreeMode && !isTreeSearching ? (
+                  <>
+                    {effectiveFolderPath.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--xs files-up-btn"
+                        data-testid="files-up-btn"
+                        onClick={() => onChangeFileFolderPath(effectiveFolderPath.slice(0, -1))}
+                      >
+                        ← 上一级
+                      </button>
+                    )}
+                    <nav className="files-breadcrumbs" aria-label="文件目录路径" data-testid="files-breadcrumbs">
+                      <button
+                        type="button"
+                        className={`files-breadcrumb__btn${effectiveFolderPath.length === 0 ? ' is-current' : ''}`}
+                        data-breadcrumb-depth="0"
+                        aria-current={effectiveFolderPath.length === 0 ? 'location' : undefined}
+                        onClick={() => onChangeFileFolderPath([])}
+                      >
+                        <span aria-hidden="true">📁 </span>
+                        全部文件
+                      </button>
+                      {effectiveFolderPath.map((seg, idx) => {
+                        const isLast = idx === effectiveFolderPath.length - 1;
+                        return (
+                          <span key={`${idx}-${seg}`} className="files-breadcrumb__item">
+                            <span className="files-breadcrumb__sep" aria-hidden="true">/</span>
+                            <button
+                              type="button"
+                              className={`files-breadcrumb__btn${isLast ? ' is-current' : ''}`}
+                              data-breadcrumb-depth={idx + 1}
+                              aria-current={isLast ? 'location' : undefined}
+                              onClick={() => onChangeFileFolderPath(effectiveFolderPath.slice(0, idx + 1))}
+                            >
+                              {seg}
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </nav>
+                  </>
+                ) : isTreeSearching ? (
+                  <span className="files-nav-scope">
+                    {effectiveFolderPath.length > 0
+                      ? `搜索「${effectiveFolderPath.join(' / ')}」内文件（${treeSearchResult.scopedMatches.length} 项）`
+                      : `搜索全部文件（${treeSearchResult.scopedMatches.length} 项）`}
+                  </span>
+                ) : (
+                  <span className="files-nav-scope">
+                    平铺视图（共 {files.length} 个文件）
+                  </span>
+                )}
+              </div>
+
+              <div className="files-view-toggle" role="group" aria-label="文件展示方式" data-testid="files-view-toggle">
+                <button
+                  type="button"
+                  className={`files-view-toggle__btn${isTreeMode ? ' is-active' : ''}`}
+                  data-testid="files-view-mode-tree"
+                  aria-pressed={isTreeMode}
+                  onClick={() => onChangeFileViewMode('tree')}
+                >
+                  目录
+                </button>
+                <button
+                  type="button"
+                  className={`files-view-toggle__btn${!isTreeMode ? ' is-active' : ''}`}
+                  data-testid="files-view-mode-flat"
+                  aria-pressed={!isTreeMode}
+                  onClick={() => onChangeFileViewMode('flat')}
+                >
+                  平铺
+                </button>
+              </div>
+            </div>
+
+            {!isTreeMode && files.length > 0 && (
               <div className="file-group-chips" role="group" aria-label="按文件夹组筛选" data-testid="file-group-chips">
                 <button
                   type="button"
@@ -1174,99 +1526,205 @@ export function ListView({
                   点击上方「上传文件」或把文件拖进来即可上传（单文件最大 512 MB，端到端加密保存）；也可通过本机 MCP 工具 visuhive_file_upload 上传 PPT、PDF、图片或数据包，随后在此预览与下载。
                 </p>
               </div>
+            ) : isTreeSearching ? (
+              <>
+                {effectiveFolderPath.length > 0
+                  && treeSearchResult.scopedMatches.length > 0
+                  && treeSearchResult.allMatchCount > treeSearchResult.scopedMatches.length && (
+                  <div className="files-search-scope-banner">
+                    <span className="meta-text">
+                      当前目录下找到 {treeSearchResult.scopedMatches.length} 项，全盘共有 {treeSearchResult.allMatchCount} 项匹配
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--xs"
+                      data-testid="files-search-all-btn"
+                      onClick={() => onChangeFileFolderPath([])}
+                    >
+                      在全部文件中搜索（共 {treeSearchResult.allMatchCount} 项）
+                    </button>
+                  </div>
+                )}
+
+                {treeSearchResult.scopedMatches.length === 0 ? (
+                  <div className="empty-card">
+                    <p className="empty-card__title">
+                      {effectiveFolderPath.length > 0
+                        ? `在「${effectiveFolderPath.join(' / ')}」中没有找到匹配「${trimmedFileQuery}」的文件`
+                        : `没有找到匹配「${trimmedFileQuery}」的文件`}
+                    </p>
+                    <div className="btn-row">
+                      {effectiveFolderPath.length > 0 && treeSearchResult.allMatchCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn--primary btn--compact"
+                          data-testid="files-search-all-btn"
+                          onClick={() => onChangeFileFolderPath([])}
+                        >
+                          在全部文件中搜索（共 {treeSearchResult.allMatchCount} 项）
+                        </button>
+                      )}
+                      <button type="button" className="btn btn--secondary" onClick={() => setFileQuery('')}>
+                        清空搜索
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="item-card-list file-card-list">
+                    {treeSearchResult.scopedMatches.map(({ file, resolved }) =>
+                      renderFileCard(file, {
+                        displayTitle: resolved.leafTitle,
+                        pathSegmentsForChip: resolved.folderSegments,
+                        showGroupChip: false,
+                        hideRedundantFileName: true,
+                      }),
+                    )}
+                  </div>
+                )}
+              </>
+            ) : isTreeMode ? (
+              <div className="item-card-list file-card-list">
+                {directoryLevel.folders.map((folder) => {
+                  const folderTimeStr = formatUpdatedAt(folder.latestUpdatedAt);
+                  const selectedCount = folder.descendantIds.filter((id) => selectedIdSet.has(id)).length;
+                  const allSelected = folder.descendantIds.length > 0 && selectedCount === folder.descendantIds.length;
+                  const someSelected = selectedCount > 0 && selectedCount < folder.descendantIds.length;
+                  return (
+                    <div
+                      key={folder.pathKey}
+                      className={`file-card-wrap file-folder-wrap${fileSelectMode ? ' is-selectable' : ''}`}
+                      data-folder-wrap={folder.pathKey}
+                    >
+                      {fileSelectMode && (
+                        <label className="file-select-check">
+                          <input
+                            type="checkbox"
+                            checked={allSelected}
+                            ref={(el) => {
+                              if (el) el.indeterminate = someSelected;
+                            }}
+                            onChange={() => toggleFolderTransferIds(folder)}
+                            aria-label={`选择目录 ${folder.name}`}
+                            data-testid="folder-select-checkbox"
+                          />
+                        </label>
+                      )}
+                      <div
+                        className={`item-card file-folder-card${allSelected ? ' is-selected' : ''}`}
+                        data-testid="file-folder-card"
+                        data-folder-path={folder.pathKey}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => (fileSelectMode ? toggleFolderTransferIds(folder) : onChangeFileFolderPath(folder.path))}
+                        onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            if (fileSelectMode) toggleFolderTransferIds(folder);
+                            else onChangeFileFolderPath(folder.path);
+                          }
+                        }}
+                      >
+                        <div className="item-card__main">
+                          <div className="item-card__top file-folder-card__top">
+                            <span className="file-folder-card__icon" aria-hidden="true">
+                              <svg viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z" />
+                              </svg>
+                            </span>
+                            <span className="kind-badge file-folder-badge">文件夹</span>
+                            <span className="item-card__title file-folder-card__name" title={folder.name}>
+                              {folder.name}
+                            </span>
+                            <span className="file-folder-card__count">{folder.fileCount} 个文件</span>
+                          </div>
+
+                          <div className="item-card__meta">
+                            {folder.backends.map((b) => (
+                              <span key={b} className={`backend-badge backend-badge--${b}`}>
+                                {getFileBackendLabel(b)}
+                              </span>
+                            ))}
+                            <span className="meta-chip">{formatFileSize(folder.totalBytes)}</span>
+                            {folder.subfolderCount > 0 && (
+                              <span className="meta-chip">{folder.subfolderCount} 个子目录</span>
+                            )}
+                            {folder.hasProtected && (
+                              <span className="file-flag-badge file-flag-badge--protected">🔒 含受保护</span>
+                            )}
+                            {folder.hasSecret && (
+                              <span className="access-tag access-tag--secret">含保密</span>
+                            )}
+                            {folderTimeStr && <span className="meta-text">{folderTimeStr}</span>}
+                          </div>
+
+                          {folder.previewNames.length > 0 && (
+                            <p className="file-card__summary file-folder-card__preview">
+                              包含：{folder.previewNames.join('、')}
+                              {folder.directEntryCount > folder.previewNames.length ? ' 等' : ''}
+                            </p>
+                          )}
+                        </div>
+
+                        {fileSelectMode ? (
+                          <button
+                            type="button"
+                            className="btn btn--secondary btn--xs folder-enter-btn"
+                            data-testid="folder-enter-in-select"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onChangeFileFolderPath(folder.path);
+                            }}
+                          >
+                            进入 ›
+                          </button>
+                        ) : (
+                          <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <polyline points="9 18 15 12 9 6" />
+                          </svg>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {directoryLevel.directFiles.map(({ file, leafTitle }) =>
+                  renderFileCard(file, {
+                    displayTitle: leafTitle,
+                    showGroupChip: false,
+                    hideRedundantFileName: true,
+                  }),
+                )}
+              </div>
             ) : filteredFiles.length === 0 ? (
               <div className="empty-card">
-                <p className="empty-card__title">没有找到匹配「{fileQuery.trim()}」的文件</p>
+                <p className="empty-card__title">没有找到匹配「{trimmedFileQuery}」的文件</p>
                 <button type="button" className="btn btn--secondary" onClick={() => setFileQuery('')}>
                   清空搜索
                 </button>
               </div>
             ) : (
               <div className="item-card-list file-card-list">
-                {filteredFiles.map((file) => {
-                  const badge = getFileTypeBadge(file);
-                  const timeStr = formatUpdatedAt(file.updatedAt || file.createdAt);
-                  const isSelected = selectedFileId === file.id;
-                  const backend: FileBackend = file.backend || 'visuhive';
-                  const isNecoCached = backend === 'neco-linux' && file.cache?.state === 'resident';
-                  const isChecked = selectedTransferIds.includes(file.id);
-                  const toggleChecked = () => {
-                    setSelectedTransferIds((prev) =>
-                      prev.includes(file.id) ? prev.filter((id) => id !== file.id) : [...prev, file.id],
-                    );
-                  };
-                  return (
-                    <div key={file.id} className={`file-card-wrap${fileSelectMode ? ' is-selectable' : ''}`}>
-                      {fileSelectMode && (
-                        <label className="file-select-check">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={toggleChecked}
-                            aria-label={`选择 ${file.title || file.fileName}`}
-                          />
-                        </label>
-                      )}
-                      <button
-                        type="button"
-                        className={`item-card file-card${isSelected ? ' is-selected' : ''}`}
-                        onClick={() => (fileSelectMode ? toggleChecked() : onOpenFile(file))}
-                      >
-                        <div className="item-card__main">
-                          <div className="item-card__top">
-                            <span className={`kind-badge file-badge--${badge.tone}`}>
-                              {badge.label}
-                            </span>
-                            <span className="item-card__title">{file.title || file.fileName}</span>
-                          </div>
-
-                          <div className="item-card__meta">
-                            <span className={`backend-badge backend-badge--${backend}`}>
-                              {getFileBackendLabel(backend)}
-                            </span>
-                            {backend === 'neco-linux' && (
-                              <span className={`cache-tag cache-tag--${isNecoCached ? 'resident' : 'local'}`}>
-                                {isNecoCached ? '已缓存' : '本地源'}
-                              </span>
-                            )}
-                            {file.protected && (
-                              <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
-                            )}
-                            {file.access === 'secret' && (
-                              <span className="access-tag access-tag--secret">保密</span>
-                            )}
-                            <span className="meta-text file-card__name">{file.fileName}</span>
-                            <span className="meta-chip">{formatFileSize(file.size)}</span>
-                            {file.group && <span className="meta-chip">{file.group}</span>}
-                            {file.previewBlobId && <span className="meta-chip meta-chip--accent">可预览</span>}
-                            {timeStr && <span className="meta-text">{timeStr}</span>}
-                          </div>
-
-                          {file.summary && (
-                            <p className="file-card__summary">{file.summary}</p>
-                          )}
-                        </div>
-
-                        <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <polyline points="9 18 15 12 9 6" />
-                        </svg>
-                      </button>
-                    </div>
-                  );
-                })}
+                {filteredFiles.map((file) =>
+                  renderFileCard(file, {
+                    displayTitle: file.title || file.fileName,
+                    showGroupChip: true,
+                    hideRedundantFileName: false,
+                  }),
+                )}
               </div>
             )}
 
-            {batchTransferOpen && selectedTransferIds.length > 0 && (
+            {batchTransferOpen && validSelectedTransferIds.length > 0 && (
               <TransferFilesModal
                 title={
-                  selectedTransferIds.length === 1
-                    ? (files.find((f) => f.id === selectedTransferIds[0])?.title || selectedTransferIds[0] || '')
-                    : `${selectedTransferIds.length} 个文件`
+                  validSelectedTransferIds.length === 1
+                    ? (files.find((f) => f.id === validSelectedTransferIds[0])?.title || validSelectedTransferIds[0] || '')
+                    : `${validSelectedTransferIds.length} 个文件`
                 }
-                count={selectedTransferIds.length}
+                count={validSelectedTransferIds.length}
                 defaultBackend={
-                  files.find((f) => f.id === selectedTransferIds[0])?.backend === 'neco-linux'
+                  files.find((f) => f.id === validSelectedTransferIds[0])?.backend === 'neco-linux'
                     ? 'visuhive'
                     : 'neco-linux'
                 }
@@ -1276,7 +1734,7 @@ export function ListView({
                 onCancel={() => setBatchTransferOpen(false)}
                 onConfirm={async (targetBackend) => {
                   setBatchTransferError(null);
-                  const res = await onTransferFiles(selectedTransferIds, targetBackend);
+                  const res = await onTransferFiles(validSelectedTransferIds, targetBackend);
                   if (res.ok) {
                     setBatchTransferOpen(false);
                     setSelectedTransferIds([]);
