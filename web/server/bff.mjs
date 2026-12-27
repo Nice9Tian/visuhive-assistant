@@ -9,9 +9,11 @@ import path from 'node:path';
 import {
   DEFAULT_AIDESK_PUBLIC_ORIGIN,
   FILES_MANIFEST_KEY,
+  FILE_SHA256_RE,
   MANIFEST_KEY,
   MAX_MEMORY_CONTENT_BYTES,
   MEMORY_MANIFEST_KEY,
+  NECO_DRIVE_SOURCE_REF_RE,
   NON_FILE_GROUP_IDS,
   PLAN_COLUMNS,
   advanceManifestUpdateTime,
@@ -22,9 +24,13 @@ import {
   getValidManifestItems,
   getValidMemoryManifestItems,
   hasValidPlanColumns,
+  isFileAccess,
+  isFileBackend,
+  isForbiddenSecretBackend,
   isItemArchived,
   isPlanItem,
   isValidMemoryId,
+  isValidNecoDriveSourceRef,
   normalizeDocPayload,
   normalizeMemoryCategory,
   normalizeMemoryItemPayload,
@@ -44,6 +50,7 @@ import {
   MAX_ACCOUNT_BLOB_BYTES,
   MAX_FILE_BYTES,
   computeChunkCount,
+  computeTotalEncBytes,
   expectedChunkPlainLen,
   sealBlobChunk,
   unsealBlobChunk,
@@ -60,9 +67,11 @@ import {
 } from '../../mcp/history.mjs';
 import {
   approveSecretAccessRequest,
+  findActiveSecretTicket,
   getVisibleSecretAccessSnapshot,
   loadSecretAccessLedger,
   rejectSecretAccessRequest,
+  requestSecretRead,
   revokeSecretAccessTicket,
 } from '../../mcp/secret-access.mjs';
 import {
@@ -74,6 +83,14 @@ import {
 
 export const MAX_PUT_BODY_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_ALLOWED_ORIGINS = ['https://visuhive.com'];
+export const AUTO_CACHE_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const EXTERNAL_CACHE_BUDGET_BYTES = 1024 * 1024 * 1024; // 1 GiB
+export const PRIMARY_HEADROOM_BYTES = 256 * 1024 * 1024; // 256 MiB
+export const NECO_DRIVE_ONLINE_WINDOW_MS = 45_000;
+export const NECO_DRIVE_MAX_WAIT_MS = 25_000;
+export const NECO_DRIVE_JOB_TIMEOUT_MS = 180_000;
+const MAX_TRANSFER_IDS = 50;
+const CUSTOM_FILE_ID_RE = /^file_[a-zA-Z0-9_-]{4,80}$/;
 const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{20,200}$/;
 const MCP_KEY_RE = /^[\x21-\x7e]{16,256}$/;
 const SESSION_CACHE_MAX = 500;
@@ -482,6 +499,34 @@ async function readJsonBodyWithLimit(req, maxBytes = MAX_PUT_BODY_BYTES) {
   }
 }
 
+async function readOptionalJsonBodyWithLimit(req, maxBytes = 256 * 1024) {
+  const contentLength = req.headers['content-length'];
+  if (contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HttpError(413, 'payload-too-large', '请求体超过上限。');
+    }
+  }
+
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new HttpError(413, 'payload-too-large', '请求体超过上限。');
+    }
+    chunks.push(chunk);
+  }
+
+  const rawText = Buffer.concat(chunks).toString('utf8');
+  if (!rawText.trim()) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new HttpError(400, 'bad-json', '请求体不是合法的 JSON。');
+  }
+}
+
 function createSessionCache(maxEntries = SESSION_CACHE_MAX) {
   const map = new Map();
   return {
@@ -849,6 +894,14 @@ export function createAiDeskServer(options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const staticHandler = options.staticDir ? createStaticHandler(options.staticDir) : null;
+  const autoCacheMaxBytes = Number(options.autoCacheMaxBytes ?? AUTO_CACHE_MAX_BYTES);
+  const externalCacheBudgetBytes = Number(options.externalCacheBudgetBytes ?? EXTERNAL_CACHE_BUDGET_BYTES);
+  const primaryHeadroomBytes = Number(options.primaryHeadroomBytes ?? PRIMARY_HEADROOM_BYTES);
+  const necoDriveOnlineWindowMs = Number(options.necoDriveOnlineWindowMs ?? NECO_DRIVE_ONLINE_WINDOW_MS);
+  const necoDriveMaxWaitMs = Number(options.necoDriveMaxWaitMs ?? NECO_DRIVE_MAX_WAIT_MS);
+  const necoDriveJobTimeoutMs = Number(options.necoDriveJobTimeoutMs ?? NECO_DRIVE_JOB_TIMEOUT_MS);
+  const maxFileBytes = Number(options.maxFileBytes ?? MAX_FILE_BYTES);
+  const maxAccountBlobBytes = Number(options.maxAccountBlobBytes ?? MAX_ACCOUNT_BLOB_BYTES);
 
   const vault = createVaultClient({
     vaultOrigin: vaultUrl,
@@ -858,6 +911,158 @@ export function createAiDeskServer(options = {}) {
 
   const sessionCache = createSessionCache(options.sessionCacheMax ?? SESSION_CACHE_MAX);
   const mcpKeyCache = createSessionCache(options.mcpKeyCacheMax ?? SESSION_CACHE_MAX);
+
+  // ---------------- neco-drive 按 accountId 隔离的连接态、长轮询与任务队列 ----------------
+  const necoDriveStates = new Map();
+  const cacheTouchTimestamps = new Map(); // `${accountId}:${fileId}` -> lastTouchMs
+
+  function getNecoDriveState(accountId) {
+    let state = necoDriveStates.get(accountId);
+    if (!state) {
+      state = {
+        lastSeenAtMs: 0,
+        nodeId: null,
+        diskFreeBytes: null,
+        pendingJobs: [],
+        waitingPoller: null,
+        activeJobs: new Map(),
+        inflightCacheFills: new Map(),
+      };
+      necoDriveStates.set(accountId, state);
+    }
+    return state;
+  }
+
+  function isNecoDriveOnline(accountId) {
+    const st = necoDriveStates.get(accountId);
+    return Boolean(st && st.lastSeenAtMs > 0 && (now() - st.lastSeenAtMs) <= necoDriveOnlineWindowMs);
+  }
+
+  function getNecoDriveStatus(accountId) {
+    const st = necoDriveStates.get(accountId);
+    if (!st || !st.lastSeenAtMs) {
+      return { online: false, lastSeenAt: null, diskFreeBytes: null };
+    }
+    return {
+      online: (now() - st.lastSeenAtMs) <= necoDriveOnlineWindowMs,
+      lastSeenAt: new Date(st.lastSeenAtMs).toISOString(),
+      diskFreeBytes: typeof st.diskFreeBytes === 'number' && Number.isFinite(st.diskFreeBytes)
+        ? st.diskFreeBytes
+        : null,
+    };
+  }
+
+  function requireNecoDriveOnline(accountId, message = '宿主机 neco-drive 离线，暂时无法执行此操作。') {
+    if (!isNecoDriveOnline(accountId)) {
+      throw new HttpError(503, 'neco-drive-offline', message, { error: 'neco-drive-offline' });
+    }
+  }
+
+  function requireInternalMcpTier(auth) {
+    if (auth?.keyTier !== 'internal') {
+      throw new HttpError(
+        403,
+        'forbidden-tier',
+        '仅限内部 MCP 密钥连接 neco-drive 桥接接口。',
+        { error: 'forbidden-tier' },
+      );
+    }
+  }
+
+  function settleWaitingPoller(state, jobPayload) {
+    const poller = state.waitingPoller;
+    if (!poller) return false;
+    state.waitingPoller = null;
+    poller.finish(jobPayload);
+    return true;
+  }
+
+  function dispatchNecoDriveJob(accountId, { type, wirePayload, serverMeta = {}, onTimeoutCleanup } = {}) {
+    const state = getNecoDriveState(accountId);
+    const jobId = `ndj_${randomBytes(12).toString('hex')}`;
+    const fullWire = { jobId, type, ...wirePayload };
+
+    let resolvePromise;
+    let rejectPromise;
+    const promise = new Promise((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+
+    const job = {
+      jobId,
+      accountId,
+      type,
+      wirePayload: fullWire,
+      ...serverMeta,
+      createdAtMs: now(),
+      settled: false,
+      timeoutTimer: null,
+      resolve(val) {
+        if (this.settled) return;
+        this.settled = true;
+        if (this.timeoutTimer) {
+          clearTimeout(this.timeoutTimer);
+          this.timeoutTimer = null;
+        }
+        state.activeJobs.delete(jobId);
+        resolvePromise(val);
+      },
+      reject(err) {
+        if (this.settled) return;
+        this.settled = true;
+        if (this.timeoutTimer) {
+          clearTimeout(this.timeoutTimer);
+          this.timeoutTimer = null;
+        }
+        state.activeJobs.delete(jobId);
+        rejectPromise(err);
+      },
+    };
+
+    job.timeoutTimer = setTimeout(() => {
+      if (job.settled) return;
+      const pIdx = state.pendingJobs.indexOf(job);
+      if (pIdx >= 0) state.pendingJobs.splice(pIdx, 1);
+      state.activeJobs.delete(jobId);
+      if (typeof onTimeoutCleanup === 'function') {
+        void Promise.resolve(onTimeoutCleanup()).catch(() => {});
+      }
+      job.reject(
+        new HttpError(504, 'neco-drive-timeout', `neco-drive 任务（${type}）执行超时。`, {
+          error: 'neco-drive-timeout',
+        }),
+      );
+    }, necoDriveJobTimeoutMs);
+    job.timeoutTimer.unref?.();
+
+    if (state.waitingPoller) {
+      state.activeJobs.set(jobId, job);
+      settleWaitingPoller(state, fullWire);
+    } else {
+      state.pendingJobs.push(job);
+    }
+
+    return { jobId, promise };
+  }
+
+  function closeAllNecoDriveStates() {
+    for (const state of necoDriveStates.values()) {
+      if (state.waitingPoller) {
+        settleWaitingPoller(state, null);
+      }
+      for (const job of state.pendingJobs.splice(0)) {
+        job.reject(new HttpError(503, 'server-closing', '服务正在关闭。'));
+      }
+      for (const job of [...state.activeJobs.values()]) {
+        job.reject(new HttpError(503, 'server-closing', '服务正在关闭。'));
+      }
+      state.activeJobs.clear();
+      state.inflightCacheFills.clear();
+    }
+    necoDriveStates.clear();
+    cacheTouchTimestamps.clear();
+  }
 
   function sessionCacheKey(sessionToken) {
     return createHash('sha256').update(sessionToken).digest('hex');
@@ -1041,6 +1246,7 @@ export function createAiDeskServer(options = {}) {
       account: { id: accountId, name: accountName || accountId },
       keyId: data.keyId ? String(data.keyId) : '',
       keyName: data.keyName ? String(data.keyName) : '',
+      keyTier: data.keyTier === 'internal' ? 'internal' : 'external',
       accessToken,
       dataKey: { keyId, key: keyBuf },
       expiresAt,
@@ -1140,6 +1346,325 @@ export function createAiDeskServer(options = {}) {
       if (err instanceof VaultHttpError && err.status === 404) return null;
       throw err;
     }
+  }
+
+  function makeEmptyCache() {
+    return {
+      state: 'none',
+      blobId: null,
+      cachedSha256: null,
+      cachedAt: null,
+      lastAccessedAt: null,
+    };
+  }
+
+  function computeExternalCacheUsageBytes(files) {
+    let total = 0;
+    for (const f of files) {
+      if (f.backend !== 'visuhive' && f.cache?.state === 'resident' && f.cache?.blobId) {
+        total += Number(f.size) || 0;
+      }
+    }
+    return total;
+  }
+
+  function isCacheResidentAndValid(file) {
+    return Boolean(
+      file
+      && file.backend !== 'visuhive'
+      && file.cache?.state === 'resident'
+      && typeof file.cache.blobId === 'string'
+      && file.cache.blobId
+      && file.cache.cachedSha256 === file.sha256,
+    );
+  }
+
+  /**
+   * 外部缓存池 LRU 淘汰：
+   * - 仅淘汰 backend !== 'visuhive' 且 cache.state === 'resident' 的缓存块；
+   * - 绝不触碰任何 backend === 'visuhive' 的主存 blobId 或任何 previewBlobId。
+   */
+  async function evictExternalCacheIfNeeded(
+    auth,
+    { neededBytes = 0, isCacheAdd = false, protectFileIds = new Set(), protectBlobIds = new Set() } = {},
+  ) {
+    const usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
+      usedBytes: 0,
+      limitBytes: maxAccountBlobBytes,
+      blobCount: 0,
+      maxFileBytes,
+    }));
+    const vaultLimit = usage.limitBytes > 0 ? usage.limitBytes : maxAccountBlobBytes;
+    const vaultSoftCap = Math.max(0, vaultLimit - primaryHeadroomBytes);
+
+    let evictedBlobIds = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const snap = await readFilesManifestSafe(auth);
+      const nextFiles = snap.files.map((f) => ({
+        ...f,
+        ...(f.cache ? { cache: { ...f.cache } } : {}),
+      }));
+
+      let totalCacheBytes = computeExternalCacheUsageBytes(nextFiles) + (isCacheAdd ? neededBytes : 0);
+      let projectedVaultUsed = (Number(usage.usedBytes) || 0) + neededBytes;
+
+      if (totalCacheBytes <= externalCacheBudgetBytes && projectedVaultUsed <= vaultSoftCap) {
+        return { evictedBlobIds: [] };
+      }
+
+      const candidates = nextFiles
+        .filter(
+          (f) =>
+            f.backend !== 'visuhive'
+            && f.cache?.state === 'resident'
+            && f.cache?.blobId
+            && !protectFileIds.has(f.id)
+            && !protectBlobIds.has(f.cache.blobId),
+        )
+        .sort((a, b) => {
+          const ta = Date.parse(a.cache?.lastAccessedAt || a.cache?.cachedAt || a.updatedAt || '') || 0;
+          const tb = Date.parse(b.cache?.lastAccessedAt || b.cache?.cachedAt || b.updatedAt || '') || 0;
+          if (ta !== tb) return ta - tb;
+          return a.id.localeCompare(b.id);
+        });
+
+      const pickedBlobIds = [];
+      for (const victim of candidates) {
+        if (totalCacheBytes <= externalCacheBudgetBytes && projectedVaultUsed <= vaultSoftCap) break;
+        const oldBlobId = victim.cache.blobId;
+        victim.cache = makeEmptyCache();
+        totalCacheBytes = Math.max(0, totalCacheBytes - (Number(victim.size) || 0));
+        projectedVaultUsed = Math.max(0, projectedVaultUsed - (Number(victim.size) || 0));
+        if (oldBlobId) pickedBlobIds.push(oldBlobId);
+      }
+
+      if (pickedBlobIds.length === 0) {
+        return { evictedBlobIds: [] };
+      }
+
+      const nextPayload = {
+        ...(isPlainObject(snap.manifest) ? snap.manifest : {}),
+        version: Math.max(2, Number(snap.manifest?.version) || 2),
+        updatedAt: new Date(now()).toISOString(),
+        files: nextFiles,
+      };
+      const sealed = vault.sealPayload(nextPayload, cryptCtx(auth, FILES_MANIFEST_KEY));
+      try {
+        await vault.put(auth.accessToken, FILES_MANIFEST_KEY, snap.version, sealed);
+        evictedBlobIds = pickedBlobIds;
+        break;
+      } catch (err) {
+        if (err instanceof VaultConflictError && attempt < 3) continue;
+        throw err;
+      }
+    }
+
+    for (const blobId of evictedBlobIds) {
+      await deleteBlobIgnore404(auth, blobId);
+    }
+    return { evictedBlobIds };
+  }
+
+  /** 异步最佳努力刷新外部缓存文件的 lastAccessedAt（60 秒防抖，不阻塞下载流）。 */
+  function touchExternalCacheAccessBestEffort(auth, fileId) {
+    const key = `${auth.account.id}:${fileId}`;
+    const nowMs = now();
+    const prev = cacheTouchTimestamps.get(key) || 0;
+    if (nowMs - prev < 60_000) return;
+    cacheTouchTimestamps.set(key, nowMs);
+    const nowIso = new Date(nowMs).toISOString();
+    void updateFilesManifestWithRetry(auth, (files) => {
+      const idx = files.findIndex((f) => f.id === fileId);
+      if (idx < 0) return { nextFiles: files };
+      const cur = files[idx];
+      if (!isCacheResidentAndValid(cur)) return { nextFiles: files };
+      const nextFiles = files.map((f) => ({ ...f }));
+      nextFiles[idx] = {
+        ...cur,
+        cache: { ...cur.cache, lastAccessedAt: nowIso },
+      };
+      return { nextFiles };
+    }, 2).catch(() => {});
+  }
+
+  /**
+   * 为 neco-linux 外部文件解析可读取的 Vault 加密块 ID：
+   * - 命中有效缓存直接返回（neco-drive 离线也可用）；
+   * - 未命中时若在线则单飞合并触发 push_to_vault 回填缓存并落盘 files.json。
+   */
+  async function ensureExternalFileCacheBlobId(auth, file) {
+    if (isCacheResidentAndValid(file)) {
+      touchExternalCacheAccessBestEffort(auth, file.id);
+      return file.cache.blobId;
+    }
+    if (file.size > maxFileBytes) {
+      throw new HttpError(
+        413,
+        'blob-too-large',
+        `该文件超过云端缓存单文件上限（${maxFileBytes} 字节），超大归档仅支持本机快路径直读。`,
+        { error: 'blob-too-large' },
+      );
+    }
+    requireNecoDriveOnline(
+      auth.account.id,
+      '该文件存储在 neco-linux 且当前未缓存，宿主机离线暂时无法拉取。',
+    );
+
+    const state = getNecoDriveState(auth.account.id);
+    const inflight = state.inflightCacheFills.get(file.id);
+    if (inflight) {
+      return inflight;
+    }
+
+    const fillPromise = (async () => {
+      await evictExternalCacheIfNeeded(auth, {
+        neededBytes: file.size,
+        isCacheAdd: true,
+        protectFileIds: new Set([file.id]),
+      });
+
+      const cacheBlobId = `blob_${randomBytes(16).toString('hex')}`;
+      const chunkCount = computeChunkCount(file.size);
+      const upload = await vault.initBlobUpload(auth.accessToken, {
+        blobId: cacheBlobId,
+        totalPlainBytes: file.size,
+        chunkCount,
+      });
+
+      try {
+        const { promise } = dispatchNecoDriveJob(auth.account.id, {
+          type: 'push_to_vault',
+          wirePayload: {
+            fileId: file.id,
+            sourceRef: file.sourceRef,
+            size: file.size,
+            sha256: file.sha256,
+            chunkCount,
+            chunkPlainBytes: CHUNK_PLAIN_BYTES,
+          },
+          serverMeta: {
+            fileId: file.id,
+            sourceRef: file.sourceRef,
+            size: file.size,
+            sha256: file.sha256,
+            chunkCount,
+            uploadId: upload.uploadId,
+            blobId: cacheBlobId,
+          },
+          onTimeoutCleanup: () => vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {}),
+        });
+        await promise;
+      } catch (err) {
+        await vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {});
+        throw err;
+      }
+
+      const nowIso = new Date(now()).toISOString();
+      let oldCacheBlobId = null;
+      await updateFilesManifestWithRetry(auth, (files) => {
+        const idx = files.findIndex((f) => f.id === file.id);
+        if (idx < 0) {
+          throw new HttpError(404, 'not-found', '找不到该文件。');
+        }
+        const cur = files[idx];
+        if (cur.cache?.blobId && cur.cache.blobId !== cacheBlobId) {
+          oldCacheBlobId = cur.cache.blobId;
+        }
+        const nextFiles = files.map((f) => ({ ...f }));
+        nextFiles[idx] = {
+          ...cur,
+          cache: {
+            state: 'resident',
+            blobId: cacheBlobId,
+            cachedSha256: cur.sha256,
+            cachedAt: nowIso,
+            lastAccessedAt: nowIso,
+          },
+        };
+        return { nextFiles };
+      });
+
+      if (oldCacheBlobId) {
+        await deleteBlobIgnore404(auth, oldCacheBlobId);
+      }
+      await evictExternalCacheIfNeeded(auth, {
+        protectFileIds: new Set([file.id]),
+        protectBlobIds: new Set([cacheBlobId]),
+      }).catch(() => {});
+
+      return cacheBlobId;
+    })().finally(() => {
+      state.inflightCacheFills.delete(file.id);
+    });
+
+    state.inflightCacheFills.set(file.id, fillPromise);
+    return fillPromise;
+  }
+
+  async function resolveReadableBlobId(auth, file, { usePreview = false } = {}) {
+    if (usePreview) {
+      if (!file.previewBlobId) {
+        throw new HttpError(404, 'no-preview', '该文件没有可用的在线预览件。');
+      }
+      return file.previewBlobId;
+    }
+    if (file.backend === 'visuhive') {
+      if (!file.blobId) {
+        throw new HttpError(404, 'not-found', '该文件缺少云端密文块。');
+      }
+      return file.blobId;
+    }
+    if (file.backend === 'neco-linux') {
+      return ensureExternalFileCacheBlobId(auth, file);
+    }
+    throw new HttpError(501, 'unsupported-backend', `暂不支持在线读取后端「${file.backend}」的文件。`, {
+      error: 'unsupported-backend',
+    });
+  }
+
+  /**
+   * 外部 MCP 密钥访问 access='secret' 云盘文件时的 5 分钟审批票据守卫；
+   * 内部 MCP 密钥（auth.keyTier === 'internal'）免票据直接放行。
+   */
+  async function ensureMcpSecretFileAccess(auth, file) {
+    if (file.access !== 'secret') return;
+    if (auth.keyTier === 'internal') return;
+
+    const keyId = typeof auth.keyId === 'string' ? auth.keyId.trim() : '';
+    if (!keyId) {
+      throw new HttpError(
+        403,
+        'secret-access-required',
+        '当前外部 MCP 密钥缺少独立密钥标识，无法访问保密文件。',
+        { error: 'secret-access-required', fileId: file.id },
+      );
+    }
+
+    const store = makeBffSecretAccessStore(auth);
+    const nowMs = now();
+    const { ledger } = await loadSecretAccessLedger(store, nowMs);
+    const active = findActiveSecretTicket(ledger, file.id, keyId, nowMs);
+    if (active) return;
+
+    const reqRes = await requestSecretRead(
+      store,
+      {
+        itemId: file.id,
+        itemTitle: file.title || file.fileName,
+        itemKind: 'file',
+        keyId,
+        keyName: auth.keyName || '',
+      },
+      { now },
+    );
+    if (reqRes?.activeTicket) return;
+
+    throw new HttpError(
+      403,
+      'secret-access-required',
+      `「${file.title || file.fileName}」是保密文件，已向 AI Desk 网页端发送 5 分钟临时只读授权申请，请主人批准后重试。`,
+      { error: 'secret-access-required', fileId: file.id, requestId: reqRes?.record?.id || null },
+    );
   }
 
   async function readMemoryManifestSafe(auth) {
@@ -2436,7 +2961,7 @@ export function createAiDeskServer(options = {}) {
   // ---------------- MCP 密钥鉴权二进制分块接口（/api/ai-desk/mcp-blobs/*） ----------------
 
   // 上传核心：MCP Bearer 与浏览器 Cookie+CSRF 两个入口共用，仅 `runWithAuth` 与是否允许预览分块不同。
-  async function uploadInitCore(req, res, runWithAuth, { allowPreview }) {
+  async function uploadInitCore(req, res, runWithAuth, { allowPreview, isMcp = false }) {
     const body = await readJsonBodyWithLimit(req, 256 * 1024);
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
@@ -2450,8 +2975,8 @@ export function createAiDeskServer(options = {}) {
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
       throw new HttpError(400, 'bad-size', 'size 必须是非负整数。');
     }
-    if (size > MAX_FILE_BYTES) {
-      throw new HttpError(413, 'blob-too-large', `文件大小超过上限 ${MAX_FILE_BYTES} 字节（512 MiB）。`);
+    if (size > maxFileBytes) {
+      throw new HttpError(413, 'blob-too-large', `文件大小超过上限 ${maxFileBytes} 字节（512 MiB）。`);
     }
 
     let previewSize = null;
@@ -2459,8 +2984,8 @@ export function createAiDeskServer(options = {}) {
       if (typeof body.previewSize !== 'number' || !Number.isSafeInteger(body.previewSize) || body.previewSize < 0) {
         throw new HttpError(400, 'bad-preview-size', 'previewSize 必须是非负整数。');
       }
-      if (body.previewSize > MAX_FILE_BYTES) {
-        throw new HttpError(413, 'blob-too-large', `预览文件大小超过上限 ${MAX_FILE_BYTES} 字节（512 MiB）。`);
+      if (body.previewSize > maxFileBytes) {
+        throw new HttpError(413, 'blob-too-large', `预览文件大小超过上限 ${maxFileBytes} 字节（512 MiB）。`);
       }
       previewSize = body.previewSize;
     }
@@ -2478,9 +3003,34 @@ export function createAiDeskServer(options = {}) {
         if (!existing) {
           throw new HttpError(404, 'not-found', `要替换的文件不存在：${replaceId}`);
         }
-        replaceBlobId = existing.blobId;
+        if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+          throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
+            error: 'secret-forbidden',
+          });
+        }
+        if (existing.protected === true) {
+          throw new HttpError(
+            403,
+            'file-protected',
+            '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+            { error: 'file-protected' },
+          );
+        }
+        if (existing.backend === 'neco-linux') {
+          requireNecoDriveOnline(
+            auth.account.id,
+            '该文件存储在 neco-linux，宿主机离线暂时无法覆盖替换。',
+          );
+        }
+        replaceBlobId = existing.backend === 'visuhive' ? (existing.blobId || undefined) : undefined;
         replacePreviewBlobId = existing.previewBlobId || undefined;
       }
+
+      // 主存写入前先按需淘汰外部缓存池，腾出主存余量
+      await evictExternalCacheIfNeeded(auth, {
+        neededBytes: size + (previewSize ?? 0),
+        isCacheAdd: false,
+      }).catch(() => {});
 
       const blobId = `blob_${randomBytes(16).toString('hex')}`;
       const chunkCount = computeChunkCount(size);
@@ -2525,12 +3075,12 @@ export function createAiDeskServer(options = {}) {
   }
 
   async function handleMcpUploadInit(req, res) {
-    return uploadInitCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true });
+    return uploadInitCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true, isMcp: true });
   }
 
   async function handleUploadInit(req, res) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
-    return uploadInitCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false });
+    return uploadInitCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false, isMcp: false });
   }
 
   async function uploadChunkCore(req, res, runWithAuth, rawUploadId, rawIndex, urlObj) {
@@ -2575,7 +3125,7 @@ export function createAiDeskServer(options = {}) {
     return uploadChunkCore(req, res, (fn) => withVaultAuth(sessionToken, fn), rawUploadId, rawIndex, urlObj);
   }
 
-  async function uploadCompleteCore(req, res, runWithAuth, { allowPreview }) {
+  async function uploadCompleteCore(req, res, runWithAuth, { allowPreview, isMcp = false }) {
     const body = await readJsonBodyWithLimit(req, 256 * 1024);
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
@@ -2588,7 +3138,7 @@ export function createAiDeskServer(options = {}) {
     if (!uploadId || !BLOB_ID_RE.test(blobId) || !fileName) {
       throw new HttpError(400, 'bad-args', '缺少必填字段 uploadId、blobId 或 fileName。');
     }
-    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || size > maxFileBytes) {
       throw new HttpError(400, 'bad-size', 'size 不合法。');
     }
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) {
@@ -2611,6 +3161,32 @@ export function createAiDeskServer(options = {}) {
       : null;
 
     const result = await runWithAuth(async (auth) => {
+      // 若指定 replaceId，在落盘提交前再次强校验 protected 与 secret 权限
+      let existingBefore = null;
+      if (replaceId) {
+        const preSnap = await readFilesManifestSafe(auth);
+        existingBefore = preSnap.files.find((f) => f.id === replaceId) || null;
+        if (existingBefore) {
+          if (isMcp && auth.keyTier !== 'internal' && existingBefore.access === 'secret') {
+            await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
+            if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
+            throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
+              error: 'secret-forbidden',
+            });
+          }
+          if (existingBefore.protected === true) {
+            await vault.abortBlobUpload(auth.accessToken, uploadId).catch(() => {});
+            if (previewUploadId) await vault.abortBlobUpload(auth.accessToken, previewUploadId).catch(() => {});
+            throw new HttpError(
+              403,
+              'file-protected',
+              '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+              { error: 'file-protected' },
+            );
+          }
+        }
+      }
+
       const mainDone = await vault.completeBlobUpload(auth.accessToken, uploadId);
       let usage = mainDone.usage;
       let resolvedPreviewSize = previewSize;
@@ -2624,37 +3200,222 @@ export function createAiDeskServer(options = {}) {
 
       const nowIso = new Date(now()).toISOString();
       const newId = replaceId || `file_${randomBytes(8).toString('hex')}`;
-      let orphanOldPreviewBlobId = null;
 
-      const updated = await updateFilesManifestWithRetry(auth, (files) => {
-        const nextFiles = files.map((f) => ({ ...f }));
-        const idx = nextFiles.findIndex((f) => f.id === newId);
-        const existing = idx >= 0 ? nextFiles[idx] : null;
-        if (existing?.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId) {
-          orphanOldPreviewBlobId = existing.previewBlobId;
+      // 若覆盖的是 neco-linux 后端文件：先确保 neco-drive 在线并拉取新块落盘
+      if (existingBefore && existingBefore.backend === 'neco-linux') {
+        if (!isNecoDriveOnline(auth.account.id)) {
+          await deleteBlobIgnore404(auth, blobId);
+          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
+          throw new HttpError(
+            503,
+            'neco-drive-offline',
+            '该文件存储在 neco-linux，宿主机离线暂时无法覆盖替换。',
+            { error: 'neco-drive-offline' },
+          );
         }
-        const entry = {
-          id: newId,
-          blobId,
-          title,
-          fileName,
-          mimeType,
-          size,
-          sha256,
-          ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
-          ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
-          previewBlobId: previewBlobId || null,
-          ...(resolvedPreviewSize !== null ? { previewSize: resolvedPreviewSize } : {}),
-          createdAt: existing?.createdAt || nowIso,
-          updatedAt: nowIso,
-        };
-        if (idx >= 0) {
-          nextFiles[idx] = entry;
+
+        let newSourceRef;
+        try {
+          const { promise } = dispatchNecoDriveJob(auth.account.id, {
+            type: 'pull_from_vault',
+            wirePayload: {
+              fileId: existingBefore.id,
+              blobId,
+              size,
+              sha256,
+              chunkCount: computeChunkCount(size),
+              chunkPlainBytes: CHUNK_PLAIN_BYTES,
+            },
+            serverMeta: {
+              fileId: existingBefore.id,
+              blobId,
+              size,
+              sha256,
+              chunkCount: computeChunkCount(size),
+            },
+          });
+          const pullRes = await promise;
+          newSourceRef = pullRes.sourceRef;
+        } catch (err) {
+          await deleteBlobIgnore404(auth, blobId);
+          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
+          throw err;
+        }
+
+        const keepAsCache = size <= autoCacheMaxBytes;
+        const nextCache = keepAsCache
+          ? {
+              state: 'resident',
+              blobId,
+              cachedSha256: sha256,
+              cachedAt: nowIso,
+              lastAccessedAt: nowIso,
+            }
+          : makeEmptyCache();
+
+        let orphanOldCacheBlobId = null;
+        let orphanOldPreviewBlobId = null;
+        let oldSourceRefToGc = null;
+        let updated;
+        try {
+          updated = await updateFilesManifestWithRetry(auth, (files) => {
+            const nextFiles = files.map((f) => ({ ...f }));
+            const idx = nextFiles.findIndex((f) => f.id === newId);
+            const existing = idx >= 0 ? nextFiles[idx] : null;
+            if (!existing) {
+              throw new HttpError(404, 'not-found', `要替换的文件不存在：${newId}`);
+            }
+            if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+              throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
+                error: 'secret-forbidden',
+              });
+            }
+            if (existing.protected === true) {
+              throw new HttpError(
+                403,
+                'file-protected',
+                '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+                { error: 'file-protected' },
+              );
+            }
+            if (existing.cache?.blobId && existing.cache.blobId !== (keepAsCache ? blobId : null)) {
+              orphanOldCacheBlobId = existing.cache.blobId;
+            }
+            if (existing.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId) {
+              orphanOldPreviewBlobId = existing.previewBlobId;
+            }
+            const entry = {
+              id: newId,
+              backend: 'neco-linux',
+              sourceRef: newSourceRef,
+              blobId: null,
+              rev: (existing.rev || 1) + 1,
+              protected: Boolean(existing.protected),
+              access: existing.access || 'normal',
+              cache: nextCache,
+              title,
+              fileName,
+              mimeType,
+              size,
+              sha256,
+              ...(group !== undefined ? { group } : (existing.group ? { group: existing.group } : {})),
+              ...(summary !== undefined ? { summary } : (existing.summary ? { summary: existing.summary } : {})),
+              previewBlobId: previewBlobId || null,
+              ...(resolvedPreviewSize !== null ? { previewSize: resolvedPreviewSize } : {}),
+              createdAt: existing.createdAt || nowIso,
+              updatedAt: nowIso,
+            };
+            nextFiles[idx] = entry;
+            if (
+              existing.sourceRef
+              && existing.sourceRef !== newSourceRef
+              && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === existing.sourceRef)
+            ) {
+              oldSourceRefToGc = existing.sourceRef;
+            }
+            return { nextFiles, file: entry };
+          });
+        } catch (err) {
+          await deleteBlobIgnore404(auth, blobId);
+          if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
+          throw err;
+        }
+
+        if (!keepAsCache) {
+          const nextUsage = await deleteBlobIgnore404(auth, blobId);
+          if (nextUsage) usage = nextUsage;
         } else {
-          nextFiles.push(entry);
+          await evictExternalCacheIfNeeded(auth, {
+            protectFileIds: new Set([newId]),
+            protectBlobIds: new Set([blobId]),
+          }).catch(() => {});
         }
-        return { nextFiles, file: entry };
-      });
+        if (orphanOldCacheBlobId) {
+          const nextUsage = await deleteBlobIgnore404(auth, orphanOldCacheBlobId);
+          if (nextUsage) usage = nextUsage;
+        }
+        if (orphanOldPreviewBlobId) {
+          const nextUsage = await deleteBlobIgnore404(auth, orphanOldPreviewBlobId);
+          if (nextUsage) usage = nextUsage;
+        }
+        if (oldSourceRefToGc && isNecoDriveOnline(auth.account.id)) {
+          await dispatchNecoDriveJob(auth.account.id, {
+            type: 'gc_blobs',
+            wirePayload: { unreferencedSourceRefs: [oldSourceRefToGc] },
+          }).promise.catch(() => {});
+        }
+        usage = await vault.getBlobUsage(auth.accessToken).catch(() => usage || ({
+          usedBytes: 0,
+          limitBytes: maxAccountBlobBytes,
+          blobCount: 0,
+          maxFileBytes,
+        }));
+        return {
+          ok: true,
+          file: updated.file,
+          url: buildAiDeskFileUrl(updated.file.id, publicOrigin),
+          usage,
+        };
+      }
+
+      let orphanOldPreviewBlobId = null;
+      let updated;
+      try {
+        updated = await updateFilesManifestWithRetry(auth, (files) => {
+          const nextFiles = files.map((f) => ({ ...f }));
+          const idx = nextFiles.findIndex((f) => f.id === newId);
+          const existing = idx >= 0 ? nextFiles[idx] : null;
+          if (existing) {
+            if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
+              throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', {
+                error: 'secret-forbidden',
+              });
+            }
+            if (existing.protected === true) {
+              throw new HttpError(
+                403,
+                'file-protected',
+                '该文件已开启防修改保护（protected），禁止覆盖。请不带 replace_id 另存为新文件，或在 AI Desk 网页端手动解除保护。',
+                { error: 'file-protected' },
+              );
+            }
+          }
+          if (existing?.previewBlobId && !previewUploadId && existing.previewBlobId !== previewBlobId) {
+            orphanOldPreviewBlobId = existing.previewBlobId;
+          }
+          const entry = {
+            id: newId,
+            backend: 'visuhive',
+            sourceRef: null,
+            blobId,
+            rev: existing ? (existing.rev || 1) + 1 : 1,
+            protected: Boolean(existing?.protected),
+            access: existing?.access || 'normal',
+            cache: null,
+            title,
+            fileName,
+            mimeType,
+            size,
+            sha256,
+            ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
+            ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
+            previewBlobId: previewBlobId || null,
+            ...(resolvedPreviewSize !== null ? { previewSize: resolvedPreviewSize } : {}),
+            createdAt: existing?.createdAt || nowIso,
+            updatedAt: nowIso,
+          };
+          if (idx >= 0) {
+            nextFiles[idx] = entry;
+          } else {
+            nextFiles.push(entry);
+          }
+          return { nextFiles, file: entry };
+        });
+      } catch (err) {
+        await deleteBlobIgnore404(auth, blobId);
+        if (previewBlobId) await deleteBlobIgnore404(auth, previewBlobId);
+        throw err;
+      }
 
       if (orphanOldPreviewBlobId) {
         const nextUsage = await deleteBlobIgnore404(auth, orphanOldPreviewBlobId);
@@ -2664,9 +3425,9 @@ export function createAiDeskServer(options = {}) {
       if (!usage) {
         usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
           usedBytes: 0,
-          limitBytes: MAX_ACCOUNT_BLOB_BYTES,
+          limitBytes: maxAccountBlobBytes,
           blobCount: 0,
-          maxFileBytes: MAX_FILE_BYTES,
+          maxFileBytes,
         }));
       }
 
@@ -2682,12 +3443,12 @@ export function createAiDeskServer(options = {}) {
   }
 
   async function handleMcpUploadComplete(req, res) {
-    return uploadCompleteCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true });
+    return uploadCompleteCore(req, res, (fn) => withMcpVaultAuth(req, fn), { allowPreview: true, isMcp: true });
   }
 
   async function handleUploadComplete(req, res) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
-    return uploadCompleteCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false });
+    return uploadCompleteCore(req, res, (fn) => withVaultAuth(sessionToken, fn), { allowPreview: false, isMcp: false });
   }
 
   async function abortUploadCore(res, runWithAuth, rawUploadId) {
@@ -2720,6 +3481,7 @@ export function createAiDeskServer(options = {}) {
       if (!hit) {
         throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
       }
+      await ensureMcpSecretFileAccess(auth, hit);
       return hit;
     });
     sendJson(res, 200, { ok: true, file });
@@ -2750,10 +3512,8 @@ export function createAiDeskServer(options = {}) {
         if (!file) {
           throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
         }
-        const targetBlobId = usePreview ? file.previewBlobId : file.blobId;
-        if (!targetBlobId) {
-          throw new HttpError(404, 'not-found', '该文件没有对应的预览件。');
-        }
+        await ensureMcpSecretFileAccess(auth, file);
+        const targetBlobId = await resolveReadableBlobId(auth, file, { usePreview });
 
         const streamRes = await vault.fetchBlobStream(auth.accessToken, targetBlobId, {
           startChunk: index,
@@ -2877,6 +3637,477 @@ export function createAiDeskServer(options = {}) {
     res.end(buf);
   }
 
+  // ---------------- neco-drive 宿主机守护进程长轮询与桥接接口（/api/ai-desk/neco-drive/*） ----------------
+
+  async function handleNecoDrivePoll(req, res) {
+    const body = await readOptionalJsonBodyWithLimit(req, 64 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    let waitMs = necoDriveMaxWaitMs;
+    if (body.waitMs !== undefined && body.waitMs !== null) {
+      const n = Number(body.waitMs);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new HttpError(400, 'bad-wait-ms', 'waitMs 必须是非负数字。');
+      }
+      waitMs = Math.max(0, Math.min(necoDriveMaxWaitMs, Math.floor(n)));
+    }
+
+    const nodeId = typeof body.nodeId === 'string' && body.nodeId.trim()
+      ? body.nodeId.trim().slice(0, 128)
+      : null;
+    const diskFreeBytes = typeof body.diskFreeBytes === 'number' && Number.isFinite(body.diskFreeBytes) && body.diskFreeBytes >= 0
+      ? Math.floor(body.diskFreeBytes)
+      : null;
+
+    const auth = await withMcpVaultAuth(req, async (a) => {
+      requireInternalMcpTier(a);
+      return a;
+    });
+
+    const state = getNecoDriveState(auth.account.id);
+    state.lastSeenAtMs = now();
+    if (nodeId !== null) state.nodeId = nodeId;
+    if (diskFreeBytes !== null) state.diskFreeBytes = diskFreeBytes;
+
+    // 若队列已有待领任务，立即取出派发
+    while (state.pendingJobs.length > 0) {
+      const nextJob = state.pendingJobs.shift();
+      if (!nextJob || nextJob.settled) continue;
+      state.activeJobs.set(nextJob.jobId, nextJob);
+      return sendJson(res, 200, { ok: true, job: nextJob.wirePayload });
+    }
+
+    if (waitMs <= 0) {
+      return sendJson(res, 200, { ok: true, job: null });
+    }
+
+    // 同一账号仅保留最新的挂起轮询者
+    if (state.waitingPoller) {
+      settleWaitingPoller(state, null);
+    }
+
+    await new Promise((resolveWait) => {
+      let done = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        req.off('aborted', onDisconnect);
+        res.off('close', onDisconnect);
+        if (state.waitingPoller === poller) {
+          state.waitingPoller = null;
+        }
+      };
+      const finish = (jobPayload) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 200, { ok: true, job: jobPayload });
+        }
+        resolveWait();
+      };
+      const onDisconnect = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolveWait();
+      };
+      const timer = setTimeout(() => finish(null), waitMs);
+      timer.unref?.();
+      const poller = { finish };
+      state.waitingPoller = poller;
+      req.on('aborted', onDisconnect);
+      res.on('close', onDisconnect);
+    });
+  }
+
+  async function handleNecoDriveGetJobChunk(req, res, rawJobId, rawIndex) {
+    const jobId = decodeItemIdParam(rawJobId);
+    if (!/^\d+$/.test(rawIndex)) {
+      throw new HttpError(400, 'bad-chunk-index', '分块序号必须是非负整数。');
+    }
+    const index = Number(rawIndex);
+
+    const chunkAbort = new AbortController();
+    const abortOnClose = () => {
+      if (!res.writableEnded && !chunkAbort.signal.aborted) {
+        chunkAbort.abort(new Error('client-disconnected'));
+      }
+    };
+    res.on('close', abortOnClose);
+    res.on('error', abortOnClose);
+    req.on('aborted', abortOnClose);
+
+    try {
+      const plain = await withMcpVaultAuth(req, async (auth) => {
+        requireInternalMcpTier(auth);
+        const state = getNecoDriveState(auth.account.id);
+        state.lastSeenAtMs = now();
+        const job = state.activeJobs.get(jobId);
+        if (!job || job.accountId !== auth.account.id || job.type !== 'pull_from_vault') {
+          throw new HttpError(404, 'no-job', '找不到有效的 pull_from_vault 任务。');
+        }
+        if (index < 0 || index >= job.chunkCount) {
+          throw new HttpError(400, 'bad-chunk-index', '分块序号越界。');
+        }
+
+        const streamRes = await vault.fetchBlobStream(auth.accessToken, job.blobId, {
+          startChunk: index,
+          endChunk: index,
+          signal: chunkAbort.signal,
+        });
+        const frame = await readSingleChunkFrameFromStream(
+          streamRes.body,
+          CHUNK_PLAIN_BYTES + FRAME_OVERHEAD_BYTES,
+          chunkAbort.signal,
+        );
+        try {
+          return unsealBlobChunk(frame, {
+            dataKey: auth.dataKey.key,
+            keyId: auth.dataKey.keyId,
+            accountId: auth.account.id,
+            blobId: job.blobId,
+            chunkIndex: index,
+            isLast: index === job.chunkCount - 1,
+          });
+        } catch (err) {
+          if (err instanceof KeyMismatch) {
+            throw new VaultUnreadableError('该文件使用了不同的数据密钥，当前无法解密。', 'key-mismatch');
+          }
+          if (err instanceof Corrupt) {
+            throw new VaultUnreadableError('该文件分块密文校验失败或已损坏。', 'corrupt');
+          }
+          throw err;
+        }
+      });
+
+      if (chunkAbort.signal.aborted || res.destroyed) return;
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': plain.length,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(plain);
+    } catch (err) {
+      if (chunkAbort.signal.aborted || res.destroyed) return;
+      throw err;
+    } finally {
+      res.off('close', abortOnClose);
+      res.off('error', abortOnClose);
+      req.off('aborted', abortOnClose);
+    }
+  }
+
+  async function handleNecoDrivePutJobChunk(req, res, rawJobId, rawIndex, urlObj) {
+    const jobId = decodeItemIdParam(rawJobId);
+    if (!/^\d+$/.test(rawIndex)) {
+      throw new HttpError(400, 'bad-chunk-index', '分块序号必须是非负整数。');
+    }
+    const index = Number(rawIndex);
+    const rawIsLast = urlObj.searchParams.get('isLast');
+    if (rawIsLast !== '0' && rawIsLast !== '1') {
+      throw new HttpError(400, 'bad-is-last', 'isLast 查询参数必须为 0 或 1。');
+    }
+    const isLast = rawIsLast === '1';
+
+    const plainBuf = await readRawBodyWithLimit(req, CHUNK_PLAIN_BYTES);
+
+    await withMcpVaultAuth(req, async (auth) => {
+      requireInternalMcpTier(auth);
+      const state = getNecoDriveState(auth.account.id);
+      state.lastSeenAtMs = now();
+      const job = state.activeJobs.get(jobId);
+      if (!job || job.accountId !== auth.account.id || job.type !== 'push_to_vault') {
+        throw new HttpError(404, 'no-job', '找不到有效的 push_to_vault 任务。');
+      }
+      if (index < 0 || index >= job.chunkCount) {
+        throw new HttpError(400, 'bad-chunk-index', '分块序号越界。');
+      }
+      const expectedIsLast = index === job.chunkCount - 1;
+      if (isLast !== expectedIsLast) {
+        throw new HttpError(400, 'bad-is-last', 'isLast 参数与分块序号不匹配。');
+      }
+
+      const frameBuf = sealBlobChunk(plainBuf, {
+        dataKey: auth.dataKey.key,
+        keyId: auth.dataKey.keyId,
+        accountId: auth.account.id,
+        blobId: job.blobId,
+        chunkIndex: index,
+        isLast,
+      });
+      await vault.putBlobChunk(auth.accessToken, job.uploadId, index, frameBuf);
+    });
+
+    sendJson(res, 200, { ok: true, index });
+  }
+
+  async function handleNecoDriveCompleteJob(req, res, rawJobId) {
+    const jobId = decodeItemIdParam(rawJobId);
+    const body = await readJsonBodyWithLimit(req, 64 * 1024);
+    if (!isPlainObject(body) || typeof body.ok !== 'boolean') {
+      throw new HttpError(400, 'bad-json', '请求体必须是包含布尔值 ok 的 JSON 对象。');
+    }
+
+    await withMcpVaultAuth(req, async (auth) => {
+      requireInternalMcpTier(auth);
+      const state = getNecoDriveState(auth.account.id);
+      state.lastSeenAtMs = now();
+      const job = state.activeJobs.get(jobId);
+      if (!job || job.accountId !== auth.account.id) {
+        throw new HttpError(404, 'no-job', '找不到该进行中的 neco-drive 任务。');
+      }
+
+      if (body.ok !== true) {
+        if (job.type === 'push_to_vault' && job.uploadId) {
+          await vault.abortBlobUpload(auth.accessToken, job.uploadId).catch(() => {});
+        }
+        job.reject(
+          new HttpError(
+            502,
+            'neco-drive-job-failed',
+            String(body.error || 'neco-drive 任务执行失败。'),
+            { error: 'neco-drive-job-failed' },
+          ),
+        );
+        return;
+      }
+
+      if (job.type === 'pull_from_vault') {
+        const reportedSha = typeof body.sha256 === 'string' ? body.sha256.trim().toLowerCase() : '';
+        const reportedRef = typeof body.sourceRef === 'string' ? body.sourceRef.trim() : '';
+        const expectedRef = `${job.sha256.slice(0, 2)}/${job.sha256}`;
+        if (reportedSha !== job.sha256 || reportedRef !== expectedRef) {
+          const mismatchErr = new HttpError(
+            400,
+            'bad-complete',
+            'pull_from_vault 回执中的 sha256 或 sourceRef 与期望不一致。',
+            { error: 'bad-complete' },
+          );
+          job.reject(mismatchErr);
+          throw mismatchErr;
+        }
+        job.resolve({
+          sourceRef: reportedRef,
+          sha256: reportedSha,
+          size: typeof body.size === 'number' ? body.size : job.size,
+        });
+        return;
+      }
+
+      if (job.type === 'push_to_vault') {
+        try {
+          const completeRes = await vault.completeBlobUpload(auth.accessToken, job.uploadId);
+          job.resolve({
+            blobId: job.blobId,
+            blob: completeRes.blob,
+            usage: completeRes.usage,
+          });
+        } catch (err) {
+          job.reject(err);
+          throw err;
+        }
+        return;
+      }
+
+      if (job.type === 'gc_blobs') {
+        job.resolve({ deleted: Number(body.deleted ?? 0) });
+        return;
+      }
+
+      job.resolve({ ok: true });
+    });
+
+    sendJson(res, 200, { ok: true });
+  }
+
+  async function handleNecoDriveImportRegister(req, res) {
+    const body = await readJsonBodyWithLimit(req, 256 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+    if (!fileName || fileName.length > 260) {
+      throw new HttpError(400, 'bad-file-name', 'fileName 必须是非空字符串。');
+    }
+    const title = typeof body.title === 'string' && body.title.trim()
+      ? body.title.trim().slice(0, 200)
+      : fileName;
+    const mimeType = validateUploadMimeType(body.mimeType, fileName);
+    const size = body.size;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+      throw new HttpError(400, 'bad-size', 'size 必须是非负整数。');
+    }
+    const sha256 = typeof body.sha256 === 'string' ? body.sha256.trim().toLowerCase() : '';
+    if (!FILE_SHA256_RE.test(sha256)) {
+      throw new HttpError(400, 'bad-sha256', 'sha256 必须是 64 位小写十六进制摘要。');
+    }
+    const expectedRef = `${sha256.slice(0, 2)}/${sha256}`;
+    const sourceRef = typeof body.sourceRef === 'string' ? body.sourceRef.trim() : '';
+    if (!NECO_DRIVE_SOURCE_REF_RE.test(sourceRef) || sourceRef !== expectedRef) {
+      throw new HttpError(400, 'bad-source-ref', 'sourceRef 必须为 <前2位hex>/<64位小写sha256> 且与 sha256 一致。');
+    }
+
+    let customId = null;
+    if (body.id !== undefined && body.id !== null && body.id !== '') {
+      if (typeof body.id !== 'string' || !CUSTOM_FILE_ID_RE.test(body.id.trim())) {
+        throw new HttpError(400, 'bad-id', '自定义 id 必须以 file_ 开头且仅含字母数字下划线短横线。');
+      }
+      customId = body.id.trim();
+    }
+
+    const group = typeof body.group === 'string' && body.group.trim()
+      ? body.group.trim().slice(0, 80)
+      : undefined;
+    const summary = typeof body.summary === 'string' && body.summary.trim()
+      ? body.summary.trim().slice(0, 1000)
+      : undefined;
+
+    if (body.protected !== undefined && typeof body.protected !== 'boolean') {
+      throw new HttpError(400, 'bad-protected', 'protected 必须是布尔值。');
+    }
+    const isProtected = body.protected === true;
+
+    let access = 'normal';
+    if (body.access !== undefined && body.access !== null && body.access !== '') {
+      if (!isFileAccess(body.access)) {
+        throw new HttpError(400, 'bad-access', 'access 仅支持 normal 或 secret。');
+      }
+      access = body.access;
+    }
+
+    let cacheUpload = null;
+    if (body.cacheUpload !== undefined && body.cacheUpload !== null) {
+      if (!isPlainObject(body.cacheUpload)) {
+        throw new HttpError(400, 'bad-cache-upload', 'cacheUpload 必须是对象。');
+      }
+      const uploadId = typeof body.cacheUpload.uploadId === 'string' ? body.cacheUpload.uploadId.trim() : '';
+      const blobId = typeof body.cacheUpload.blobId === 'string' ? body.cacheUpload.blobId.trim() : '';
+      if (!uploadId || !BLOB_ID_RE.test(blobId)) {
+        throw new HttpError(400, 'bad-cache-upload', 'cacheUpload 必须包含有效的 uploadId 与 blobId。');
+      }
+      cacheUpload = { uploadId, blobId };
+    }
+
+    const result = await withMcpVaultAuth(req, async (auth) => {
+      requireInternalMcpTier(auth);
+      const state = getNecoDriveState(auth.account.id);
+      state.lastSeenAtMs = now();
+
+      const nowIso = new Date(now()).toISOString();
+      let cache = makeEmptyCache();
+      if (cacheUpload) {
+        await evictExternalCacheIfNeeded(auth, {
+          neededBytes: size,
+          isCacheAdd: true,
+        }).catch(() => {});
+        await vault.completeBlobUpload(auth.accessToken, cacheUpload.uploadId);
+        cache = {
+          state: 'resident',
+          blobId: cacheUpload.blobId,
+          cachedSha256: sha256,
+          cachedAt: nowIso,
+          lastAccessedAt: nowIso,
+        };
+      }
+
+      let replacedOldCacheBlobId = null;
+      const updated = await updateFilesManifestWithRetry(auth, (files) => {
+        const nextFiles = files.map((f) => ({ ...f }));
+        let idx = nextFiles.findIndex(
+          (f) =>
+            f.backend === 'neco-linux'
+            && f.sha256 === sha256
+            && (f.group || '') === (group || '')
+            && f.title === title,
+        );
+        if (idx < 0 && customId) {
+          idx = nextFiles.findIndex((f) => f.id === customId && f.backend === 'neco-linux');
+        }
+
+        const deduplicated = idx >= 0;
+        const existing = deduplicated ? nextFiles[idx] : null;
+        if (existing?.cache?.blobId && cacheUpload && existing.cache.blobId !== cacheUpload.blobId) {
+          replacedOldCacheBlobId = existing.cache.blobId;
+        }
+        const effectiveCache = cacheUpload
+          ? cache
+          : (existing?.cache ? { ...existing.cache } : makeEmptyCache());
+
+        const entry = {
+          id: existing ? existing.id : (customId || `file_${randomBytes(8).toString('hex')}`),
+          backend: 'neco-linux',
+          sourceRef,
+          blobId: null,
+          rev: existing ? (existing.rev || 1) + 1 : 1,
+          protected: body.protected !== undefined ? isProtected : Boolean(existing?.protected),
+          access: body.access !== undefined ? access : (existing?.access || 'normal'),
+          cache: effectiveCache,
+          title,
+          fileName,
+          mimeType,
+          size,
+          sha256,
+          ...(group !== undefined ? { group } : (existing?.group ? { group: existing.group } : {})),
+          ...(summary !== undefined ? { summary } : (existing?.summary ? { summary: existing.summary } : {})),
+          previewBlobId: existing?.previewBlobId ?? null,
+          ...(existing?.previewSize !== undefined ? { previewSize: existing.previewSize } : {}),
+          createdAt: existing?.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
+
+        if (deduplicated) {
+          nextFiles[idx] = entry;
+        } else {
+          nextFiles.push(entry);
+        }
+        return { nextFiles, file: entry, deduplicated };
+      });
+
+      if (replacedOldCacheBlobId) {
+        await deleteBlobIgnore404(auth, replacedOldCacheBlobId);
+      }
+      if (cacheUpload) {
+        await evictExternalCacheIfNeeded(auth, {
+          protectFileIds: new Set([updated.file.id]),
+          protectBlobIds: new Set([cacheUpload.blobId]),
+        }).catch(() => {});
+      }
+
+      return {
+        ok: true,
+        file: updated.file,
+        deduplicated: updated.deduplicated,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleNecoDriveActiveRefs(req, res) {
+    const result = await withMcpVaultAuth(req, async (auth) => {
+      requireInternalMcpTier(auth);
+      const state = getNecoDriveState(auth.account.id);
+      state.lastSeenAtMs = now();
+      const snap = await readFilesManifestSafe(auth);
+      const refSet = new Set();
+      for (const f of snap.files) {
+        if (f.backend === 'neco-linux' && typeof f.sourceRef === 'string' && f.sourceRef) {
+          refSet.add(f.sourceRef);
+        }
+      }
+      return {
+        ok: true,
+        manifestVersion: snap.version,
+        sourceRefs: [...refSet],
+      };
+    });
+    sendJson(res, 200, result);
+  }
+
   // ---------------- 浏览器会话文件接口（/api/ai-desk/files*） ----------------
 
   async function handleListFiles(req, res) {
@@ -2886,15 +4117,18 @@ export function createAiDeskServer(options = {}) {
         readFilesManifestSafe(auth),
         vault.getBlobUsage(auth.accessToken).catch(() => ({
           usedBytes: 0,
-          limitBytes: MAX_ACCOUNT_BLOB_BYTES,
+          limitBytes: maxAccountBlobBytes,
           blobCount: 0,
-          maxFileBytes: MAX_FILE_BYTES,
+          maxFileBytes,
         })),
       ]);
+      const sorted = sortFilesByUpdatedDesc(snap.files);
       return {
         ok: true,
-        files: sortFilesByUpdatedDesc(snap.files),
+        files: sorted,
         usage,
+        necoDrive: getNecoDriveStatus(auth.account.id),
+        cacheUsageBytes: computeExternalCacheUsageBytes(sorted),
       };
     });
     sendJson(res, 200, result);
@@ -2911,8 +4145,10 @@ export function createAiDeskServer(options = {}) {
     const hasTitle = Object.prototype.hasOwnProperty.call(body, 'title');
     const hasGroup = Object.prototype.hasOwnProperty.call(body, 'group');
     const hasSummary = Object.prototype.hasOwnProperty.call(body, 'summary');
-    if (!hasTitle && !hasGroup && !hasSummary) {
-      throw new HttpError(400, 'bad-payload', '至少需要提供 title、group 或 summary 中的一项。');
+    const hasProtected = Object.prototype.hasOwnProperty.call(body, 'protected');
+    const hasAccess = Object.prototype.hasOwnProperty.call(body, 'access');
+    if (!hasTitle && !hasGroup && !hasSummary && !hasProtected && !hasAccess) {
+      throw new HttpError(400, 'bad-payload', '至少需要提供 title、group、summary、protected 或 access 中的一项。');
     }
 
     let nextTitle;
@@ -2936,6 +4172,20 @@ export function createAiDeskServer(options = {}) {
       }
       nextSummary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 1000) : '';
     }
+    let nextProtected;
+    if (hasProtected) {
+      if (typeof body.protected !== 'boolean') {
+        throw new HttpError(400, 'bad-protected', 'protected 必须是布尔值。');
+      }
+      nextProtected = body.protected;
+    }
+    let nextAccess;
+    if (hasAccess) {
+      if (!isFileAccess(body.access)) {
+        throw new HttpError(400, 'bad-access', 'access 仅支持 normal 或 secret。');
+      }
+      nextAccess = body.access;
+    }
 
     const result = await withVaultAuth(sessionToken, async (auth) => {
       const updated = await updateFilesManifestWithRetry(auth, (files) => {
@@ -2945,6 +4195,15 @@ export function createAiDeskServer(options = {}) {
         }
         const nextFiles = files.map((f) => ({ ...f }));
         const cur = { ...nextFiles[idx] };
+        const effectiveAccess = hasAccess ? nextAccess : (cur.access || 'normal');
+        if (isForbiddenSecretBackend(effectiveAccess, cur.backend)) {
+          throw new HttpError(
+            400,
+            'secret-backend-forbidden',
+            '保密文件（secret）禁止存储在 Google Drive。',
+            { error: 'secret-backend-forbidden' },
+          );
+        }
         if (hasTitle) cur.title = nextTitle;
         if (hasGroup) {
           if (nextGroup) cur.group = nextGroup;
@@ -2954,6 +4213,9 @@ export function createAiDeskServer(options = {}) {
           if (nextSummary) cur.summary = nextSummary;
           else delete cur.summary;
         }
+        if (hasProtected) cur.protected = nextProtected;
+        if (hasAccess) cur.access = nextAccess;
+        cur.rev = (cur.rev || 1) + 1;
         cur.updatedAt = new Date(now()).toISOString();
         nextFiles[idx] = cur;
         return { nextFiles, file: cur };
@@ -2969,33 +4231,361 @@ export function createAiDeskServer(options = {}) {
     const fileId = decodeItemIdParam(rawFileId);
 
     const result = await withVaultAuth(sessionToken, async (auth) => {
+      // 预检保护状态与 neco-drive 在线要求
+      const preSnap = await readFilesManifestSafe(auth);
+      const preTarget = preSnap.files.find((f) => f.id === fileId);
+      if (!preTarget) {
+        throw new HttpError(404, 'not-found', '找不到该文件。');
+      }
+      if (preTarget.protected === true) {
+        throw new HttpError(
+          403,
+          'file-protected',
+          '该文件已开启防修改保护（protected），请先解除保护后再删除。',
+          { error: 'file-protected' },
+        );
+      }
+      if (preTarget.backend === 'neco-linux' && preTarget.sourceRef) {
+        const stillReferenced = preSnap.files.some(
+          (f) => f.id !== fileId && f.backend === 'neco-linux' && f.sourceRef === preTarget.sourceRef,
+        );
+        if (!stillReferenced) {
+          requireNecoDriveOnline(
+            auth.account.id,
+            '该文件存储在 neco-linux，宿主机离线暂时无法安全删除回收本地块。',
+          );
+        }
+      }
+
       const updated = await updateFilesManifestWithRetry(auth, (files) => {
         const idx = files.findIndex((f) => f.id === fileId);
         if (idx < 0) {
           throw new HttpError(404, 'not-found', '找不到该文件。');
         }
         const removed = files[idx];
+        if (removed.protected === true) {
+          throw new HttpError(
+            403,
+            'file-protected',
+            '该文件已开启防修改保护（protected），请先解除保护后再删除。',
+            { error: 'file-protected' },
+          );
+        }
         const nextFiles = files.filter((f) => f.id !== fileId);
-        return { nextFiles, removed };
+        const shouldGcSourceRef = Boolean(
+          removed.backend === 'neco-linux'
+          && removed.sourceRef
+          && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === removed.sourceRef),
+        );
+        return { nextFiles, removed, shouldGcSourceRef };
       });
 
-      let usage = await deleteBlobIgnore404(auth, updated.removed.blobId);
-      if (updated.removed.previewBlobId && updated.removed.previewBlobId !== updated.removed.blobId) {
-        const nextUsage = await deleteBlobIgnore404(auth, updated.removed.previewBlobId);
+      const blobsToDelete = new Set();
+      if (updated.removed.blobId) blobsToDelete.add(updated.removed.blobId);
+      if (updated.removed.cache?.blobId) blobsToDelete.add(updated.removed.cache.blobId);
+      if (updated.removed.previewBlobId) blobsToDelete.add(updated.removed.previewBlobId);
+
+      let usage = null;
+      for (const bid of blobsToDelete) {
+        const nextUsage = await deleteBlobIgnore404(auth, bid);
         if (nextUsage) usage = nextUsage;
       }
+
+      if (updated.shouldGcSourceRef && isNecoDriveOnline(auth.account.id)) {
+        await dispatchNecoDriveJob(auth.account.id, {
+          type: 'gc_blobs',
+          wirePayload: { unreferencedSourceRefs: [updated.removed.sourceRef] },
+        }).promise.catch(() => {});
+      }
+
       if (!usage) {
         usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
           usedBytes: 0,
-          limitBytes: MAX_ACCOUNT_BLOB_BYTES,
+          limitBytes: maxAccountBlobBytes,
           blobCount: 0,
-          maxFileBytes: MAX_FILE_BYTES,
+          maxFileBytes,
         }));
       }
       return {
         ok: true,
         deleted: true,
         id: fileId,
+        usage,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  async function handleTransferFiles(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 64 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const rawIds = body.ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > MAX_TRANSFER_IDS) {
+      throw new HttpError(400, 'bad-ids', `ids 必须是包含 1..${MAX_TRANSFER_IDS} 个文件 id 的数组。`);
+    }
+    const ids = [];
+    const seenIds = new Set();
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'string' || !rawId.trim()) {
+        throw new HttpError(400, 'bad-ids', 'ids 数组中存在空或非字符串项。');
+      }
+      const clean = rawId.trim();
+      if (!seenIds.has(clean)) {
+        seenIds.add(clean);
+        ids.push(clean);
+      }
+    }
+
+    const targetBackend = typeof body.targetBackend === 'string' ? body.targetBackend.trim() : '';
+    if (targetBackend === 'google-drive') {
+      throw new HttpError(400, 'unsupported-backend', 'Google Drive 云盘即将支持，暂不可转移。', {
+        error: 'unsupported-backend',
+      });
+    }
+    if (targetBackend !== 'visuhive' && targetBackend !== 'neco-linux') {
+      throw new HttpError(400, 'bad-backend', '目标云盘仅支持 visuhive 或 neco-linux。', {
+        error: 'bad-backend',
+      });
+    }
+
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const transferred = [];
+      const skipped = [];
+
+      for (const fileId of ids) {
+        const snap = await readFilesManifestSafe(auth);
+        const file = snap.files.find((f) => f.id === fileId);
+        if (!file) {
+          throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
+        }
+        if (file.backend === targetBackend) {
+          skipped.push(fileId);
+          continue;
+        }
+        if (isForbiddenSecretBackend(file.access, targetBackend)) {
+          throw new HttpError(400, 'secret-backend-forbidden', '保密文件禁止转移至目标云盘。', {
+            error: 'secret-backend-forbidden',
+          });
+        }
+
+        if (file.backend === 'visuhive' && targetBackend === 'neco-linux') {
+          requireNecoDriveOnline(
+            auth.account.id,
+            '宿主机 neco-drive 离线，暂时无法转移到 neco-linux。',
+          );
+          if (!file.blobId || !FILE_SHA256_RE.test(file.sha256)) {
+            throw new HttpError(400, 'bad-file-state', `文件「${file.title}」缺少云端密文块或 SHA-256，无法转移。`);
+          }
+
+          const { promise } = dispatchNecoDriveJob(auth.account.id, {
+            type: 'pull_from_vault',
+            wirePayload: {
+              fileId: file.id,
+              blobId: file.blobId,
+              size: file.size,
+              sha256: file.sha256,
+              chunkCount: computeChunkCount(file.size),
+              chunkPlainBytes: CHUNK_PLAIN_BYTES,
+            },
+            serverMeta: {
+              fileId: file.id,
+              blobId: file.blobId,
+              size: file.size,
+              sha256: file.sha256,
+              chunkCount: computeChunkCount(file.size),
+            },
+          });
+          const pullRes = await promise;
+          const confirmedSourceRef = pullRes.sourceRef;
+          const oldBlobId = file.blobId;
+          const keepAsCache = file.size <= autoCacheMaxBytes;
+          const nowIso = new Date(now()).toISOString();
+          const nextCache = keepAsCache
+            ? {
+                state: 'resident',
+                blobId: oldBlobId,
+                cachedSha256: file.sha256,
+                cachedAt: nowIso,
+                lastAccessedAt: nowIso,
+              }
+            : makeEmptyCache();
+
+          const updated = await updateFilesManifestWithRetry(auth, (files) => {
+            const idx = files.findIndex((f) => f.id === fileId);
+            if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
+            const cur = files[idx];
+            if (cur.backend === 'neco-linux') {
+              return { nextFiles: files, file: cur, alreadyDone: true };
+            }
+            const nextFiles = files.map((f) => ({ ...f }));
+            const nextItem = {
+              ...cur,
+              backend: 'neco-linux',
+              sourceRef: confirmedSourceRef,
+              blobId: null,
+              cache: nextCache,
+              rev: (cur.rev || 1) + 1,
+              updatedAt: nowIso,
+            };
+            nextFiles[idx] = nextItem;
+            return { nextFiles, file: nextItem, alreadyDone: false };
+          });
+
+          if (!updated.alreadyDone) {
+            if (keepAsCache) {
+              await evictExternalCacheIfNeeded(auth, {
+                protectFileIds: new Set([file.id]),
+                protectBlobIds: new Set([oldBlobId]),
+              }).catch(() => {});
+            } else {
+              await deleteBlobIgnore404(auth, oldBlobId);
+            }
+          }
+          transferred.push(updated.file);
+          continue;
+        }
+
+        if (file.backend === 'neco-linux' && targetBackend === 'visuhive') {
+          if (file.size > maxFileBytes) {
+            throw new HttpError(
+              413,
+              'blob-too-large',
+              `文件「${file.title}」大小超过 VisuHive 云端单文件上限（${maxFileBytes} 字节）。`,
+              { error: 'blob-too-large' },
+            );
+          }
+
+          const canZeroCopy = isCacheResidentAndValid(file);
+          let promotedBlobId = null;
+
+          if (canZeroCopy) {
+            promotedBlobId = file.cache.blobId;
+          } else {
+            requireNecoDriveOnline(
+              auth.account.id,
+              '该文件当前未缓存且宿主机 neco-drive 离线，无法转回 VisuHive 云端主存。',
+            );
+            await evictExternalCacheIfNeeded(auth, {
+              neededBytes: file.size,
+              isCacheAdd: false,
+            }).catch(() => {});
+
+            const curUsage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
+              usedBytes: 0,
+              limitBytes: maxAccountBlobBytes,
+              blobCount: 0,
+              maxFileBytes,
+            }));
+            const needEnc = computeTotalEncBytes(file.size);
+            const limit = curUsage.limitBytes > 0 ? curUsage.limitBytes : maxAccountBlobBytes;
+            if ((Number(curUsage.usedBytes) || 0) + needEnc > limit) {
+              throw new HttpError(507, 'quota-exceeded', 'VisuHive 云端主存配额不足，无法转回。', {
+                error: 'quota-exceeded',
+              });
+            }
+
+            const newBlobId = `blob_${randomBytes(16).toString('hex')}`;
+            const chunkCount = computeChunkCount(file.size);
+            const upload = await vault.initBlobUpload(auth.accessToken, {
+              blobId: newBlobId,
+              totalPlainBytes: file.size,
+              chunkCount,
+            });
+            try {
+              const { promise } = dispatchNecoDriveJob(auth.account.id, {
+                type: 'push_to_vault',
+                wirePayload: {
+                  fileId: file.id,
+                  sourceRef: file.sourceRef,
+                  size: file.size,
+                  sha256: file.sha256,
+                  chunkCount,
+                  chunkPlainBytes: CHUNK_PLAIN_BYTES,
+                },
+                serverMeta: {
+                  fileId: file.id,
+                  sourceRef: file.sourceRef,
+                  size: file.size,
+                  sha256: file.sha256,
+                  chunkCount,
+                  uploadId: upload.uploadId,
+                  blobId: newBlobId,
+                },
+                onTimeoutCleanup: () => vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {}),
+              });
+              await promise;
+              promotedBlobId = newBlobId;
+            } catch (err) {
+              await vault.abortBlobUpload(auth.accessToken, upload.uploadId).catch(() => {});
+              throw err;
+            }
+          }
+
+          const oldSourceRef = file.sourceRef;
+          const staleCacheBlobId = !canZeroCopy && file.cache?.blobId && file.cache.blobId !== promotedBlobId
+            ? file.cache.blobId
+            : null;
+          const nowIso = new Date(now()).toISOString();
+
+          const updated = await updateFilesManifestWithRetry(auth, (files) => {
+            const idx = files.findIndex((f) => f.id === fileId);
+            if (idx < 0) throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
+            const cur = files[idx];
+            if (cur.backend === 'visuhive') {
+              return { nextFiles: files, file: cur, shouldGcOldRef: false };
+            }
+            const nextFiles = files.map((f) => ({ ...f }));
+            const nextItem = {
+              ...cur,
+              backend: 'visuhive',
+              blobId: promotedBlobId,
+              sourceRef: null,
+              cache: null,
+              rev: (cur.rev || 1) + 1,
+              updatedAt: nowIso,
+            };
+            nextFiles[idx] = nextItem;
+            const shouldGcOldRef = Boolean(
+              oldSourceRef
+              && !nextFiles.some((f) => f.backend === 'neco-linux' && f.sourceRef === oldSourceRef),
+            );
+            return { nextFiles, file: nextItem, shouldGcOldRef };
+          });
+
+          if (staleCacheBlobId) {
+            await deleteBlobIgnore404(auth, staleCacheBlobId);
+          }
+          if (updated.shouldGcOldRef && isNecoDriveOnline(auth.account.id)) {
+            await dispatchNecoDriveJob(auth.account.id, {
+              type: 'gc_blobs',
+              wirePayload: { unreferencedSourceRefs: [oldSourceRef] },
+            }).promise.catch(() => {});
+          }
+
+          transferred.push(updated.file);
+          continue;
+        }
+
+        throw new HttpError(400, 'unsupported-backend', `暂不支持从 ${file.backend} 转移到 ${targetBackend}。`, {
+          error: 'unsupported-backend',
+        });
+      }
+
+      const usage = await vault.getBlobUsage(auth.accessToken).catch(() => ({
+        usedBytes: 0,
+        limitBytes: maxAccountBlobBytes,
+        blobCount: 0,
+        maxFileBytes,
+      }));
+      return {
+        ok: true,
+        transferred,
+        skipped,
         usage,
       };
     });
@@ -3031,10 +4621,7 @@ export function createAiDeskServer(options = {}) {
           throw new HttpError(404, 'not-found', '找不到该文件。');
         }
 
-        const targetBlobId = usePreview ? file.previewBlobId : file.blobId;
-        if (!targetBlobId) {
-          throw new HttpError(404, 'no-preview', '该文件没有可用的在线预览件。');
-        }
+        const targetBlobId = await resolveReadableBlobId(auth, file, { usePreview });
 
         // 严格 RFC token/token MIME 白名单清洗，非法值一律回退 application/octet-stream，防 Header 注入与 500
         const effectiveMime = usePreview
@@ -3512,8 +5099,61 @@ export function createAiDeskServer(options = {}) {
         return await handleMcpNotebookExport(req, res, mcpExportMatch[1]);
       }
 
+      // ---- neco-drive 宿主机守护进程接口 (/api/ai-desk/neco-drive/*) ----
+      if (pathname === '/api/ai-desk/neco-drive/poll') {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleNecoDrivePoll(req, res);
+      }
+
+      if (pathname === '/api/ai-desk/neco-drive/import-register') {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleNecoDriveImportRegister(req, res);
+      }
+
+      if (pathname === '/api/ai-desk/neco-drive/active-refs') {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        }
+        return await handleNecoDriveActiveRefs(req, res);
+      }
+
+      const necoJobChunkMatch = /^\/api\/ai-desk\/neco-drive\/jobs\/([^/]+)\/chunk\/([^/]+)$/.exec(pathname);
+      if (necoJobChunkMatch) {
+        if (req.method === 'GET') {
+          return await handleNecoDriveGetJobChunk(req, res, necoJobChunkMatch[1], necoJobChunkMatch[2]);
+        }
+        if (req.method === 'PUT') {
+          return await handleNecoDrivePutJobChunk(req, res, necoJobChunkMatch[1], necoJobChunkMatch[2], urlObj);
+        }
+        return sendJson(
+          res,
+          405,
+          { ok: false, code: 'method-not-allowed', message: '仅支持 GET 或 PUT。' },
+          { allow: 'GET, PUT' },
+        );
+      }
+
+      const necoJobCompleteMatch = /^\/api\/ai-desk\/neco-drive\/jobs\/([^/]+)\/complete$/.exec(pathname);
+      if (necoJobCompleteMatch) {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleNecoDriveCompleteJob(req, res, necoJobCompleteMatch[1]);
+      }
+
       // ---- 浏览器会话文件接口 (/api/ai-desk/files*) ----
-      // 分块上传路由必须位于 `/files/:fileId` 之前，避免被误匹配。
+      // 分块上传与云盘转移路由必须位于 `/files/:fileId` 之前，避免被误匹配。
+      if (pathname === '/api/ai-desk/files/transfer') {
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        }
+        return await handleTransferFiles(req, res);
+      }
+
       if (pathname === '/api/ai-desk/files/uploads/init') {
         if (req.method !== 'POST') {
           return sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
@@ -3696,6 +5336,7 @@ export function createAiDeskServer(options = {}) {
       });
     },
     async close() {
+      closeAllNecoDriveStates();
       assistantService.close();
       sessionCache.clear();
       mcpKeyCache.clear();

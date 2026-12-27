@@ -602,3 +602,110 @@ test('local-bridge 端到端集成：大文件（>4 MiB）分块上传/重试/�
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('local-bridge 本机 neco-drive 只读快路径：零网络分块直读、SHA-256 篡改硬拦与本地目录缺失自动回退远端分块下载', async () => {
+  const tmp = await makeTempDir('vh-neco-fastpath-');
+  const ws = path.join(tmp, 'workspace');
+  const driveRoot = path.join(tmp, 'neco-drive');
+  await fsp.mkdir(ws, { recursive: true });
+
+  const plain = Buffer.from('Hello from neco-linux local fast path!\n'.repeat(200));
+  const sha = createHash('sha256').update(plain).digest('hex');
+  const sourceRef = `${sha.slice(0, 2)}/${sha}`;
+  const blobPath = path.join(driveRoot, 'blobs', sourceRef);
+  await fsp.mkdir(path.dirname(blobPath), { recursive: true });
+  await fsp.writeFile(blobPath, plain);
+
+  const fakeMeta = {
+    ok: true,
+    file: {
+      id: 'file_neco_fast01',
+      backend: 'neco-linux',
+      sourceRef,
+      blobId: null,
+      title: '本机快路径文件',
+      fileName: 'fast.txt',
+      mimeType: 'text/plain',
+      size: plain.length,
+      sha256: sha,
+    },
+  };
+
+  try {
+    // 1. 命中本机 necoDriveRoot/blobs/<sourceRef>：仅发 1 次元数据请求，0 次 chunk 请求
+    const fetchedUrls = [];
+    const mockFetch = async (url) => {
+      const s = String(url);
+      fetchedUrls.push(s);
+      if (s.endsWith('/api/ai-desk/mcp-blobs/files/file_neco_fast01')) {
+        return new Response(JSON.stringify(fakeMeta), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (s.endsWith('/api/ai-desk/mcp-blobs/files/file_neco_fast01/chunk/0')) {
+        return new Response(plain, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: false, message: 'unexpected url' }), { status: 404 });
+    };
+
+    const bridge = createLocalBridge({
+      credentials: {
+        mcpKey: 'mcpk_fast_secret_123456',
+        mcpOrigin: 'https://mcp.example.test',
+        remoteMcpUrl: 'https://mcp.example.test/assistant',
+        aideskOrigin: 'https://desk.example.test',
+        workspaceRoot: fs.realpathSync(ws),
+      },
+      fetchImpl: mockFetch,
+      necoDriveRoot: driveRoot,
+    });
+
+    const okText = await bridge.handleFileDownload({ id: 'file_neco_fast01', dest_path: 'out/fast.txt' });
+    assert.match(okText, /本机 neco-drive 直读/);
+    assert.equal(fetchedUrls.length, 1, '快路径命中时不应发起任何 /chunk/ 网络请求');
+    assert.ok(fetchedUrls[0].endsWith('/api/ai-desk/mcp-blobs/files/file_neco_fast01'));
+    const written = await fsp.readFile(path.join(ws, 'out', 'fast.txt'));
+    assert.ok(written.equals(plain));
+
+    // 2. 本地文件内容被篡改（长度相同但字节改动）：SHA-256 校验拦截且不覆盖目标文件
+    const tampered = Buffer.from(plain);
+    tampered[0] ^= 0xff;
+    await fsp.writeFile(blobPath, tampered);
+
+    await assert.rejects(
+      () => bridge.handleFileDownload({ id: 'file_neco_fast01', dest_path: 'out/tampered.txt' }),
+      (err) => err instanceof ToolError && err.code === 'CHECKSUM_MISMATCH',
+    );
+    assert.equal(fs.existsSync(path.join(ws, 'out', 'tampered.txt')), false, '篡改文件不得落盘');
+
+    // 3. 本地 necoDriveRoot 目录不存在时：静默回退走远端 /chunk/0 分块下载
+    fetchedUrls.length = 0;
+    const remoteFallbackBridge = createLocalBridge({
+      credentials: {
+        mcpKey: 'mcpk_fast_secret_123456',
+        mcpOrigin: 'https://mcp.example.test',
+        remoteMcpUrl: 'https://mcp.example.test/assistant',
+        aideskOrigin: 'https://desk.example.test',
+        workspaceRoot: fs.realpathSync(ws),
+      },
+      fetchImpl: mockFetch,
+      necoDriveRoot: path.join(tmp, 'nonexistent-neco-drive'),
+    });
+
+    const fallbackText = await remoteFallbackBridge.handleFileDownload({
+      id: 'file_neco_fast01',
+      dest_path: 'out/fallback.txt',
+    });
+    assert.doesNotMatch(fallbackText, /本机 neco-drive 直读/);
+    assert.equal(fetchedUrls.length, 2);
+    assert.ok(fetchedUrls[1].endsWith('/api/ai-desk/mcp-blobs/files/file_neco_fast01/chunk/0'));
+    const fallbackBytes = await fsp.readFile(path.join(ws, 'out', 'fallback.txt'));
+    assert.ok(fallbackBytes.equals(plain));
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

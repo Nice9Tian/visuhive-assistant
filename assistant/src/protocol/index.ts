@@ -88,9 +88,32 @@ export interface DocPayload {
 
 export type NotebookItemPayload = TablePayload | DocPayload;
 
+export const FILE_BACKEND_VALUES = ['visuhive', 'neco-linux', 'google-drive'] as const;
+export type FileBackend = (typeof FILE_BACKEND_VALUES)[number];
+
+export const FILE_ACCESS_VALUES = ['normal', 'secret'] as const;
+export type FileAccess = (typeof FILE_ACCESS_VALUES)[number];
+
+export const NECO_DRIVE_SOURCE_REF_RE = /^[0-9a-f]{2}\/[0-9a-f]{64}$/;
+export const FILE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+export interface FileCacheInfo {
+  state: 'none' | 'resident';
+  blobId: string | null;
+  cachedSha256: string | null;
+  cachedAt: string | null;
+  lastAccessedAt: string | null;
+}
+
 export interface FileManifestItem {
   id: string;
-  blobId: string;
+  blobId: string | null;
+  backend?: FileBackend;
+  sourceRef?: string | null;
+  rev?: number;
+  protected?: boolean;
+  access?: FileAccess;
+  cache?: FileCacheInfo | null;
   title: string;
   fileName: string;
   mimeType: string;
@@ -104,10 +127,20 @@ export interface FileManifestItem {
   updatedAt: string;
 }
 
+export interface NormalizedFileManifestItem extends FileManifestItem {
+  backend: FileBackend;
+  sourceRef: string | null;
+  blobId: string | null;
+  rev: number;
+  protected: boolean;
+  access: FileAccess;
+  cache: FileCacheInfo | null;
+}
+
 export interface FilesManifest {
   version?: number;
   updatedAt?: string;
-  files: FileManifestItem[];
+  files: ReadonlyArray<FileManifestItem | Record<string, unknown>>;
 }
 
 export interface BlobUsageInfo {
@@ -1260,28 +1293,128 @@ export function normalizeMemoryItemPayload(
   };
 }
 
-/** 归一化文件清单 `files.json` 中的条目数组。 */
-export function getValidFileManifestItems(manifest: FilesManifest | null | undefined): FileManifestItem[] {
+export function isFileBackend(value: unknown): value is FileBackend {
+  return value === 'visuhive' || value === 'neco-linux' || value === 'google-drive';
+}
+
+export function isFileAccess(value: unknown): value is FileAccess {
+  return value === 'normal' || value === 'secret';
+}
+
+export function isValidNecoDriveSourceRef(value: unknown): value is string {
+  return typeof value === 'string' && NECO_DRIVE_SOURCE_REF_RE.test(value);
+}
+
+/** 禁止将 secret 保密文件存放至 google-drive。 */
+export function isForbiddenSecretBackend(access: FileAccess, backend: FileBackend): boolean {
+  return access === 'secret' && backend === 'google-drive';
+}
+
+function normalizeFileCache(raw: unknown): FileCacheInfo {
+  if (!isPlainObject(raw)) {
+    return {
+      state: 'none',
+      blobId: null,
+      cachedSha256: null,
+      cachedAt: null,
+      lastAccessedAt: null,
+    };
+  }
+  const blobId = typeof raw.blobId === 'string' && raw.blobId.trim() ? raw.blobId.trim() : null;
+  const state: 'none' | 'resident' = raw.state === 'resident' && blobId ? 'resident' : 'none';
+  const cachedSha256 =
+    state === 'resident' && typeof raw.cachedSha256 === 'string' && raw.cachedSha256.trim()
+      ? raw.cachedSha256.trim().toLowerCase()
+      : null;
+  const cachedAt =
+    state === 'resident' && typeof raw.cachedAt === 'string' && raw.cachedAt.trim()
+      ? raw.cachedAt.trim()
+      : null;
+  const lastAccessedAt =
+    state === 'resident' && typeof raw.lastAccessedAt === 'string' && raw.lastAccessedAt.trim()
+      ? raw.lastAccessedAt.trim()
+      : null;
+  return {
+    state,
+    blobId: state === 'resident' ? blobId : null,
+    cachedSha256,
+    cachedAt,
+    lastAccessedAt,
+  };
+}
+
+/** 归一化文件清单 `files.json` 中的条目数组（兼容 v1/v2 多云盘真相源、保护锁、保密分级与外部缓存信息）。 */
+export function getValidFileManifestItems(
+  manifest: FilesManifest | null | undefined,
+): NormalizedFileManifestItem[] {
   if (!manifest || !Array.isArray(manifest.files)) return [];
-  const out: FileManifestItem[] = [];
+  const out: NormalizedFileManifestItem[] = [];
   for (const raw of manifest.files) {
     if (!isPlainObject(raw)) continue;
     const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-    const blobId = typeof raw.blobId === 'string' ? raw.blobId.trim() : '';
     const fileName = typeof raw.fileName === 'string' ? raw.fileName.trim() : '';
-    if (!id || !blobId || !fileName) continue;
+    if (!id || !fileName) continue;
     const size = Number(raw.size);
     if (!Number.isFinite(size) || size < 0) continue;
-    const item: FileManifestItem = {
+
+    // 后端校验：缺省回退 'visuhive'；显式传入未知后端一律丢弃
+    let backend: FileBackend;
+    if (raw.backend === undefined || raw.backend === null || raw.backend === '') {
+      backend = 'visuhive';
+    } else if (isFileBackend(raw.backend)) {
+      backend = raw.backend;
+    } else {
+      continue;
+    }
+
+    const rawBlobId = typeof raw.blobId === 'string' && raw.blobId.trim() ? raw.blobId.trim() : null;
+    if (backend === 'visuhive' && !rawBlobId) continue;
+
+    const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : '';
+
+    let sourceRef: string | null = null;
+    if (backend === 'neco-linux') {
+      if (!isValidNecoDriveSourceRef(raw.sourceRef)) continue;
+      if (sha256 && FILE_SHA256_RE.test(sha256) && raw.sourceRef !== `${sha256.slice(0, 2)}/${sha256}`) {
+        continue;
+      }
+      sourceRef = raw.sourceRef;
+    } else if (backend === 'google-drive') {
+      sourceRef = typeof raw.sourceRef === 'string' && raw.sourceRef.trim() ? raw.sourceRef.trim() : null;
+    }
+
+    // 保密级别：缺省 'normal'；无法识别的值 Fail-Closed 按 'secret' 处理
+    let access: FileAccess;
+    if (raw.access === undefined || raw.access === null || raw.access === '' || raw.access === 'normal') {
+      access = 'normal';
+    } else {
+      access = 'secret';
+    }
+
+    // 硬拦截：禁止 secret 文件落在 google-drive
+    if (isForbiddenSecretBackend(access, backend)) continue;
+
+    const revRaw = Number(raw.rev);
+    const rev = Number.isSafeInteger(revRaw) && revRaw >= 1 ? revRaw : 1;
+    const isProtected = raw.protected === true;
+    const cache: FileCacheInfo | null = backend === 'visuhive' ? null : normalizeFileCache(raw.cache);
+
+    const item: NormalizedFileManifestItem = {
       id,
-      blobId,
+      backend,
+      sourceRef,
+      blobId: backend === 'visuhive' ? rawBlobId : null,
+      rev,
+      protected: isProtected,
+      access,
+      cache,
       title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : fileName,
       fileName,
       mimeType: typeof raw.mimeType === 'string' && raw.mimeType.trim()
         ? raw.mimeType.trim()
         : 'application/octet-stream',
       size,
-      sha256: typeof raw.sha256 === 'string' ? raw.sha256.trim() : '',
+      sha256,
       createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
     };

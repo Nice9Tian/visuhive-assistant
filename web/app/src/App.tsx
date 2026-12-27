@@ -32,6 +32,7 @@ import {
   patchFile,
   patchItemMeta,
   saveItem,
+  transferFiles,
   updateMemory,
 } from './api.ts';
 import { AssistantView } from './components/AssistantView.tsx';
@@ -46,6 +47,8 @@ import type {
   ActiveTab,
   AssistantSubView,
   BlobUsageInfo,
+  FileAccess,
+  FileBackend,
   FileManifestItem,
   ListSection,
   LoadedItem,
@@ -53,6 +56,7 @@ import type {
   MemoryDraft,
   MemoryItemPayload,
   MemoryManifestItem,
+  NecoDriveStatus,
   RestoreItemResponse,
   ViewMode,
 } from './types.ts';
@@ -155,6 +159,8 @@ export function App() {
 
   const [files, setFiles] = useState<FileManifestItem[]>([]);
   const [filesUsage, setFilesUsage] = useState<BlobUsageInfo | null>(null);
+  const [necoDrive, setNecoDrive] = useState<NecoDriveStatus | null>(null);
+  const [cacheUsageBytes, setCacheUsageBytes] = useState<number>(0);
   const [filesLoaded, setFilesLoaded] = useState(false);
   const [filesLoading, setFilesLoading] = useState(initialRouteRef.current.view === 'file');
   const [filesError, setFilesError] = useState<string | null>(null);
@@ -256,6 +262,8 @@ export function App() {
       if (seq !== filesLoadSeqRef.current) return;
       setFiles(res.files);
       setFilesUsage(res.usage);
+      setNecoDrive(res.necoDrive ?? null);
+      setCacheUsageBytes(typeof res.cacheUsageBytes === 'number' ? res.cacheUsageBytes : 0);
       setFilesLoaded(true);
       setFilesError(null);
     } catch (err) {
@@ -750,16 +758,20 @@ export function App() {
     viewMode,
   ]);
 
-  const handleRenameFile = useCallback(async (
+  const handlePatchFile = useCallback(async (
     id: string,
-    patch: { title: string; group: string; summary: string },
+    patch: { title?: string; group?: string; summary?: string; protected?: boolean; access?: FileAccess },
   ): Promise<boolean> => {
     setFileBusy(true);
     setFileActionError(null);
     try {
       const res = await patchFile(id, { ...patch, csrfToken });
       setFiles((prev) => prev.map((f) => (f.id === id ? res.file : f)));
-      flashStatus('已更新');
+      if (patch.protected === true) flashStatus('已开启防改保护');
+      else if (patch.protected === false) flashStatus('已解除防改保护');
+      else if (patch.access === 'secret') flashStatus('已设为保密文件');
+      else if (patch.access === 'normal') flashStatus('已取消保密');
+      else flashStatus('已更新');
       return true;
     } catch (err) {
       if (err instanceof NotLoggedInError) return false;
@@ -769,6 +781,37 @@ export function App() {
       setFileBusy(false);
     }
   }, [csrfToken, flashStatus]);
+
+  const handleTransferFiles = useCallback(async (
+    ids: string[],
+    targetBackend: FileBackend,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    setFileBusy(true);
+    setFileActionError(null);
+    try {
+      const res = await transferFiles(ids, targetBackend, { csrfToken });
+      const updatedMap = new Map(res.transferred.map((f) => [f.id, f]));
+      setFiles((prev) => prev.map((f) => updatedMap.get(f.id) ?? f));
+      if (res.usage) {
+        setFilesUsage(res.usage);
+      }
+      void loadFilesList({ silent: true });
+      const label = targetBackend === 'neco-linux' ? 'neco-linux' : 'VisuHive';
+      flashStatus(
+        res.transferred.length > 0
+          ? `已转移 ${res.transferred.length} 个文件至 ${label}`
+          : `所选文件已在 ${label}`,
+      );
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return { ok: false, error: '请先登录。' };
+      const msg = err instanceof ApiError ? err.message : '云盘转移失败，请重试。';
+      setFileActionError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setFileBusy(false);
+    }
+  }, [csrfToken, flashStatus, loadFilesList]);
 
   const handleDeleteFile = useCallback(async (id: string) => {
     setFileBusy(true);
@@ -1146,6 +1189,7 @@ export function App() {
         csrfToken={csrfToken}
         items={items}
         onOpenItem={handleOpenItem}
+        onOpenFileById={handleOpenFileById}
         onNotify={flashStatus}
       />
       <main className="app-main">
@@ -1174,8 +1218,13 @@ export function App() {
             itemDeleting={itemDeleting}
             csrfToken={csrfToken}
             onFileUploaded={handleFileUploaded}
+            onPatchFile={handlePatchFile}
+            onTransferFiles={handleTransferFiles}
             files={files}
             filesUsage={filesUsage}
+            necoDrive={necoDrive}
+            cacheUsageBytes={cacheUsageBytes}
+            fileBusy={fileBusy}
             selectedFileId={selectedFileId}
             filesLoading={filesLoading}
             filesError={filesError}
@@ -1224,6 +1273,8 @@ export function App() {
           <FileView
             file={selectedFile}
             requestedFileId={selectedFileId}
+            necoDrive={necoDrive}
+            csrfToken={csrfToken}
             loading={filesLoading}
             loadError={filesError}
             statusMessage={statusMessage}
@@ -1231,7 +1282,9 @@ export function App() {
             actionError={fileActionError}
             onBackToList={handleBackToFilesList}
             onRetryLoad={() => void loadFilesList()}
-            onRenameFile={handleRenameFile}
+            onPatchFile={handlePatchFile}
+            onTransferFiles={handleTransferFiles}
+            onFileUploaded={handleFileUploaded}
             onDeleteFile={handleDeleteFile}
           />
         ) : (

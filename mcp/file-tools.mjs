@@ -7,8 +7,16 @@ import { Conflict, Unreadable, VaultError } from './vault.mjs';
 
 export const FILES_MANIFEST_KEY = 'files.json';
 
+const VALID_BACKENDS = new Set(['visuhive', 'neco-linux', 'google-drive']);
+const NECO_DRIVE_SOURCE_REF_RE = /^[0-9a-f]{2}\/[0-9a-f]{64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
 const str = (v) => (v === null || v === undefined ? '' : String(v));
 const mdCell = (v) => str(v).replace(/\|/g, '\\|').replace(/\r\n/g, '\n').replace(/\n/g, ' ');
+
+function resolveKeyTier(ctx) {
+  return ctx?.auth?.keyTier === 'internal' ? 'internal' : 'external';
+}
 
 /** 生成文件在线直达深链：${base}/file/${encodeURIComponent(String(id))}。 */
 export function fileUrl(id, baseUrl) {
@@ -61,24 +69,106 @@ async function runWithVaultErrors(fn) {
   }
 }
 
+function normalizeFileCache(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      state: 'none',
+      blobId: null,
+      cachedSha256: null,
+      cachedAt: null,
+      lastAccessedAt: null,
+    };
+  }
+  const blobId = typeof raw.blobId === 'string' && raw.blobId.trim() ? raw.blobId.trim() : null;
+  const state = raw.state === 'resident' && blobId ? 'resident' : 'none';
+  return {
+    state,
+    blobId: state === 'resident' ? blobId : null,
+    cachedSha256: state === 'resident' && typeof raw.cachedSha256 === 'string' && raw.cachedSha256.trim()
+      ? raw.cachedSha256.trim().toLowerCase()
+      : null,
+    cachedAt: state === 'resident' && typeof raw.cachedAt === 'string' && raw.cachedAt.trim()
+      ? raw.cachedAt.trim()
+      : null,
+    lastAccessedAt: state === 'resident' && typeof raw.lastAccessedAt === 'string' && raw.lastAccessedAt.trim()
+      ? raw.lastAccessedAt.trim()
+      : null,
+  };
+}
+
 function normalizeFilesList(payload) {
   const list = Array.isArray(payload?.files) ? payload.files : [];
-  return list
-    .filter((f) => f && typeof f === 'object' && typeof f.id === 'string' && f.id.trim() && typeof f.blobId === 'string' && f.blobId.trim())
-    .map((f) => ({
-      id: f.id.trim(),
-      blobId: f.blobId.trim(),
-      title: typeof f.title === 'string' && f.title.trim() ? f.title.trim() : str(f.fileName || f.id),
-      fileName: str(f.fileName || f.title || f.id),
+  const out = [];
+  for (const f of list) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) continue;
+    const id = typeof f.id === 'string' ? f.id.trim() : '';
+    if (!id) continue;
+
+    let backend;
+    if (f.backend === undefined || f.backend === null || f.backend === '') {
+      backend = 'visuhive';
+    } else if (typeof f.backend === 'string' && VALID_BACKENDS.has(f.backend)) {
+      backend = f.backend;
+    } else {
+      continue;
+    }
+
+    const rawBlobId = typeof f.blobId === 'string' && f.blobId.trim() ? f.blobId.trim() : null;
+    if (backend === 'visuhive' && !rawBlobId) continue;
+
+    const sha256 = str(f.sha256).trim().toLowerCase();
+    let sourceRef = null;
+    if (backend === 'neco-linux') {
+      if (typeof f.sourceRef !== 'string' || !NECO_DRIVE_SOURCE_REF_RE.test(f.sourceRef)) continue;
+      if (sha256 && SHA256_RE.test(sha256) && f.sourceRef !== `${sha256.slice(0, 2)}/${sha256}`) continue;
+      sourceRef = f.sourceRef;
+    } else if (backend === 'google-drive') {
+      sourceRef = typeof f.sourceRef === 'string' && f.sourceRef.trim() ? f.sourceRef.trim() : null;
+    }
+
+    const access =
+      f.access === undefined || f.access === null || f.access === '' || f.access === 'normal'
+        ? 'normal'
+        : 'secret';
+    if (access === 'secret' && backend === 'google-drive') continue;
+
+    const revRaw = Number(f.rev);
+    const rev = Number.isSafeInteger(revRaw) && revRaw >= 1 ? revRaw : 1;
+    const isProtected = f.protected === true;
+    const cache = backend === 'visuhive' ? null : normalizeFileCache(f.cache);
+
+    out.push({
+      id,
+      backend,
+      sourceRef,
+      blobId: backend === 'visuhive' ? rawBlobId : null,
+      rev,
+      protected: isProtected,
+      access,
+      cache,
+      title: typeof f.title === 'string' && f.title.trim() ? f.title.trim() : str(f.fileName || id),
+      fileName: str(f.fileName || f.title || id),
       mimeType: str(f.mimeType || 'application/octet-stream'),
       size: Number.isFinite(Number(f.size)) ? Number(f.size) : 0,
-      sha256: str(f.sha256),
+      sha256,
       group: typeof f.group === 'string' && f.group.trim() ? f.group.trim() : '',
       summary: typeof f.summary === 'string' && f.summary.trim() ? f.summary.trim() : '',
       previewBlobId: typeof f.previewBlobId === 'string' && f.previewBlobId.trim() ? f.previewBlobId.trim() : null,
       createdAt: str(f.createdAt),
       updatedAt: str(f.updatedAt || f.createdAt),
-    }));
+    });
+  }
+  return out;
+}
+
+function formatBackendAndFlags(f) {
+  const parts = [f.backend];
+  if (f.backend === 'neco-linux') {
+    parts.push(f.cache?.state === 'resident' ? '已缓存' : '本地源');
+  }
+  if (f.protected) parts.push('🔒已保护');
+  if (f.access === 'secret') parts.push('[保密]');
+  return parts.join(' ');
 }
 
 function sortByUpdatedDesc(files) {
@@ -98,22 +188,43 @@ function formatUsageLine(usage) {
   return `存储空间：已用 ${formatBytes(used)} / ${formatBytes(limit)}（${pct}%，共 ${count} 个密文块文件）`;
 }
 
-function findFile(files, ref) {
+function findFileForDelete(files, ref, keyTier) {
   const want = String(ref ?? '').trim();
   if (!want) throw new ToolError('要给出文件 id（visuhive_file_list 返回的 id）或唯一标题。');
   let hit = files.find((f) => f.id === want);
-  if (!hit) {
-    const byTitle = files.filter((f) => f.title === want);
-    if (byTitle.length === 1) {
-      hit = byTitle[0];
-    } else if (byTitle.length > 1) {
-      throw new ToolError(`有 ${byTitle.length} 个文件都叫「${want}」，请改用 id：${byTitle.map((f) => f.id).join('、')}`);
+  if (hit) {
+    if (hit.access === 'secret' && keyTier !== 'internal') {
+      throw new ToolError('外部 MCP 密钥无权删除保密文件。', { code: 'SECRET_FORBIDDEN' });
+    }
+    return hit;
+  }
+
+  const byTitleAll = files.filter((f) => f.title === want);
+  if (keyTier !== 'internal') {
+    const byTitleNormal = byTitleAll.filter((f) => f.access !== 'secret');
+    const hasSecretMatch = byTitleAll.some((f) => f.access === 'secret');
+    if (byTitleNormal.length === 0 && hasSecretMatch) {
+      throw new ToolError('外部 MCP 密钥无权删除保密文件。', { code: 'SECRET_FORBIDDEN' });
+    }
+    if (byTitleNormal.length === 1) {
+      return byTitleNormal[0];
+    }
+    if (byTitleNormal.length > 1) {
+      throw new ToolError(
+        `有 ${byTitleNormal.length} 个文件都叫「${want}」，请改用 id：${byTitleNormal.map((f) => f.id).join('、')}`,
+      );
+    }
+  } else {
+    if (byTitleAll.length === 1) {
+      return byTitleAll[0];
+    }
+    if (byTitleAll.length > 1) {
+      throw new ToolError(
+        `有 ${byTitleAll.length} 个文件都叫「${want}」，请改用 id：${byTitleAll.map((f) => f.id).join('、')}`,
+      );
     }
   }
-  if (!hit) {
-    throw new ToolError(`没有这个文件：${want}。请先用 visuhive_file_list 查看现有文件。`);
-  }
-  return hit;
+  throw new ToolError(`没有这个文件：${want}。请先用 visuhive_file_list 查看现有文件。`);
 }
 
 export const visuhiveFileListTool = defineTool({
@@ -145,14 +256,18 @@ export const visuhiveFileListTool = defineTool({
         })),
       ]);
 
-      const allFiles = sortByUpdatedDesc(manifestSnap.exists ? normalizeFilesList(manifestSnap.payload) : []);
+      const keyTier = resolveKeyTier(ctx);
+      const rawFiles = sortByUpdatedDesc(manifestSnap.exists ? normalizeFilesList(manifestSnap.payload) : []);
+      const allFiles = keyTier === 'internal'
+        ? rawFiles
+        : rawFiles.filter((f) => f.access !== 'secret');
       const groupFilter = typeof args?.group === 'string' ? args.group.trim().toLowerCase() : '';
       const queryFilter = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : '';
 
       const filtered = allFiles.filter((f) => {
         if (groupFilter && f.group.toLowerCase() !== groupFilter) return false;
         if (queryFilter) {
-          const hay = [f.id, f.title, f.fileName, f.mimeType, f.group, f.summary].join(' ').toLowerCase();
+          const hay = [f.id, f.title, f.fileName, f.mimeType, f.group, f.summary, f.backend].join(' ').toLowerCase();
           if (!hay.includes(queryFilter)) return false;
         }
         return true;
@@ -169,12 +284,12 @@ export const visuhiveFileListTool = defineTool({
       const lines = [
         usageLine,
         '',
-        '| id | 标题 | 文件名 | 类型 | 大小 | 分组 | 摘要 | 链接 |',
-        '| --- | --- | --- | --- | --- | --- | --- | --- |',
+        '| id | 标题 | 文件名 | 类型 | 大小 | 存储与状态 | 分组 | 摘要 | 链接 |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ];
       for (const f of filtered) {
         lines.push(
-          `| ${mdCell(f.id)} | ${mdCell(f.title)} | ${mdCell(f.fileName)} | ${mdCell(f.mimeType)} | ${mdCell(formatBytes(f.size))} | ${mdCell(f.group || '-')} | ${mdCell(f.summary || '-')} | ${mdCell(fileUrl(f.id, ctx?.aideskPublicBase))} |`,
+          `| ${mdCell(f.id)} | ${mdCell(f.title)} | ${mdCell(f.fileName)} | ${mdCell(f.mimeType)} | ${mdCell(formatBytes(f.size))} | ${mdCell(formatBackendAndFlags(f))} | ${mdCell(f.group || '-')} | ${mdCell(f.summary || '-')} | ${mdCell(fileUrl(f.id, ctx?.aideskPublicBase))} |`,
         );
       }
       return lines.join('\n');
@@ -204,6 +319,7 @@ export const visuhiveFileDeleteTool = defineTool({
         throw new ToolError('要给出文件 id（visuhive_file_list 返回的 id）或唯一标题。');
       }
 
+      const keyTier = resolveKeyTier(ctx);
       let removed = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         const snap = await vault.read(FILES_MANIFEST_KEY);
@@ -211,7 +327,13 @@ export const visuhiveFileDeleteTool = defineTool({
           ? structuredClone(snap.payload)
           : { version: 1, files: [] };
         const files = normalizeFilesList(rawPayload);
-        const target = findFile(files, ref);
+        const target = findFileForDelete(files, ref, keyTier);
+        if (target.protected === true) {
+          throw new ToolError(
+            '该文件已开启防修改保护（protected），禁止删除。请先在 AI Desk 网页端手动解除保护。',
+            { code: 'FILE_PROTECTED' },
+          );
+        }
         const nextFiles = (Array.isArray(rawPayload.files) ? rawPayload.files : [])
           .filter((f) => !(f && typeof f === 'object' && String(f.id ?? '').trim() === target.id));
         const updatedManifest = {
@@ -244,9 +366,12 @@ export const visuhiveFileDeleteTool = defineTool({
         }
       };
 
-      await deleteIgnore404(removed.blobId);
-      if (removed.previewBlobId && removed.previewBlobId !== removed.blobId) {
-        await deleteIgnore404(removed.previewBlobId);
+      const deletedBlobs = new Set();
+      for (const blobId of [removed.blobId, removed.cache?.blobId, removed.previewBlobId]) {
+        if (blobId && !deletedBlobs.has(blobId)) {
+          deletedBlobs.add(blobId);
+          await deleteIgnore404(blobId);
+        }
       }
       if (!latestUsage) {
         latestUsage = await vault.getBlobUsage().catch(() => null);

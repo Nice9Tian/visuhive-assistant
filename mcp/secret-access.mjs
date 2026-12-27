@@ -11,7 +11,7 @@ export const SECRET_HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 小时
 export const SECRET_ACCESS_MAX_RECORDS = 100;
 
 const VALID_STATUSES = new Set(['pending', 'approved', 'rejected', 'revoked']);
-const VALID_KINDS = new Set(['doc', 'sheet', 'plan']);
+const VALID_KINDS = new Set(['doc', 'sheet', 'plan', 'file']);
 const MAX_TITLE_LEN = 80;
 const MAX_KEY_NAME_LEN = 60;
 

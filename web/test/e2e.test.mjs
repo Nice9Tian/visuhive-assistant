@@ -2271,3 +2271,104 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
     await world.close();
   }
 });
+
+test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防改保护禁用删除与替换、多选云盘转移弹窗（Google Drive 禁用）与保密文件顶栏审批放行', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const secFile = world.vault.seedFile({
+    id: 'file_e2e_v2_01',
+    title: '成绩单扫描件',
+    fileName: 'transcript.pdf',
+    mimeType: 'application/pdf',
+    content: Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n'),
+    group: '証明書',
+    protected: true,
+    access: 'secret',
+  });
+  const necoFile = world.vault.seedFile({
+    id: 'file_e2e_v2_02',
+    backend: 'neco-linux',
+    title: '实验数据备份',
+    fileName: 'backup.zip',
+    mimeType: 'application/zip',
+    content: Buffer.from('PK\x05\x06neco-local-data'),
+    group: '归档',
+  });
+
+  // 触发外部 MCP 密钥访问保密文件，生成 pending 审批卡
+  const blockedRes = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${secFile.id}`, {
+    headers: { authorization: `Bearer ${world.mcpKey}` },
+  });
+  assert.equal(blockedRes.status, 403);
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world, {
+    authenticated: true,
+  });
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+
+    // 1. 顶栏 SecretAccessBar 自动展示保密云盘文件审批卡，并支持一键批准 5 分钟只读
+    const bar = page.getByTestId('secret-access-bar');
+    await bar.waitFor({ state: 'visible' });
+    assert.match(await bar.innerText(), /成绩单扫描件/);
+    await bar.getByRole('button', { name: '批准读取（5 分钟）' }).click();
+    await bar.getByTestId('secret-access-countdown').waitFor({ state: 'visible' });
+
+    // 批准后外部 MCP 密钥立即放行读取
+    const allowedRes = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${secFile.id}`, {
+      headers: { authorization: `Bearer ${world.mcpKey}` },
+    });
+    assert.equal(allowedRes.status, 200);
+
+    // 2. 切到「文件」页：核验 neco-linux 状态指示点、后端徽标、本地源、🔒已保护与保密徽标
+    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByTestId('neco-drive-status').waitFor({ state: 'visible' });
+    assert.match(await page.getByTestId('neco-drive-status').innerText(), /neco-linux 离线/);
+
+    const secCard = page.locator('.file-card', { hasText: '成绩单扫描件' });
+    await secCard.waitFor({ state: 'visible' });
+    assert.match(await secCard.innerText(), /VisuHive/);
+    assert.match(await secCard.innerText(), /🔒 已保护/);
+    assert.match(await secCard.innerText(), /保密/);
+
+    const necoCard = page.locator('.file-card', { hasText: '实验数据备份' });
+    await necoCard.waitFor({ state: 'visible' });
+    assert.match(await necoCard.innerText(), /neco-linux/);
+    assert.match(await necoCard.innerText(), /本地源/);
+
+    // 3. 多选批量云盘转移弹窗：确认 Google Drive 选项存在且禁用
+    await page.getByTestId('files-batch-transfer-toggle').click();
+    await page.getByTestId('files-batch-bar').waitFor({ state: 'visible' });
+    await secCard.click();
+    await page.getByTestId('files-batch-transfer-submit').click();
+    const gdriveRadio = page.locator('input[name="transfer-backend"][value="google-drive"]');
+    await gdriveRadio.waitFor({ state: 'visible' });
+    assert.equal(await gdriveRadio.isDisabled(), true);
+    await page.getByRole('button', { name: '取消' }).click();
+    await page.getByTestId('files-batch-transfer-toggle').click();
+
+    // 4. 点进受保护文件详情页：删除与替换新版本均禁用并提示，解除防改保护后恢复可用
+    await secCard.click();
+    await page.waitForURL((u) => u.pathname === `/ai-desk/file/${secFile.id}`);
+    await page.getByTestId('file-protected-hint').waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: '删除' }).isDisabled(), true);
+    assert.equal(await page.getByTestId('file-replace-btn').isDisabled(), true);
+
+    await page.getByTestId('file-protected-toggle').click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="file-replace-btn"]');
+      return Boolean(btn && !btn.hasAttribute('disabled'));
+    });
+    assert.equal(await page.getByRole('button', { name: '删除' }).isDisabled(), false);
+
+    // 验证点击 necoFile 不会报错
+    await page.goto(`${world.bffOrigin}/ai-desk/file/${necoFile.id}`, { waitUntil: 'networkidle' });
+    await page.getByTestId('file-controls-bar').waitFor({ state: 'visible' });
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

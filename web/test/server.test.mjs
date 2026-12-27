@@ -2150,3 +2150,542 @@ test('前端纯 TS 流式 Sha256Hasher 与 Node crypto 一致：0 字节、64 �
   done.digestHex();
   assert.throws(() => done.update(new Uint8Array(1)));
 });
+
+// ---------------- File Hub v2：保护锁、内外密钥保密分级、neco-drive 协议、云盘转移与缓存 LRU ----------------
+
+function createSimulatedNecoDrive(world, internalKey) {
+  const localBlobs = new Map(); // sourceRef -> Buffer
+  const completedJobs = [];
+  const authHeaders = {
+    authorization: `Bearer ${internalKey}`,
+    'content-type': 'application/json',
+    accept: 'application/json',
+  };
+
+  async function pollOnce({ waitMs = 200, diskFreeBytes = 500 * 1024 * 1024 * 1024 } = {}) {
+    const r = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/poll', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ nodeId: 'neco-linux-sim', diskFreeBytes, waitMs }),
+    });
+    assert.equal(r.status, 200, r.text);
+    return r.json.job;
+  }
+
+  async function executeJob(job) {
+    if (!job) return null;
+    if (job.type === 'pull_from_vault') {
+      const parts = [];
+      for (let i = 0; i < job.chunkCount; i++) {
+        const res = await fetch(
+          `${world.bffOrigin}/api/ai-desk/neco-drive/jobs/${encodeURIComponent(job.jobId)}/chunk/${i}`,
+          { headers: { authorization: `Bearer ${internalKey}` } },
+        );
+        assert.equal(res.status, 200);
+        parts.push(Buffer.from(await res.arrayBuffer()));
+      }
+      const full = Buffer.concat(parts);
+      const sha256 = createHash('sha256').update(full).digest('hex');
+      const sourceRef = `${sha256.slice(0, 2)}/${sha256}`;
+      localBlobs.set(sourceRef, full);
+      const done = await apiJson(
+        world.bffOrigin,
+        `/api/ai-desk/neco-drive/jobs/${encodeURIComponent(job.jobId)}/complete`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ ok: true, sourceRef, sha256, size: full.length }),
+        },
+      );
+      assert.equal(done.status, 200, done.text);
+      completedJobs.push(job);
+      return job;
+    }
+
+    if (job.type === 'push_to_vault') {
+      const buf = localBlobs.get(job.sourceRef);
+      assert.ok(buf, `本地 neco-drive 缺少块：${job.sourceRef}`);
+      const chunkPlain = job.chunkPlainBytes || CHUNK_PLAIN_BYTES;
+      for (let i = 0; i < job.chunkCount; i++) {
+        const start = i * chunkPlain;
+        const slice = buf.subarray(start, Math.min(buf.length, start + chunkPlain));
+        const isLast = i === job.chunkCount - 1 ? 1 : 0;
+        const put = await fetch(
+          `${world.bffOrigin}/api/ai-desk/neco-drive/jobs/${encodeURIComponent(job.jobId)}/chunk/${i}?isLast=${isLast}`,
+          {
+            method: 'PUT',
+            headers: {
+              authorization: `Bearer ${internalKey}`,
+              'content-type': 'application/octet-stream',
+            },
+            body: slice,
+          },
+        );
+        assert.equal(put.status, 200);
+      }
+      const done = await apiJson(
+        world.bffOrigin,
+        `/api/ai-desk/neco-drive/jobs/${encodeURIComponent(job.jobId)}/complete`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ ok: true, sha256: job.sha256, size: buf.length }),
+        },
+      );
+      assert.equal(done.status, 200, done.text);
+      completedJobs.push(job);
+      return job;
+    }
+
+    if (job.type === 'gc_blobs') {
+      let deleted = 0;
+      for (const ref of job.unreferencedSourceRefs || []) {
+        if (localBlobs.delete(ref)) deleted += 1;
+      }
+      const done = await apiJson(
+        world.bffOrigin,
+        `/api/ai-desk/neco-drive/jobs/${encodeURIComponent(job.jobId)}/complete`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ ok: true, deleted }),
+        },
+      );
+      assert.equal(done.status, 200, done.text);
+      completedJobs.push(job);
+      return job;
+    }
+
+    throw new Error(`Unexpected job type: ${job.type}`);
+  }
+
+  /** 在后台跑指定次数的 poll + execute，用于伴随网页端同步等待型请求（如 transfer / 回填）。 */
+  function pumpJobs(expectedCount) {
+    return (async () => {
+      for (let k = 0; k < expectedCount; k++) {
+        const job = await pollOnce({ waitMs: 5000 });
+        assert.ok(job, `第 ${k + 1}/${expectedCount} 次 pump 未收到任务`);
+        await executeJob(job);
+      }
+    })();
+  }
+
+  return { localBlobs, completedJobs, pollOnce, executeJob, pumpJobs };
+}
+
+test('File Hub v2：protected 防改锁拦截网页端与 MCP 删除/覆盖、仅网页 PATCH 可解锁，及内外密钥对 secret 文件的分级访问与 5 分钟审批票据', async () => {
+  let fakeNow = Date.parse('2026-12-27T10:00:00.000Z');
+  const world = await startAiDeskWorld({ now: () => fakeNow, seedDefault: false });
+  try {
+    const externalKey = world.mcpKey; // 默认 external
+    const internalKey = `mcpk_internal_${'z'.repeat(24)}`;
+    world.mcpSecrets.set(internalKey, {
+      keyId: 'login_mcp_internal',
+      keyName: 'Auto Assistant',
+      keyTier: 'internal',
+      account: world.account,
+      dataKey: world.dataKey,
+      revoked: false,
+    });
+
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const webJsonHeaders = browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true });
+
+    const originalBuf = Buffer.from('Secret protected PDF bytes');
+    const seeded = world.vault.seedFile({
+      id: 'file_prot_sec_01',
+      title: '学位认证原件',
+      fileName: 'degree.pdf',
+      mimeType: 'application/pdf',
+      content: originalBuf,
+      protected: true,
+      access: 'secret',
+      group: '証明書',
+    });
+
+    // 1. protected=true：网页端 DELETE、网页端 replaceId、MCP external/internal replaceId 一律 403 file-protected（外部对 secret 优先 403 secret-forbidden）
+    const webDelProt = await apiJson(world.bffOrigin, `/api/ai-desk/files/${seeded.id}`, {
+      method: 'DELETE',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf),
+    });
+    assert.equal(webDelProt.status, 403);
+    assert.equal(webDelProt.json.error, 'file-protected');
+
+    const webReplaceProt = await apiJson(world.bffOrigin, '/api/ai-desk/files/uploads/init', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ fileName: 'new.pdf', size: 10, replaceId: seeded.id }),
+    });
+    assert.equal(webReplaceProt.status, 403);
+    assert.equal(webReplaceProt.json.error, 'file-protected');
+
+    const extReplaceSec = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${externalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'new.pdf', size: 10, replaceId: seeded.id }),
+    });
+    assert.equal(extReplaceSec.status, 403);
+    assert.equal(extReplaceSec.json.error, 'secret-forbidden');
+
+    const intReplaceProt = await apiJson(world.bffOrigin, '/api/ai-desk/mcp-blobs/upload-init', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ fileName: 'new.pdf', size: 10, replaceId: seeded.id }),
+    });
+    assert.equal(intReplaceProt.status, 403);
+    assert.equal(intReplaceProt.json.error, 'file-protected');
+
+    // 2. external 密钥访问 secret 文件：metadata 与 chunk 均触发 403 secret-access-required 并写入 secret_access.json 待批卡片
+    const extMetaBlocked = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${seeded.id}`, {
+      headers: { authorization: `Bearer ${externalKey}` },
+    });
+    assert.equal(extMetaBlocked.status, 403);
+    assert.equal(extMetaBlocked.json.error, 'secret-access-required');
+
+    const extChunkBlocked = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${seeded.id}/chunk/0`, {
+      headers: { authorization: `Bearer ${externalKey}` },
+    });
+    assert.equal(extChunkBlocked.status, 403);
+    assert.equal(extChunkBlocked.json.error, 'secret-access-required');
+
+    // 网页端 SecretAccessBar 轮询接口可见该待审批卡片（展示文件名「学位认证原件」）
+    const saList = await apiJson(world.bffOrigin, '/api/ai-desk/secret-access', { headers: { cookie } });
+    assert.equal(saList.status, 200);
+    assert.equal(saList.json.pending.length, 1);
+    assert.equal(saList.json.pending[0].itemId, seeded.id);
+    assert.equal(saList.json.pending[0].itemTitle, '学位认证原件');
+    assert.equal(saList.json.pending[0].itemKind, 'file');
+
+    // internal 密钥免 5 分钟票据直接读取与下载 secret 文件
+    const intMetaOk = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${seeded.id}`, {
+      headers: { authorization: `Bearer ${internalKey}` },
+    });
+    assert.equal(intMetaOk.status, 200);
+    assert.equal(intMetaOk.json.file.access, 'secret');
+    const intChunkOk = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${seeded.id}/chunk/0`, {
+      headers: { authorization: `Bearer ${internalKey}` },
+    });
+    assert.equal(intChunkOk.status, 200);
+    assert.ok(Buffer.from(await intChunkOk.arrayBuffer()).equals(originalBuf));
+
+    // 网页端批准 5 分钟只读票据 -> external 密钥立即放行读取与下载
+    const approveRes = await apiJson(
+      world.bffOrigin,
+      `/api/ai-desk/secret-access/${encodeURIComponent(saList.json.pending[0].id)}/approve`,
+      { method: 'POST', headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf) },
+    );
+    assert.equal(approveRes.status, 200);
+
+    const extMetaAfter = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${seeded.id}`, {
+      headers: { authorization: `Bearer ${externalKey}` },
+    });
+    assert.equal(extMetaAfter.status, 200);
+    const extChunkAfter = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${seeded.id}/chunk/0`, {
+      headers: { authorization: `Bearer ${externalKey}` },
+    });
+    assert.equal(extChunkAfter.status, 200);
+    assert.ok(Buffer.from(await extChunkAfter.arrayBuffer()).equals(originalBuf));
+
+    // 超过 5 分钟后票据失效，再次拦截 403
+    fakeNow += 5 * 60 * 1000 + 1000;
+    const extChunkExpired = await apiJson(world.bffOrigin, `/api/ai-desk/mcp-blobs/files/${seeded.id}/chunk/0`, {
+      headers: { authorization: `Bearer ${externalKey}` },
+    });
+    assert.equal(extChunkExpired.status, 403);
+    assert.equal(extChunkExpired.json.error, 'secret-access-required');
+
+    // 3. 仅网页端 PATCH 可解除 protected 并允许后续删除；同时拦截 external 密钥连 neco-drive
+    const extPoll = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/poll', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${externalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ waitMs: 0 }),
+    });
+    assert.equal(extPoll.status, 403);
+    assert.equal(extPoll.json.error, 'forbidden-tier');
+
+    const unlockRes = await apiJson(world.bffOrigin, `/api/ai-desk/files/${seeded.id}`, {
+      method: 'PATCH',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ protected: false }),
+    });
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.json.file.protected, false);
+    assert.equal(unlockRes.json.file.rev, 2);
+
+    const webDelOk = await apiJson(world.bffOrigin, `/api/ai-desk/files/${seeded.id}`, {
+      method: 'DELETE',
+      headers: browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf),
+    });
+    assert.equal(webDelOk.status, 200);
+    assert.equal(world.vault.blobs.has(seeded.blobId), false);
+  } finally {
+    await world.close();
+  }
+});
+
+test('File Hub v2 全链路：模拟 neco-drive（转移零拷贝/释放主存/LRU 淘汰/离线缓存命中/在线按需回填/转正 GC/import-register 去重/active-refs）', async () => {
+  let fakeNow = Date.parse('2026-12-27T12:00:00.000Z');
+  // 缩小阈值以快速精确验证：<=2000B 自动留缓存，>2000B 立刻删云端块，外部缓存总预算 2500B
+  const world = await startAiDeskWorld({
+    now: () => fakeNow,
+    seedDefault: false,
+    bffOptions: {
+      autoCacheMaxBytes: 2000,
+      externalCacheBudgetBytes: 2500,
+      primaryHeadroomBytes: 0,
+      necoDriveOnlineWindowMs: 45_000,
+    },
+  });
+  try {
+    const internalKey = `mcpk_neco_drive_${'d'.repeat(24)}`;
+    world.mcpSecrets.set(internalKey, {
+      keyId: 'login_neco_drive',
+      keyName: 'neco-drive',
+      keyTier: 'internal',
+      account: world.account,
+      dataKey: world.dataKey,
+      revoked: false,
+    });
+
+    const cookie = `vh_session=${world.sessionToken}`;
+    const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+    const csrf = boot.json.csrfToken;
+    const webJsonHeaders = browserUploadHeaders(world.bffOrigin, world.sessionToken, csrf, { json: true });
+
+    const drive = createSimulatedNecoDrive(world, internalKey);
+
+    // 准备 4 个文件：主存保底文件（绝不可被 LRU 误删）、小文件 A（1500B，含 protected=true + access=secret）、小文件 B（1500B）、大文件 C（3000B > autoCacheMaxBytes）
+    const primaryBuf = Buffer.alloc(1800, 0x11);
+    const smallABuf = Buffer.alloc(1500, 0x22);
+    const smallBBuf = Buffer.alloc(1500, 0x33);
+    const bigCBuf = Buffer.alloc(3000, 0x44);
+
+    const fPrimary = world.vault.seedFile({
+      id: 'file_vh_primary',
+      title: '云端主存文件',
+      fileName: 'primary.bin',
+      mimeType: 'application/octet-stream',
+      content: primaryBuf,
+    });
+    const fSmallA = world.vault.seedFile({
+      id: 'file_small_a',
+      title: '受保护机密小文件 A',
+      fileName: 'small-a.pdf',
+      mimeType: 'application/pdf',
+      content: smallABuf,
+      protected: true,
+      access: 'secret',
+      group: '証明書',
+    });
+    const fSmallB = world.vault.seedFile({
+      id: 'file_small_b',
+      title: '普通小文件 B',
+      fileName: 'small-b.txt',
+      mimeType: 'text/plain',
+      content: smallBBuf,
+    });
+    const fBigC = world.vault.seedFile({
+      id: 'file_big_c',
+      title: '超大归档 C',
+      fileName: 'big-c.bin',
+      mimeType: 'application/octet-stream',
+      content: bigCBuf,
+    });
+
+    // 1. google-drive 转移被 400 unsupported-backend 拒绝
+    const badGdrive = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fSmallA.id], targetBackend: 'google-drive' }),
+    });
+    assert.equal(badGdrive.status, 400);
+    assert.equal(badGdrive.json.error, 'unsupported-backend');
+
+    // 2. neco-drive 尚未上线前转移回 503 neco-drive-offline
+    const offlineTransfer = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fSmallA.id], targetBackend: 'neco-linux' }),
+    });
+    assert.equal(offlineTransfer.status, 503);
+    assert.equal(offlineTransfer.json.error, 'neco-drive-offline');
+
+    // 3. neco-drive 上线（短轮询一次刷新心跳）
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null);
+    const listOnline = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: { cookie } });
+    assert.equal(listOnline.status, 200);
+    assert.equal(listOnline.json.necoDrive.online, true);
+
+    // 4. visuhive -> neco-linux：小文件 A（1500B <= 2000B，允许转移 protected=true 文件，零拷贝保留原 blobId 作为 cache）
+    const pump1 = drive.pumpJobs(1);
+    const trA = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fSmallA.id], targetBackend: 'neco-linux' }),
+    });
+    await pump1;
+    assert.equal(trA.status, 200, trA.text);
+    const movedA = trA.json.transferred[0];
+    assert.equal(movedA.id, fSmallA.id);
+    assert.equal(movedA.backend, 'neco-linux');
+    assert.equal(movedA.blobId, null);
+    assert.equal(movedA.protected, true, '转移后 protected 必须不变');
+    assert.equal(movedA.access, 'secret', '转移后 access 必须不变');
+    assert.equal(movedA.sha256, fSmallA.sha256);
+    assert.equal(movedA.cache.state, 'resident');
+    assert.equal(movedA.cache.blobId, fSmallA.blobId, '小文件应零拷贝将原 blobId 直接转为缓存');
+    assert.equal(world.vault.blobs.has(fSmallA.blobId), true);
+    assert.ok(drive.localBlobs.get(movedA.sourceRef).equals(smallABuf));
+
+    // 5. visuhive -> neco-linux：大文件 C（3000B > 2000B）不留缓存并立即删除云端主存 blob 释放配额
+    fakeNow += 5000;
+    const pump2 = drive.pumpJobs(1);
+    const trC = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fBigC.id], targetBackend: 'neco-linux' }),
+    });
+    await pump2;
+    assert.equal(trC.status, 200, trC.text);
+    const movedC = trC.json.transferred[0];
+    assert.equal(movedC.backend, 'neco-linux');
+    assert.equal(movedC.cache.state, 'none');
+    assert.equal(movedC.cache.blobId, null);
+    assert.equal(world.vault.blobs.has(fBigC.blobId), false, '超 32MiB 阈值文件转移后应立刻删除 Vault 原块释放配额');
+    assert.ok(drive.localBlobs.get(movedC.sourceRef).equals(bigCBuf));
+
+    // 6. visuhive -> neco-linux：小文件 B（1500B）触发外部缓存总预算 1500+1500=3000 > 2500 -> LRU 淘汰更旧的 A，绝不触碰主存 fPrimary！
+    fakeNow += 5000;
+    const pump3 = drive.pumpJobs(1);
+    const trB = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fSmallB.id], targetBackend: 'neco-linux' }),
+    });
+    await pump3;
+    assert.equal(trB.status, 200, trB.text);
+    assert.equal(world.vault.blobs.has(fSmallB.blobId), true, '新转入的 B 保留缓存');
+    assert.equal(world.vault.blobs.has(fSmallA.blobId), false, '更旧的外部缓存 A 应被 LRU 淘汰释放');
+    assert.equal(world.vault.blobs.has(fPrimary.blobId), true, 'VisuHive 主存文件绝不可被缓存 LRU 淘汰');
+
+    const manifestAfterLru = world.vault.readDecrypted('files.json').files;
+    assert.equal(manifestAfterLru.find((f) => f.id === fSmallA.id).cache.state, 'none');
+    assert.equal(manifestAfterLru.find((f) => f.id === fSmallB.id).cache.state, 'resident');
+
+    // 7. neco-drive 离线后：命中缓存的 B 依然可在网页端与 MCP 照常下载；未缓存的 A 返回 503 neco-drive-offline
+    fakeNow += 60_000; // 超过 45s 在线窗口 -> 离线
+    const listOffline = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: { cookie } });
+    assert.equal(listOffline.json.necoDrive.online, false);
+    assert.equal(listOffline.json.cacheUsageBytes, smallBBuf.length);
+
+    const webDlBOffline = await fetch(`${world.bffOrigin}/api/ai-desk/files/${fSmallB.id}/content`, {
+      headers: { cookie },
+    });
+    assert.equal(webDlBOffline.status, 200);
+    assert.ok(Buffer.from(await webDlBOffline.arrayBuffer()).equals(smallBBuf));
+
+    const mcpDlBOffline = await fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${fSmallB.id}/chunk/0`, {
+      headers: { authorization: `Bearer ${internalKey}` },
+    });
+    assert.equal(mcpDlBOffline.status, 200);
+    assert.ok(Buffer.from(await mcpDlBOffline.arrayBuffer()).equals(smallBBuf));
+
+    const webDlAOffline = await apiJson(world.bffOrigin, `/api/ai-desk/files/${fSmallA.id}/content`, {
+      headers: { cookie },
+    });
+    assert.equal(webDlAOffline.status, 503);
+    assert.equal(webDlAOffline.json.error, 'neco-drive-offline');
+
+    // 8. neco-drive 重新上线：并发下载未缓存的 A -> 单飞合并仅触发 1 次 push_to_vault 回填缓存并返回正确内容
+    assert.equal(await drive.pollOnce({ waitMs: 0 }), null);
+    const pumpBackfill = drive.pumpJobs(1);
+    const [dlA1, dlA2] = await Promise.all([
+      fetch(`${world.bffOrigin}/api/ai-desk/files/${fSmallA.id}/content`, { headers: { cookie } }),
+      fetch(`${world.bffOrigin}/api/ai-desk/files/${fSmallA.id}/content`, { headers: { cookie } }),
+    ]);
+    await pumpBackfill;
+    assert.equal(dlA1.status, 200);
+    assert.equal(dlA2.status, 200);
+    assert.ok(Buffer.from(await dlA1.arrayBuffer()).equals(smallABuf));
+    assert.ok(Buffer.from(await dlA2.arrayBuffer()).equals(smallABuf));
+
+    const aAfterFill = world.vault.readDecrypted('files.json').files.find((f) => f.id === fSmallA.id);
+    assert.equal(aAfterFill.cache.state, 'resident');
+    const cachedABlobId = aAfterFill.cache.blobId;
+    assert.ok(cachedABlobId);
+
+    // 9. neco-linux -> visuhive：已缓存的 A 零拷贝原地转正（blobId === cachedABlobId）+ 触发 gc_blobs 清理本地块
+    const pumpGcA = drive.pumpJobs(1); // 仅需 1 个 gc_blobs 任务（零 push_to_vault！）
+    const trABack = await apiJson(world.bffOrigin, '/api/ai-desk/files/transfer', {
+      method: 'POST',
+      headers: webJsonHeaders,
+      body: JSON.stringify({ ids: [fSmallA.id], targetBackend: 'visuhive' }),
+    });
+    await pumpGcA;
+    assert.equal(trABack.status, 200, trABack.text);
+    const promotedA = trABack.json.transferred[0];
+    assert.equal(promotedA.backend, 'visuhive');
+    assert.equal(promotedA.blobId, cachedABlobId, '已缓存文件应零拷贝原地转正');
+    assert.equal(promotedA.sourceRef, null);
+    assert.equal(promotedA.cache, null);
+    assert.equal(drive.localBlobs.has(movedA.sourceRef), false, '无其他引用时应触发 gc_blobs 回收本地块');
+
+    // 10. import-register 幂等去重 + active-refs 对账接口
+    const impBuf = Buffer.from('imported degree translation pdf');
+    const impSha = createHash('sha256').update(impBuf).digest('hex');
+    const impRef = `${impSha.slice(0, 2)}/${impSha}`;
+    drive.localBlobs.set(impRef, impBuf);
+
+    const imp1 = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'degree_ja.pdf',
+        title: '学位认证报告日语译文',
+        mimeType: 'application/pdf',
+        size: impBuf.length,
+        sha256: impSha,
+        sourceRef: impRef,
+        group: '出願共通・証明書',
+        protected: true,
+        access: 'secret',
+      }),
+    });
+    assert.equal(imp1.status, 200, imp1.text);
+    assert.equal(imp1.json.deduplicated, false);
+    assert.equal(imp1.json.file.backend, 'neco-linux');
+    assert.equal(imp1.json.file.protected, true);
+    assert.equal(imp1.json.file.access, 'secret');
+
+    const imp2 = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/import-register', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${internalKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'degree_ja.pdf',
+        title: '学位认证报告日语译文',
+        mimeType: 'application/pdf',
+        size: impBuf.length,
+        sha256: impSha,
+        sourceRef: impRef,
+        group: '出願共通・証明書',
+        summary: '第二次导入更新摘要',
+      }),
+    });
+    assert.equal(imp2.status, 200, imp2.text);
+    assert.equal(imp2.json.deduplicated, true);
+    assert.equal(imp2.json.file.id, imp1.json.file.id, '幂等去重应原地更新不重复建项');
+    assert.equal(imp2.json.file.summary, '第二次导入更新摘要');
+
+    const activeRefs = await apiJson(world.bffOrigin, '/api/ai-desk/neco-drive/active-refs', {
+      headers: { authorization: `Bearer ${internalKey}` },
+    });
+    assert.equal(activeRefs.status, 200);
+    assert.ok(activeRefs.json.sourceRefs.includes(impRef));
+    assert.ok(activeRefs.json.sourceRefs.includes(movedC.sourceRef));
+    assert.ok(!activeRefs.json.sourceRefs.includes(movedA.sourceRef), '已转回 visuhive 的 A 不再出现在 active-refs');
+  } finally {
+    await world.close();
+  }
+});

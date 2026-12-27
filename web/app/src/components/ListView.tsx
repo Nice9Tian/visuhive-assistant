@@ -4,14 +4,18 @@ import { formatFileSize, formatUpdatedAt, formatWriter } from '../api.ts';
 import type {
   AccountInfo,
   BlobUsageInfo,
+  FileAccess,
+  FileBackend,
   FileManifestItem,
   ListSection,
   ManifestItemSummary,
   MemoryManifestItem,
+  NecoDriveStatus,
 } from '../types.ts';
 import { useUploadQueue } from '../useUploadQueue.ts';
 import { DeleteItemModal } from './DeleteItemModal.tsx';
-import { getFileTypeBadge } from './FileView.tsx';
+import { getFileBackendLabel, getFileTypeBadge } from './FileView.tsx';
+import { TransferFilesModal } from './TransferFilesModal.tsx';
 
 interface ListViewProps {
   account: AccountInfo | null;
@@ -26,6 +30,9 @@ interface ListViewProps {
   itemDeleting: boolean;
   files: FileManifestItem[];
   filesUsage: BlobUsageInfo | null;
+  necoDrive: NecoDriveStatus | null;
+  cacheUsageBytes: number;
+  fileBusy: boolean;
   selectedFileId: string | null;
   filesLoading: boolean;
   filesError: string | null;
@@ -36,6 +43,11 @@ interface ListViewProps {
   statusMessage: string | null;
   csrfToken: string;
   onFileUploaded: (file: FileManifestItem, usage: BlobUsageInfo) => void;
+  onPatchFile: (
+    id: string,
+    patch: { title?: string; group?: string; summary?: string; protected?: boolean; access?: FileAccess },
+  ) => Promise<boolean>;
+  onTransferFiles: (ids: string[], targetBackend: FileBackend) => Promise<{ ok: true } | { ok: false; error: string }>;
   onSelectListSection: (section: ListSection) => void;
   onRefresh: () => void;
   onOpenItem: (item: ManifestItemSummary) => void;
@@ -73,6 +85,9 @@ export function ListView({
   itemDeleting,
   files,
   filesUsage,
+  necoDrive,
+  cacheUsageBytes,
+  fileBusy,
   selectedFileId,
   filesLoading,
   filesError,
@@ -83,6 +98,8 @@ export function ListView({
   statusMessage,
   csrfToken,
   onFileUploaded,
+  onPatchFile: _onPatchFile,
+  onTransferFiles,
   onSelectListSection,
   onRefresh,
   onOpenItem,
@@ -100,6 +117,10 @@ export function ListView({
   const [fileGroupFilter, setFileGroupFilter] = useState<string>(FILTER_ALL);
   const [uploadGroup, setUploadGroup] = useState('');
   const [fileDragActive, setFileDragActive] = useState(false);
+  const [fileSelectMode, setFileSelectMode] = useState(false);
+  const [selectedTransferIds, setSelectedTransferIds] = useState<string[]>([]);
+  const [batchTransferOpen, setBatchTransferOpen] = useState(false);
+  const [batchTransferError, setBatchTransferError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFileUploaded });
@@ -912,6 +933,21 @@ export function ListView({
                   style={{ width: `${Math.max(usedBytes > 0 ? 2 : 0, quotaPercent)}%` }}
                 />
               </div>
+              <div className="quota-card__sub" data-testid="neco-drive-status">
+                <span className={`drive-dot drive-dot--${necoDrive?.online ? 'online' : 'offline'}`}>
+                  neco-linux {necoDrive?.online ? '在线' : '离线'}
+                </span>
+                {necoDrive?.online && necoDrive.diskFreeBytes !== null && (
+                  <span className="quota-card__meta">
+                    本机余量 {formatFileSize(necoDrive.diskFreeBytes)}
+                  </span>
+                )}
+                {cacheUsageBytes > 0 && (
+                  <span className="quota-card__meta">
+                    外部缓存 {formatFileSize(cacheUsageBytes)}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="search-wrap">
@@ -964,6 +1000,21 @@ export function ListView({
               >
                 上传文件
               </button>
+              {files.length > 0 && (
+                <button
+                  type="button"
+                  className={`btn btn--secondary btn--compact${fileSelectMode ? ' is-active' : ''}`}
+                  data-testid="files-batch-transfer-toggle"
+                  onClick={() => {
+                    setFileSelectMode((prev) => {
+                      if (prev) setSelectedTransferIds([]);
+                      return !prev;
+                    });
+                  }}
+                >
+                  {fileSelectMode ? '退出多选' : '云盘转移'}
+                </button>
+              )}
               <input
                 ref={fileInputRef}
                 id="files-upload-input"
@@ -977,6 +1028,39 @@ export function ListView({
                 }}
               />
             </div>
+
+            {fileSelectMode && files.length > 0 && (
+              <div className="files-batch-bar" data-testid="files-batch-bar">
+                <div className="files-batch-bar__left">
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--xs"
+                    onClick={() => {
+                      const visibleIds = filteredFiles.map((f) => f.id);
+                      const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedTransferIds.includes(id));
+                      setSelectedTransferIds(allSelected ? [] : visibleIds);
+                    }}
+                  >
+                    {filteredFiles.length > 0 && filteredFiles.every((f) => selectedTransferIds.includes(f.id))
+                      ? '取消全选'
+                      : '全选当前'}
+                  </button>
+                  <span className="meta-text">已选 {selectedTransferIds.length} 项</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--compact"
+                  disabled={selectedTransferIds.length === 0 || fileBusy}
+                  data-testid="files-batch-transfer-submit"
+                  onClick={() => {
+                    setBatchTransferError(null);
+                    setBatchTransferOpen(true);
+                  }}
+                >
+                  转移所选（{selectedTransferIds.length}）
+                </button>
+              </div>
+            )}
 
             {uploadQueue.tasks.length > 0 && (
               <ul className="upload-queue" aria-label="上传队列" data-testid="files-upload-queue">
@@ -1103,41 +1187,105 @@ export function ListView({
                   const badge = getFileTypeBadge(file);
                   const timeStr = formatUpdatedAt(file.updatedAt || file.createdAt);
                   const isSelected = selectedFileId === file.id;
+                  const backend: FileBackend = file.backend || 'visuhive';
+                  const isNecoCached = backend === 'neco-linux' && file.cache?.state === 'resident';
+                  const isChecked = selectedTransferIds.includes(file.id);
+                  const toggleChecked = () => {
+                    setSelectedTransferIds((prev) =>
+                      prev.includes(file.id) ? prev.filter((id) => id !== file.id) : [...prev, file.id],
+                    );
+                  };
                   return (
-                    <button
-                      key={file.id}
-                      type="button"
-                      className={`item-card file-card${isSelected ? ' is-selected' : ''}`}
-                      onClick={() => onOpenFile(file)}
-                    >
-                      <div className="item-card__main">
-                        <div className="item-card__top">
-                          <span className={`kind-badge file-badge--${badge.tone}`}>
-                            {badge.label}
-                          </span>
-                          <span className="item-card__title">{file.title || file.fileName}</span>
+                    <div key={file.id} className={`file-card-wrap${fileSelectMode ? ' is-selectable' : ''}`}>
+                      {fileSelectMode && (
+                        <label className="file-select-check">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={toggleChecked}
+                            aria-label={`选择 ${file.title || file.fileName}`}
+                          />
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        className={`item-card file-card${isSelected ? ' is-selected' : ''}`}
+                        onClick={() => (fileSelectMode ? toggleChecked() : onOpenFile(file))}
+                      >
+                        <div className="item-card__main">
+                          <div className="item-card__top">
+                            <span className={`kind-badge file-badge--${badge.tone}`}>
+                              {badge.label}
+                            </span>
+                            <span className="item-card__title">{file.title || file.fileName}</span>
+                          </div>
+
+                          <div className="item-card__meta">
+                            <span className={`backend-badge backend-badge--${backend}`}>
+                              {getFileBackendLabel(backend)}
+                            </span>
+                            {backend === 'neco-linux' && (
+                              <span className={`cache-tag cache-tag--${isNecoCached ? 'resident' : 'local'}`}>
+                                {isNecoCached ? '已缓存' : '本地源'}
+                              </span>
+                            )}
+                            {file.protected && (
+                              <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
+                            )}
+                            {file.access === 'secret' && (
+                              <span className="access-tag access-tag--secret">保密</span>
+                            )}
+                            <span className="meta-text file-card__name">{file.fileName}</span>
+                            <span className="meta-chip">{formatFileSize(file.size)}</span>
+                            {file.group && <span className="meta-chip">{file.group}</span>}
+                            {file.previewBlobId && <span className="meta-chip meta-chip--accent">可预览</span>}
+                            {timeStr && <span className="meta-text">{timeStr}</span>}
+                          </div>
+
+                          {file.summary && (
+                            <p className="file-card__summary">{file.summary}</p>
+                          )}
                         </div>
 
-                        <div className="item-card__meta">
-                          <span className="meta-text file-card__name">{file.fileName}</span>
-                          <span className="meta-chip">{formatFileSize(file.size)}</span>
-                          {file.group && <span className="meta-chip">{file.group}</span>}
-                          {file.previewBlobId && <span className="meta-chip meta-chip--accent">可预览</span>}
-                          {timeStr && <span className="meta-text">{timeStr}</span>}
-                        </div>
-
-                        {file.summary && (
-                          <p className="file-card__summary">{file.summary}</p>
-                        )}
-                      </div>
-
-                      <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polyline points="9 18 15 12 9 6" />
-                      </svg>
-                    </button>
+                        <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polyline points="9 18 15 12 9 6" />
+                        </svg>
+                      </button>
+                    </div>
                   );
                 })}
               </div>
+            )}
+
+            {batchTransferOpen && selectedTransferIds.length > 0 && (
+              <TransferFilesModal
+                title={
+                  selectedTransferIds.length === 1
+                    ? (files.find((f) => f.id === selectedTransferIds[0])?.title || selectedTransferIds[0] || '')
+                    : `${selectedTransferIds.length} 个文件`
+                }
+                count={selectedTransferIds.length}
+                defaultBackend={
+                  files.find((f) => f.id === selectedTransferIds[0])?.backend === 'neco-linux'
+                    ? 'visuhive'
+                    : 'neco-linux'
+                }
+                necoDrive={necoDrive}
+                busy={fileBusy}
+                error={batchTransferError}
+                onCancel={() => setBatchTransferOpen(false)}
+                onConfirm={async (targetBackend) => {
+                  setBatchTransferError(null);
+                  const res = await onTransferFiles(selectedTransferIds, targetBackend);
+                  if (res.ok) {
+                    setBatchTransferOpen(false);
+                    setSelectedTransferIds([]);
+                    setFileSelectMode(false);
+                  } else {
+                    setBatchTransferError(res.error);
+                  }
+                }}
+              />
             )}
           </div>
         ) : (

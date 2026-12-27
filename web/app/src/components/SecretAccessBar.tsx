@@ -15,6 +15,7 @@ interface SecretAccessBarProps {
   csrfToken: string;
   items: ManifestItemSummary[];
   onOpenItem: (summary: ManifestItemSummary) => void;
+  onOpenFileById?: (fileId: string) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -30,6 +31,7 @@ export function SecretAccessBar({
   csrfToken,
   items,
   onOpenItem,
+  onOpenFileById,
   onNotify,
 }: SecretAccessBarProps) {
   const [pending, setPending] = useState<SecretAccessRecord[]>([]);
@@ -129,16 +131,21 @@ export function SecretAccessBar({
 
   const handleOpenTargetItem = useCallback(
     (rec: SecretAccessRecord) => {
+      if ((rec.itemKind === 'file' || rec.itemId.startsWith('file_')) && onOpenFileById) {
+        onOpenFileById(rec.itemId);
+        return;
+      }
       const existing = items.find((item) => item.id === rec.itemId);
       if (existing) {
         onOpenItem(existing);
         return;
       }
+      const fallbackKind = rec.itemKind === 'file' ? 'doc' : rec.itemKind;
       onOpenItem({
         id: rec.itemId,
         title: rec.itemTitle,
-        kind: rec.itemKind,
-        group: rec.itemKind === 'doc' ? 'doc' : 'sheet',
+        kind: fallbackKind,
+        group: fallbackKind === 'doc' ? 'doc' : 'sheet',
         groupTitle: '',
         access: 'secret',
         version: 0,
@@ -146,7 +153,7 @@ export function SecretAccessBar({
         writer: null,
       });
     },
-    [items, onOpenItem],
+    [items, onOpenFileById, onOpenItem],
   );
 
   const runAction = useCallback(
