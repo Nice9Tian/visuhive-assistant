@@ -1,10 +1,26 @@
-import { useState, type FormEvent } from 'react';
-import { buildFileContentUrl, formatFileSize, formatUpdatedAt } from '../api.ts';
-import type { FileManifestItem } from '../types.ts';
+import { useRef, useState, type FormEvent } from 'react';
+import {
+  ApiError,
+  NotLoggedInError,
+  buildFileContentUrl,
+  formatFileSize,
+  formatUpdatedAt,
+  uploadFileInChunks,
+} from '../api.ts';
+import type {
+  BlobUsageInfo,
+  FileAccess,
+  FileBackend,
+  FileManifestItem,
+  NecoDriveStatus,
+} from '../types.ts';
+import { TransferFilesModal } from './TransferFilesModal.tsx';
 
 interface FileViewProps {
   file: FileManifestItem | null;
   requestedFileId: string | null;
+  necoDrive: NecoDriveStatus | null;
+  csrfToken: string;
   loading: boolean;
   loadError: string | null;
   statusMessage: string | null;
@@ -12,8 +28,19 @@ interface FileViewProps {
   actionError: string | null;
   onBackToList: () => void;
   onRetryLoad: () => void;
-  onRenameFile: (id: string, patch: { title: string; group: string; summary: string }) => Promise<boolean>;
+  onPatchFile: (
+    id: string,
+    patch: { title?: string; group?: string; summary?: string; protected?: boolean; access?: FileAccess },
+  ) => Promise<boolean>;
+  onTransferFiles: (ids: string[], targetBackend: FileBackend) => Promise<{ ok: true } | { ok: false; error: string }>;
+  onFileUploaded: (file: FileManifestItem, usage: BlobUsageInfo) => void;
   onDeleteFile: (id: string) => Promise<void>;
+}
+
+export function getFileBackendLabel(backend?: FileBackend): string {
+  if (backend === 'neco-linux') return 'neco-linux';
+  if (backend === 'google-drive') return 'Google Drive';
+  return 'VisuHive';
 }
 
 const IMAGE_MIMES = new Set([
@@ -41,6 +68,8 @@ export function getFileTypeBadge(file: Pick<FileManifestItem, 'mimeType' | 'file
 export function FileView({
   file,
   requestedFileId,
+  necoDrive,
+  csrfToken,
   loading,
   loadError,
   statusMessage,
@@ -48,7 +77,9 @@ export function FileView({
   actionError,
   onBackToList,
   onRetryLoad,
-  onRenameFile,
+  onPatchFile,
+  onTransferFiles,
+  onFileUploaded,
   onDeleteFile,
 }: FileViewProps) {
   const [renameOpen, setRenameOpen] = useState(false);
@@ -57,6 +88,12 @@ export function FileView({
   const [summaryDraft, setSummaryDraft] = useState('');
   const [renameLocalError, setRenameLocalError] = useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [replacing, setReplacing] = useState(false);
+  const [replacePercent, setReplacePercent] = useState(0);
+  const [replaceError, setReplaceError] = useState<string | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!requestedFileId && !file) {
     return (
@@ -92,6 +129,12 @@ export function FileView({
     ? buildFileContentUrl(file.id, { disposition: 'inline', preview: usePreviewQuery })
     : '';
 
+  const isProtected = Boolean(file?.protected);
+  const isSecret = file?.access === 'secret';
+  const backend: FileBackend = file?.backend || 'visuhive';
+  const isNecoCached = backend === 'neco-linux' && file?.cache?.state === 'resident';
+  const effectiveBusy = busy || replacing;
+
   const openRenameDialog = () => {
     if (!file) return;
     setTitleDraft(file.title || file.fileName);
@@ -103,14 +146,14 @@ export function FileView({
 
   const handleRenameSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!file || busy) return;
+    if (!file || effectiveBusy) return;
     const trimmed = titleDraft.trim();
     if (!trimmed) {
       setRenameLocalError('标题不能为空。');
       return;
     }
     setRenameLocalError(null);
-    const ok = await onRenameFile(file.id, {
+    const ok = await onPatchFile(file.id, {
       title: trimmed,
       group: groupDraft.trim(),
       summary: summaryDraft.trim(),
@@ -121,9 +164,55 @@ export function FileView({
   };
 
   const handleConfirmDelete = async () => {
-    if (!file || busy) return;
+    if (!file || effectiveBusy || isProtected) return;
     await onDeleteFile(file.id);
     setDeleteOpen(false);
+  };
+
+  const handleToggleProtected = async () => {
+    if (!file || effectiveBusy) return;
+    await onPatchFile(file.id, { protected: !isProtected });
+  };
+
+  const handleToggleAccess = async () => {
+    if (!file || effectiveBusy) return;
+    const nextAccess: FileAccess = isSecret ? 'normal' : 'secret';
+    await onPatchFile(file.id, { access: nextAccess });
+  };
+
+  const handleConfirmTransfer = async (targetBackend: FileBackend) => {
+    if (!file || effectiveBusy) return;
+    setTransferError(null);
+    const res = await onTransferFiles([file.id], targetBackend);
+    if (res.ok) {
+      setTransferOpen(false);
+    } else {
+      setTransferError(res.error);
+    }
+  };
+
+  const handleReplacePicked = async (picked: File | undefined) => {
+    if (!file || !picked || effectiveBusy || isProtected) return;
+    setReplacing(true);
+    setReplacePercent(0);
+    setReplaceError(null);
+    try {
+      const res = await uploadFileInChunks({
+        file: picked,
+        csrfToken,
+        replaceId: file.id,
+        title: file.title,
+        ...(file.group ? { group: file.group } : {}),
+        ...(file.summary ? { summary: file.summary } : {}),
+        onProgress: (p) => setReplacePercent(p.percent),
+      });
+      onFileUploaded(res.file, res.usage);
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setReplaceError(err instanceof ApiError ? err.message : '替换新版本失败，请重试。');
+    } finally {
+      setReplacing(false);
+    }
   };
 
   return (
@@ -160,7 +249,7 @@ export function FileView({
                 type="button"
                 className="btn btn--secondary btn--compact"
                 onClick={openRenameDialog}
-                disabled={busy}
+                disabled={effectiveBusy}
               >
                 重命名
               </button>
@@ -168,7 +257,8 @@ export function FileView({
                 type="button"
                 className="btn btn--danger-outline btn--compact"
                 onClick={() => setDeleteOpen(true)}
-                disabled={busy}
+                disabled={effectiveBusy || isProtected}
+                title={isProtected ? '需先解除防改保护' : '删除文件'}
               >
                 删除
               </button>
@@ -178,9 +268,9 @@ export function FileView({
       </header>
 
       <div className="page-content">
-        {actionError && (
+        {(actionError || replaceError) && (
           <div className="alert-banner alert-banner--error" role="alert">
-            <span>{actionError}</span>
+            <span>{actionError || replaceError}</span>
           </div>
         )}
 
@@ -217,11 +307,92 @@ export function FileView({
                   {badge.label}
                 </span>
               )}
+              <span className={`backend-badge backend-badge--${backend}`}>
+                {getFileBackendLabel(backend)}
+              </span>
+              {backend === 'neco-linux' && (
+                <span className={`cache-tag cache-tag--${isNecoCached ? 'resident' : 'local'}`}>
+                  {isNecoCached ? '已缓存' : '本地源'}
+                </span>
+              )}
+              {isProtected && (
+                <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
+              )}
+              {isSecret && (
+                <span className="access-tag access-tag--secret">保密</span>
+              )}
               <span className="meta-chip">{file.fileName}</span>
               <span className="meta-chip">{formatFileSize(file.size)}</span>
               {file.group && <span className="meta-chip">{file.group}</span>}
               {file.updatedAt && (
                 <span className="meta-text">更新于 {formatUpdatedAt(file.updatedAt)}</span>
+              )}
+            </div>
+
+            <div className="file-controls-bar" data-testid="file-controls-bar">
+              <div className="file-controls-bar__toggles">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isProtected}
+                  className={`toggle-pill${isProtected ? ' is-on toggle-pill--warn' : ''}`}
+                  onClick={() => void handleToggleProtected()}
+                  disabled={effectiveBusy}
+                  data-testid="file-protected-toggle"
+                >
+                  <span aria-hidden="true">{isProtected ? '🔒' : '🔓'}</span>
+                  <span>防改保护：{isProtected ? '已开启' : '关闭'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isSecret}
+                  className={`toggle-pill${isSecret ? ' is-on toggle-pill--secret' : ''}`}
+                  onClick={() => void handleToggleAccess()}
+                  disabled={effectiveBusy}
+                  data-testid="file-access-toggle"
+                >
+                  <span>保密级别：{isSecret ? '保密' : '普通'}</span>
+                </button>
+              </div>
+              <div className="file-controls-bar__actions">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => {
+                    setTransferError(null);
+                    setTransferOpen(true);
+                  }}
+                  disabled={effectiveBusy}
+                  data-testid="file-transfer-btn"
+                >
+                  云盘转移
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => replaceInputRef.current?.click()}
+                  disabled={effectiveBusy || isProtected}
+                  title={isProtected ? '需先解除防改保护' : '上传新文件覆盖当前版本'}
+                  data-testid="file-replace-btn"
+                >
+                  {replacing ? `替换中 ${replacePercent}%` : '替换新版本'}
+                </button>
+                <input
+                  ref={replaceInputRef}
+                  type="file"
+                  hidden
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0];
+                    e.target.value = '';
+                    void handleReplacePicked(picked);
+                  }}
+                />
+              </div>
+              {isProtected && (
+                <p className="file-controls-bar__hint" data-testid="file-protected-hint">
+                  已开启防改保护：删除与替换新版本已禁用（需先解除防改保护）。
+                </p>
               )}
             </div>
 
@@ -398,6 +569,19 @@ export function FileView({
             </div>
           </form>
         </div>
+      )}
+
+      {transferOpen && file && (
+        <TransferFilesModal
+          title={file.title || file.fileName}
+          count={1}
+          defaultBackend={backend === 'visuhive' ? 'neco-linux' : 'visuhive'}
+          necoDrive={necoDrive}
+          busy={effectiveBusy}
+          error={transferError}
+          onCancel={() => setTransferOpen(false)}
+          onConfirm={handleConfirmTransfer}
+        />
       )}
 
       {deleteOpen && file && (

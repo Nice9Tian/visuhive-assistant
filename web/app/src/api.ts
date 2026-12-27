@@ -14,6 +14,8 @@ import type {
   DeleteFileResponse,
   DeleteItemResponse,
   DeleteMemoryResponse,
+  FileAccess,
+  FileBackend,
   FilesResponse,
   ItemDiffResponse,
   ItemHistoryResponse,
@@ -32,6 +34,7 @@ import type {
   SecretAccessActionResponse,
   SecretAccessResponse,
   SelectAssistantRouteResponse,
+  TransferFilesResponse,
   UploadFileResponse,
 } from './types.ts';
 
@@ -222,12 +225,21 @@ export function fetchFiles(): Promise<FilesResponse> {
 
 export function patchFile(
   id: string,
-  params: { title?: string; group?: string; summary?: string; csrfToken: string },
+  params: {
+    title?: string;
+    group?: string;
+    summary?: string;
+    protected?: boolean;
+    access?: FileAccess;
+    csrfToken: string;
+  },
 ): Promise<PatchFileResponse> {
-  const body: Record<string, string> = {};
+  const body: Record<string, string | boolean> = {};
   if (params.title !== undefined) body.title = params.title;
   if (params.group !== undefined) body.group = params.group;
   if (params.summary !== undefined) body.summary = params.summary;
+  if (params.protected !== undefined) body.protected = params.protected;
+  if (params.access !== undefined) body.access = params.access;
   return requestJson<PatchFileResponse>(`/api/ai-desk/files/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: {
@@ -235,6 +247,21 @@ export function patchFile(
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify(body),
+  });
+}
+
+export function transferFiles(
+  ids: string[],
+  targetBackend: FileBackend,
+  params: { csrfToken: string },
+): Promise<TransferFilesResponse> {
+  return requestJson<TransferFilesResponse>('/api/ai-desk/files/transfer', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({ ids, targetBackend }),
   });
 }
 
@@ -280,6 +307,7 @@ function abortError(): ApiError {
 export async function uploadFileInChunks(params: {
   file: File;
   csrfToken: string;
+  replaceId?: string;
   group?: string;
   title?: string;
   summary?: string;
@@ -299,7 +327,12 @@ export async function uploadFileInChunks(params: {
   const init = await requestJson<UploadInitResponse>('/api/ai-desk/files/uploads/init', {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders },
-    body: JSON.stringify({ fileName, ...(mimeType ? { mimeType } : {}), size: file.size }),
+    body: JSON.stringify({
+      fileName,
+      ...(mimeType ? { mimeType } : {}),
+      size: file.size,
+      ...(params.replaceId ? { replaceId: params.replaceId } : {}),
+    }),
     ...(signal ? { signal } : {}),
   });
 
@@ -354,6 +387,7 @@ export async function uploadFileInChunks(params: {
         fileName,
         size: file.size,
         sha256: hasher.digestHex(),
+        ...(params.replaceId ? { replaceId: params.replaceId } : {}),
         ...(mimeType ? { mimeType } : {}),
         ...(params.group ? { group: params.group } : {}),
         ...(params.title ? { title: params.title } : {}),

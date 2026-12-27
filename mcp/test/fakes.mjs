@@ -61,6 +61,7 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
       account,
       keyId: s.keyId,
       keyName: s.keyName,
+      keyTier: s.keyTier === 'internal' ? 'internal' : 'external',
       accessToken: token,
       accessExpiresAt: Date.now() + 120_000,
       dataKey: { keyId: dataKey.keyId, key: dataKey.key.toString('base64url') },
@@ -492,7 +493,19 @@ export async function startWorld({ perMinute = 120, includeStatic = true, now } 
   const vaultOrigin = await listen(vaultServer);
   const logs = [];
 
-  const accountResolver = createAccountResolver({ accountOrigin, internalSecret: INTERNAL });
+  const rawAccountResolver = createAccountResolver({ accountOrigin, internalSecret: INTERNAL });
+  // 兼容尚未合并 keyTier 透传的旧版 visuhive-mcp：若网关解析结果未带 keyTier，则由测试桩补齐
+  const accountResolver = {
+    invalidate: rawAccountResolver.invalidate?.bind(rawAccountResolver),
+    async resolve(secret) {
+      const auth = await rawAccountResolver.resolve(secret);
+      if (auth && auth.keyTier === undefined) {
+        const s = secrets.get(secret);
+        return { ...auth, keyTier: s?.keyTier === 'internal' ? 'internal' : 'external' };
+      }
+      return auth;
+    },
+  };
   const staticResolver = includeStatic ? createStaticTokenResolver({ staticToken: STATIC_TOKEN }) : null;
   const resolver = createCompositeResolver({ accountResolver, staticResolver });
   const plugin = createAssistantPlugin({ vaultOrigin, ...(typeof now === 'function' ? { now } : {}) });

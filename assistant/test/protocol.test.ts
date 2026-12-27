@@ -9,6 +9,9 @@ import {
   DEFAULT_MEMORY_CATEGORY,
   DEFAULT_SCHEDULE_TZ,
   FILES_MANIFEST_KEY,
+  FILE_ACCESS_VALUES,
+  FILE_BACKEND_VALUES,
+  NECO_DRIVE_SOURCE_REF_RE,
   MANIFEST_KEY,
   ASSISTANT_CHAT_UPLOAD_GROUP,
   MAX_ASSISTANT_ATTACHMENTS,
@@ -47,6 +50,9 @@ import {
   getValidMemoryManifestItems,
   hasValidPlanColumns,
   isDocPayload,
+  isFileAccess,
+  isFileBackend,
+  isForbiddenSecretBackend,
   isItemArchived,
   isKnownAssistantRoute,
   isNotebookKind,
@@ -55,6 +61,7 @@ import {
   isTablePayload,
   isValidIanaTimeZone,
   isValidMemoryId,
+  isValidNecoDriveSourceRef,
   isValidScheduleId,
   normalizeAccess,
   normalizeAssistantScheduleDoc,
@@ -821,7 +828,7 @@ test('normalizeAssistantScheduleDoc：去重、过滤非法 ID/类型、补全 n
   );
 
   assert.equal(doc.items.length, 2);
-  const first: AssistantScheduleItem = doc.items[0];
+  const first: AssistantScheduleItem = doc.items[0]!;
   assert.equal(first.id, 'sched_valid001');
   assert.equal(first.title, '每日晨报 汇总');
   assert.equal(first.cron, '0 9 * * *');
@@ -829,7 +836,7 @@ test('normalizeAssistantScheduleDoc：去重、过滤非法 ID/类型、补全 n
   assert.equal(first.lastResult?.length, 500);
   assert.equal(first.runCount, 2);
 
-  const second: AssistantScheduleItem = doc.items[1];
+  const second: AssistantScheduleItem = doc.items[1]!;
   assert.equal(second.id, 'sched_paused01');
   assert.equal(second.tz, 'Asia/Tokyo'); // 非法时区回退默认
   assert.equal(second.status, 'paused');
@@ -920,5 +927,208 @@ test('normalizeAssistantAttachments: 去重与最多 10 项', () => {
   assert.deepEqual(dup.map((a) => a.fileId), ['file_item001', 'file_item002']);
   const many = normalizeAssistantAttachments(Array.from({ length: 15 }, (_, i) => mk(i)));
   assert.equal(many.length, MAX_ASSISTANT_ATTACHMENTS);
-  assert.equal(many[9].fileId, 'file_item009');
+  assert.equal(many[9]?.fileId, 'file_item009');
+});
+
+test('files.json v1/v2 归一化兼容：neco-linux 允许 blobId=null、非法 sourceRef 过滤与 secret+google-drive 硬拦截', () => {
+  assert.deepEqual(FILE_BACKEND_VALUES, ['visuhive', 'neco-linux', 'google-drive']);
+  assert.deepEqual(FILE_ACCESS_VALUES, ['normal', 'secret']);
+  assert.equal(isFileBackend('visuhive'), true);
+  assert.equal(isFileBackend('neco-linux'), true);
+  assert.equal(isFileBackend('google-drive'), true);
+  assert.equal(isFileBackend('s3'), false);
+  assert.equal(isFileAccess('normal'), true);
+  assert.equal(isFileAccess('secret'), true);
+  assert.equal(isFileAccess('read'), false);
+  assert.equal(isForbiddenSecretBackend('secret', 'google-drive'), true);
+  assert.equal(isForbiddenSecretBackend('secret', 'neco-linux'), false);
+  assert.equal(isForbiddenSecretBackend('normal', 'google-drive'), false);
+
+  const shaA = 'a'.repeat(64);
+  const shaB = 'b'.repeat(64);
+  const refA = `aa/${shaA}`;
+  const refB = `bb/${shaB}`;
+  assert.equal(NECO_DRIVE_SOURCE_REF_RE.test(refA), true);
+  assert.equal(isValidNecoDriveSourceRef(refA), true);
+  assert.equal(isValidNecoDriveSourceRef('../etc/passwd'), false);
+  assert.equal(isValidNecoDriveSourceRef(`AA/${shaA}`), false);
+  assert.equal(isValidNecoDriveSourceRef(`aa/${'a'.repeat(63)}`), false);
+
+  const normalized = getValidFileManifestItems({
+    version: 2,
+    files: [
+      // 1. 合法 v1 旧条目（无 backend/protected/access/rev/cache）
+      {
+        id: 'file_v1_legacy',
+        blobId: `blob_${'1'.repeat(32)}`,
+        title: '旧版 PDF',
+        fileName: 'legacy.pdf',
+        mimeType: 'application/pdf',
+        size: 1024,
+        sha256: shaA,
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      },
+      // 2. 合法 neco-linux v2 条目（blobId=null、带 resident cache、protected=true、access=secret）
+      {
+        id: 'file_v2_neco_cached',
+        backend: 'neco-linux',
+        sourceRef: refA,
+        blobId: null,
+        rev: 3,
+        protected: true,
+        access: 'secret',
+        cache: {
+          state: 'resident',
+          blobId: `blob_${'2'.repeat(32)}`,
+          cachedSha256: shaA,
+          cachedAt: '2026-12-27T01:00:00.000Z',
+          lastAccessedAt: '2026-12-27T02:00:00.000Z',
+        },
+        title: '学位认证报告',
+        fileName: 'degree.pdf',
+        mimeType: 'application/pdf',
+        size: 2048,
+        sha256: shaA,
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T02:00:00.000Z',
+      },
+      // 3. 合法 neco-linux 未缓存条目（blobId=null、cache 省略）
+      {
+        id: 'file_v2_neco_cold',
+        backend: 'neco-linux',
+        sourceRef: refB,
+        blobId: null,
+        title: '冷数据归档',
+        fileName: 'archive.tar.gz',
+        mimeType: 'application/gzip',
+        size: 900_000_000,
+        sha256: shaB,
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:00:00.000Z',
+      },
+      // 4. 合法 google-drive normal 条目
+      {
+        id: 'file_v2_gdrive_ok',
+        backend: 'google-drive',
+        sourceRef: 'gdrive_id_123',
+        blobId: null,
+        access: 'normal',
+        title: '公开分享资料',
+        fileName: 'public.pdf',
+        mimeType: 'application/pdf',
+        size: 100,
+        sha256: shaA,
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:00:00.000Z',
+      },
+      // 5. 非法：secret + google-drive 必须被硬拦截丢弃
+      {
+        id: 'file_v2_gdrive_secret_bad',
+        backend: 'google-drive',
+        sourceRef: 'gdrive_id_456',
+        blobId: null,
+        access: 'secret',
+        title: '机密合同',
+        fileName: 'secret.pdf',
+        mimeType: 'application/pdf',
+        size: 100,
+        sha256: shaA,
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:00:00.000Z',
+      },
+      // 6. 非法：neco-linux 缺少或格式错误的 sourceRef（路径穿越 / 前缀不匹配 sha256）
+      {
+        id: 'file_v2_neco_bad_ref',
+        backend: 'neco-linux',
+        sourceRef: '../evil/file',
+        blobId: null,
+        title: '非法路径',
+        fileName: 'evil.bin',
+        mimeType: 'application/octet-stream',
+        size: 10,
+        sha256: shaA,
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'file_v2_neco_mismatch_ref',
+        backend: 'neco-linux',
+        sourceRef: refB,
+        blobId: null,
+        title: 'sha256不匹配',
+        fileName: 'mismatch.bin',
+        mimeType: 'application/octet-stream',
+        size: 10,
+        sha256: shaA,
+        createdAt: '',
+        updatedAt: '',
+      },
+      // 7. 非法：visuhive 缺少 blobId
+      {
+        id: 'file_v2_vh_no_blob',
+        backend: 'visuhive',
+        blobId: null,
+        title: '无块',
+        fileName: 'nob.bin',
+        mimeType: 'application/octet-stream',
+        size: 10,
+        sha256: shaA,
+        createdAt: '',
+        updatedAt: '',
+      },
+      // 8. 非法：未知 backend
+      {
+        id: 'file_v2_unknown_backend',
+        backend: 'dropbox',
+        blobId: `blob_${'9'.repeat(32)}`,
+        title: '未知后端',
+        fileName: 'x.bin',
+        mimeType: 'application/octet-stream',
+        size: 10,
+        sha256: shaA,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    normalized.map((f) => f.id),
+    ['file_v1_legacy', 'file_v2_neco_cached', 'file_v2_neco_cold', 'file_v2_gdrive_ok'],
+  );
+
+  const v1 = normalized[0]!;
+  assert.equal(v1.backend, 'visuhive');
+  assert.equal(v1.sourceRef, null);
+  assert.equal(v1.rev, 1);
+  assert.equal(v1.protected, false);
+  assert.equal(v1.access, 'normal');
+  assert.equal(v1.cache, null);
+
+  const cached = normalized[1]!;
+  assert.equal(cached.backend, 'neco-linux');
+  assert.equal(cached.blobId, null);
+  assert.equal(cached.sourceRef, refA);
+  assert.equal(cached.rev, 3);
+  assert.equal(cached.protected, true);
+  assert.equal(cached.access, 'secret');
+  assert.deepEqual(cached.cache, {
+    state: 'resident',
+    blobId: `blob_${'2'.repeat(32)}`,
+    cachedSha256: shaA,
+    cachedAt: '2026-12-27T01:00:00.000Z',
+    lastAccessedAt: '2026-12-27T02:00:00.000Z',
+  });
+
+  const cold = normalized[2]!;
+  assert.equal(cold.backend, 'neco-linux');
+  assert.equal(cold.blobId, null);
+  assert.deepEqual(cold.cache, {
+    state: 'none',
+    blobId: null,
+    cachedSha256: null,
+    cachedAt: null,
+    lastAccessedAt: null,
+  });
 });

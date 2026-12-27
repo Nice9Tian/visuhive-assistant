@@ -10,9 +10,13 @@ import type {
   AssistantScheduleTriggerType,
   AssistantSessionDoc,
   BlobUsageInfo,
+  FileAccess,
+  FileBackend,
+  FileCacheInfo,
   FileManifestItem,
   MemoryItemPayload,
   MemoryManifestItem,
+  NormalizedFileManifestItem,
   NotebookAccess,
   NotebookGroup,
   NotebookItemPayload,
@@ -31,9 +35,13 @@ export type {
   AssistantScheduleTriggerType,
   AssistantSessionDoc,
   BlobUsageInfo,
+  FileAccess,
+  FileBackend,
+  FileCacheInfo,
   FileManifestItem,
   MemoryItemPayload,
   MemoryManifestItem,
+  NormalizedFileManifestItem,
 };
 
 export interface AccountInfo {
@@ -121,9 +129,24 @@ export interface CreateGroupResponse {
   group: NotebookGroup;
 }
 
+export interface NecoDriveStatus {
+  online: boolean;
+  lastSeenAt: string | null;
+  diskFreeBytes: number | null;
+}
+
 export interface FilesResponse {
   ok: true;
   files: FileManifestItem[];
+  usage: BlobUsageInfo;
+  necoDrive?: NecoDriveStatus;
+  cacheUsageBytes?: number;
+}
+
+export interface TransferFilesResponse {
+  ok: true;
+  transferred: FileManifestItem[];
+  skipped: string[];
   usage: BlobUsageInfo;
 }
 
@@ -388,7 +411,7 @@ export interface SecretAccessRecord {
   id: string;
   itemId: string;
   itemTitle: string;
-  itemKind: NotebookKind;
+  itemKind: NotebookKind | 'file';
   keyId: string;
   keyName: string;
   status: SecretAccessStatus;

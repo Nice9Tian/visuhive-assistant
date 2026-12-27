@@ -19,8 +19,11 @@ import {
 
 export const DEFAULT_MCP_ORIGIN = 'https://mcp.visuhive.com';
 export const DEFAULT_AIDESK_ORIGIN = 'https://visuhive.com';
+export const DEFAULT_NECO_DRIVE_ROOT = '/opt/neco-drive';
 export const MAX_STDIO_FRAME_BYTES = 32 * 1024 * 1024;
 export const MAX_STDIO_HEADER_BYTES = 16 * 1024;
+const NECO_DRIVE_SOURCE_REF_RE = /^[0-9a-f]{2}\/[0-9a-f]{64}$/;
+const FILE_SHA256_RE = /^[0-9a-f]{64}$/;
 
 const EXT_MIME_MAP = Object.freeze({
   '.pdf': 'application/pdf',
@@ -541,12 +544,17 @@ export function createLocalBridge({
   fetchImpl = fetch,
   retryBaseDelayMs = 200,
   timeoutMs = 120_000,
+  necoDriveRoot = process.env.VISUHIVE_NECO_DRIVE_ROOT || DEFAULT_NECO_DRIVE_ROOT,
 } = {}) {
   if (!credentials?.mcpKey || !credentials?.workspaceRoot) {
     throw new Error('createLocalBridge 需要有效的 credentials（含 mcpKey 与 workspaceRoot）。');
   }
 
   const { mcpKey, remoteMcpUrl, aideskOrigin, workspaceRoot } = credentials;
+  const resolvedNecoDriveRoot =
+    typeof necoDriveRoot === 'string' && necoDriveRoot.trim()
+      ? necoDriveRoot.trim()
+      : DEFAULT_NECO_DRIVE_ROOT;
   const authHeaders = () => ({ authorization: `Bearer ${mcpKey}` });
 
   async function fetchWithRetry(url, makeInit, { maxRetries = 3 } = {}) {
@@ -804,8 +812,70 @@ export function createLocalBridge({
       throw new ToolError('路径越界：目标父目录不在工作区沙箱内。', { code: 'PATH_OUTSIDE_WORKSPACE' });
     }
 
-    const chunkCount = computeChunkCount(file.size);
+    const expectedSha = typeof file.sha256 === 'string' ? file.sha256.trim().toLowerCase() : '';
     const tmpPath = path.join(realParent, `.${path.basename(destPath)}.vhdl-${randomBytes(6).toString('hex')}.tmp`);
+
+    // 本机 neco-linux 只读快路径：命中本地内容寻址块时流式直拷并校验字节数 + SHA-256（0 分块网络下载）
+    if (
+      file.backend === 'neco-linux'
+      && typeof file.sourceRef === 'string'
+      && NECO_DRIVE_SOURCE_REF_RE.test(file.sourceRef)
+      && FILE_SHA256_RE.test(expectedSha)
+      && file.sourceRef === `${expectedSha.slice(0, 2)}/${expectedSha}`
+    ) {
+      const localBlobPath = path.join(resolvedNecoDriveRoot, 'blobs', file.sourceRef);
+      let canLocalRead = false;
+      try {
+        const localStat = await fsp.stat(localBlobPath);
+        if (localStat.isFile()) {
+          await fsp.access(localBlobPath, fs.constants.R_OK);
+          canLocalRead = true;
+        }
+      } catch {
+        canLocalRead = false;
+      }
+
+      if (canLocalRead) {
+        const hash = createHash('sha256');
+        let writtenBytes = 0;
+        const dstFh = await fsp.open(tmpPath, 'w', 0o600);
+        try {
+          const srcStream = fs.createReadStream(localBlobPath);
+          for await (const chunk of srcStream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (buf.length > 0) {
+              await dstFh.write(buf, 0, buf.length);
+              hash.update(buf);
+              writtenBytes += buf.length;
+            }
+          }
+          await dstFh.sync().catch(() => {});
+          await dstFh.close();
+
+          const actualSha = hash.digest('hex');
+          if (writtenBytes !== file.size || actualSha !== expectedSha) {
+            await fsp.unlink(tmpPath).catch(() => {});
+            throw new ToolError(
+              `本机直读文件校验失败（期望大小=${file.size} 实际=${writtenBytes}，期望 SHA-256=${expectedSha} 实际=${actualSha}），已中止落盘。`,
+              { code: 'CHECKSUM_MISMATCH' },
+            );
+          }
+          await fsp.rename(tmpPath, destPath);
+          return [
+            `已下载文件「${file.title || file.fileName || id}」（id=${id}，本机 neco-drive 直读）`,
+            `保存路径：${destPath}`,
+            `大小：${formatBytes(writtenBytes)}`,
+            `SHA-256：${expectedSha}`,
+          ].join('\n');
+        } catch (err) {
+          await dstFh.close().catch(() => {});
+          await fsp.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+      }
+    }
+
+    const chunkCount = computeChunkCount(file.size);
     const hash = createHash('sha256');
     let writtenBytes = 0;
 
@@ -831,10 +901,10 @@ export function createLocalBridge({
       await fh.close();
 
       const actualSha = hash.digest('hex');
-      if (file.sha256 && actualSha !== file.sha256) {
+      if (expectedSha && actualSha !== expectedSha) {
         await fsp.unlink(tmpPath).catch(() => {});
         throw new ToolError(
-          `文件校验失败（SHA-256 不一致：期望 ${file.sha256}，实际 ${actualSha}），已中止落盘。`,
+          `文件校验失败（SHA-256 不一致：期望 ${expectedSha}，实际 ${actualSha}），已中止落盘。`,
           { code: 'CHECKSUM_MISMATCH' },
         );
       }
@@ -849,7 +919,7 @@ export function createLocalBridge({
       `已下载文件「${file.title || file.fileName || id}」（id=${id}）`,
       `保存路径：${destPath}`,
       `大小：${formatBytes(writtenBytes)}`,
-      `SHA-256：${file.sha256 || '（未校验）'}`,
+      `SHA-256：${expectedSha || '（未校验）'}`,
     ].join('\n');
   }
 

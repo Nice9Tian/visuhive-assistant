@@ -168,3 +168,131 @@ test('visuhive_file_delete：支持按 id 或唯一标题删除、同步清理�
   assert.equal(missing.isError, true);
   assert.match(missing.text, /没有这个文件/);
 });
+
+test('File Hub v2：protected 防删硬锁、external/internal 密钥对 secret 文件的分级隔离与 neco-linux 列表/缓存清理', async () => {
+  const internalSecret = `mcpk_internal_${'i'.repeat(24)}`;
+  w.secrets.set(internalSecret, { keyId: 'login_mcp_internal', keyName: 'Auto Assistant', keyTier: 'internal' });
+
+  const bProt = `blob_${'a'.repeat(32)}`;
+  const bSec = `blob_${'b'.repeat(32)}`;
+  const bNecoCache = `blob_${'c'.repeat(32)}`;
+  const bufProt = Buffer.from('protected pdf content');
+  const bufSec = Buffer.from('top secret certificate');
+  const bufNeco = Buffer.from('neco-linux local archive');
+  const shaNeco = createHash('sha256').update(bufNeco).digest('hex');
+  const refNeco = `${shaNeco.slice(0, 2)}/${shaNeco}`;
+
+  w.vault.seedBlob(bProt, bufProt);
+  w.vault.seedBlob(bSec, bufSec);
+  w.vault.seedBlob(bNecoCache, bufNeco);
+
+  w.vault.seed(FILES_MANIFEST_KEY, {
+    version: 2,
+    updatedAt: '2026-12-27T12:00:00.000Z',
+    files: [
+      {
+        id: 'file_protected_01',
+        backend: 'visuhive',
+        sourceRef: null,
+        blobId: bProt,
+        rev: 2,
+        protected: true,
+        access: 'normal',
+        cache: null,
+        title: '受保护合同',
+        fileName: 'contract.pdf',
+        mimeType: 'application/pdf',
+        size: bufProt.length,
+        sha256: createHash('sha256').update(bufProt).digest('hex'),
+        group: '法务',
+        createdAt: '2026-12-27T08:00:00.000Z',
+        updatedAt: '2026-12-27T10:00:00.000Z',
+      },
+      {
+        id: 'file_secret_01',
+        backend: 'visuhive',
+        sourceRef: null,
+        blobId: bSec,
+        rev: 1,
+        protected: false,
+        access: 'secret',
+        cache: null,
+        title: '学位认证原件',
+        fileName: 'degree.pdf',
+        mimeType: 'application/pdf',
+        size: bufSec.length,
+        sha256: createHash('sha256').update(bufSec).digest('hex'),
+        group: '証明書',
+        createdAt: '2026-12-27T09:00:00.000Z',
+        updatedAt: '2026-12-27T11:00:00.000Z',
+      },
+      {
+        id: 'file_neco_01',
+        backend: 'neco-linux',
+        sourceRef: refNeco,
+        blobId: null,
+        rev: 1,
+        protected: false,
+        access: 'normal',
+        cache: {
+          state: 'resident',
+          blobId: bNecoCache,
+          cachedSha256: shaNeco,
+          cachedAt: '2026-12-27T11:30:00.000Z',
+          lastAccessedAt: '2026-12-27T11:30:00.000Z',
+        },
+        title: '本机归档包',
+        fileName: 'archive.tar.gz',
+        mimeType: 'application/gzip',
+        size: bufNeco.length,
+        sha256: shaNeco,
+        group: '归档',
+        createdAt: '2026-12-27T11:30:00.000Z',
+        updatedAt: '2026-12-27T12:00:00.000Z',
+      },
+    ],
+  });
+
+  // 1. external 密钥：visuhive_file_list 隐藏 secret 文件，展示 neco-linux 与 🔒已保护
+  const extList = await w.call('visuhive_file_list', {});
+  assert.equal(extList.isError, false);
+  assert.match(extList.text, /受保护合同/);
+  assert.match(extList.text, /🔒已保护/);
+  assert.match(extList.text, /本机归档包/);
+  assert.match(extList.text, /neco-linux/);
+  assert.doesNotMatch(extList.text, /学位认证原件/);
+  assert.doesNotMatch(extList.text, /file_secret_01/);
+
+  // 2. external 密钥禁止删除 secret 文件（按 id 或标题均被拒绝）
+  const extDelSecById = await w.call('visuhive_file_delete', { id: 'file_secret_01' });
+  assert.equal(extDelSecById.isError, true);
+  assert.match(extDelSecById.text, /外部 MCP 密钥无权删除保密文件/);
+  const extDelSecByTitle = await w.call('visuhive_file_delete', { id: '学位认证原件' });
+  assert.equal(extDelSecByTitle.isError, true);
+  assert.match(extDelSecByTitle.text, /外部 MCP 密钥无权删除保密文件/);
+  assert.equal(w.vault.blobs.has(bSec), true);
+
+  // 3. protected=true 无论 external 还是 internal 密钥一律硬拦
+  const extDelProt = await w.call('visuhive_file_delete', { id: 'file_protected_01' });
+  assert.equal(extDelProt.isError, true);
+  assert.match(extDelProt.text, /防修改保护/);
+  const intDelProt = await w.call('visuhive_file_delete', { id: 'file_protected_01' }, { key: internalSecret });
+  assert.equal(intDelProt.isError, true);
+  assert.match(intDelProt.text, /防修改保护/);
+  assert.equal(w.vault.blobs.has(bProt), true);
+
+  // 4. internal 密钥：正常列出 secret 文件（带 [保密] 标记），并可删除未保护的 secret 与 neco-linux 文件（同步清理 cache.blobId）
+  const intList = await w.call('visuhive_file_list', {}, { key: internalSecret });
+  assert.equal(intList.isError, false);
+  assert.match(intList.text, /学位认证原件/);
+  assert.match(intList.text, /\[保密\]/);
+  assert.match(intList.text, /本机归档包/);
+
+  const intDelSec = await w.call('visuhive_file_delete', { id: 'file_secret_01' }, { key: internalSecret });
+  assert.equal(intDelSec.isError, false);
+  assert.equal(w.vault.blobs.has(bSec), false);
+
+  const intDelNeco = await w.call('visuhive_file_delete', { id: 'file_neco_01' }, { key: internalSecret });
+  assert.equal(intDelNeco.isError, false);
+  assert.equal(w.vault.blobs.has(bNecoCache), false, '删除 neco-linux 文件时应一并清理其 Vault cache.blobId');
+});

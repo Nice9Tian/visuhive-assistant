@@ -262,6 +262,7 @@ export async function startAiDeskWorld({
         account: sec.account,
         keyId: sec.keyId,
         keyName: sec.keyName,
+        keyTier: sec.keyTier === 'internal' ? 'internal' : 'external',
         accessToken: tok,
         accessExpiresAt: sec.isoExpiresAt ? new Date(expiresAt).toISOString() : expiresAt,
         dataKey: {
@@ -378,6 +379,12 @@ export async function startAiDeskWorld({
     seedFile({
       id = `file_${randomBytes(8).toString('hex')}`,
       blobId = `blob_${randomBytes(16).toString('hex')}`,
+      backend = 'visuhive',
+      sourceRef = null,
+      rev = 1,
+      protected: isProtected = false,
+      access = 'normal',
+      cache = null,
       title,
       fileName,
       mimeType,
@@ -389,8 +396,10 @@ export async function startAiDeskWorld({
       updatedAt = new Date(clock()).toISOString(),
     }) {
       const plainBuf = Buffer.isBuffer(content) ? content : Buffer.from(content);
-      this.seedBlob(blobId, plainBuf);
       const sha256 = createHash('sha256').update(plainBuf).digest('hex');
+      if (backend === 'visuhive' && blobId) {
+        this.seedBlob(blobId, plainBuf);
+      }
       let previewBlobId = null;
       let previewSize;
       if (previewContent !== undefined && previewContent !== null) {
@@ -399,11 +408,19 @@ export async function startAiDeskWorld({
         this.seedBlob(previewBlobId, pBuf);
         previewSize = pBuf.length;
       }
-      const existingManifest = this.readDecrypted('files.json') || { version: 1, files: [] };
+      const existingManifest = this.readDecrypted('files.json') || { version: 2, files: [] };
       const files = Array.isArray(existingManifest.files) ? [...existingManifest.files] : [];
       const item = {
         id,
-        blobId,
+        backend,
+        sourceRef: backend === 'neco-linux' ? (sourceRef || `${sha256.slice(0, 2)}/${sha256}`) : sourceRef,
+        blobId: backend === 'visuhive' ? blobId : null,
+        rev,
+        protected: Boolean(isProtected),
+        access,
+        cache: backend === 'visuhive'
+          ? null
+          : (cache || { state: 'none', blobId: null, cachedSha256: null, cachedAt: null, lastAccessedAt: null }),
         title: title || fileName,
         fileName,
         mimeType,
@@ -419,7 +436,7 @@ export async function startAiDeskWorld({
       const idx = files.findIndex((f) => f.id === id);
       if (idx >= 0) files[idx] = item;
       else files.push(item);
-      this.seed('files.json', { version: 1, updatedAt, files });
+      this.seed('files.json', { version: 2, updatedAt, files });
       return item;
     },
     seedMemory({
