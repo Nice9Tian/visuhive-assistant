@@ -1023,8 +1023,7 @@ export function createAiDeskServer(options = {}) {
     const poller = state.waitingPoller;
     if (!poller) return false;
     state.waitingPoller = null;
-    poller.finish(jobPayload);
-    return true;
+    return Boolean(poller.finish(jobPayload));
   }
 
   function dispatchNecoDriveJob(accountId, { type, wirePayload, serverMeta = {}, onTimeoutCleanup } = {}) {
@@ -1088,7 +1087,11 @@ export function createAiDeskServer(options = {}) {
 
     if (state.waitingPoller) {
       state.activeJobs.set(jobId, job);
-      settleWaitingPoller(state, fullWire);
+      const delivered = settleWaitingPoller(state, fullWire);
+      if (!delivered) {
+        state.activeJobs.delete(jobId);
+        state.pendingJobs.push(job);
+      }
     } else {
       state.pendingJobs.push(job);
     }
@@ -1573,7 +1576,8 @@ export function createAiDeskServer(options = {}) {
     );
 
     const state = getNecoDriveState(auth.account.id);
-    const inflight = state.inflightCacheFills.get(file.id);
+    const fillKey = `${file.id}:${file.sha256}`;
+    const inflight = state.inflightCacheFills.get(fillKey);
     if (inflight) {
       return inflight;
     }
@@ -1622,32 +1626,61 @@ export function createAiDeskServer(options = {}) {
       }
 
       const nowIso = new Date(now()).toISOString();
-      let oldCacheBlobId = null;
-      await updateFilesManifestWithRetry(auth, (files) => {
-        const idx = files.findIndex((f) => f.id === file.id);
-        if (idx < 0) {
-          throw new HttpError(404, 'not-found', '找不到该文件。');
-        }
-        const cur = files[idx];
-        if (cur.cache?.blobId && cur.cache.blobId !== cacheBlobId) {
-          oldCacheBlobId = cur.cache.blobId;
-        }
-        const nextFiles = files.map((f) => ({ ...f }));
-        nextFiles[idx] = {
-          ...cur,
-          cache: {
-            state: 'resident',
-            blobId: cacheBlobId,
-            cachedSha256: cur.sha256,
-            cachedAt: nowIso,
-            lastAccessedAt: nowIso,
-          },
-        };
-        return { nextFiles };
-      });
+      let updated;
+      try {
+        updated = await updateFilesManifestWithRetry(auth, (files) => {
+          const idx = files.findIndex((f) => f.id === file.id);
+          if (idx < 0) {
+            throw new HttpError(404, 'not-found', '找不到该文件。');
+          }
+          const cur = files[idx];
+          if (cur.backend !== 'neco-linux' || cur.sha256 !== file.sha256) {
+            if (cur.backend === 'visuhive' && cur.sha256 === file.sha256 && cur.blobId) {
+              return {
+                skipWrite: true,
+                stale: true,
+                resolvedBlobId: cur.blobId,
+                oldCacheBlobId: null,
+                nextFiles: files,
+              };
+            }
+            throw new HttpError(409, 'conflict', '文件在缓存回填期间已被更新或移动，请重试。', {
+              error: 'conflict',
+            });
+          }
+          const oldCacheBlobId = cur.cache?.blobId && cur.cache.blobId !== cacheBlobId
+            ? cur.cache.blobId
+            : null;
+          const nextFiles = files.map((f) => ({ ...f }));
+          nextFiles[idx] = {
+            ...cur,
+            cache: {
+              state: 'resident',
+              blobId: cacheBlobId,
+              cachedSha256: file.sha256,
+              cachedAt: nowIso,
+              lastAccessedAt: nowIso,
+            },
+          };
+          return {
+            nextFiles,
+            stale: false,
+            resolvedBlobId: cacheBlobId,
+            oldCacheBlobId,
+          };
+        });
+      } catch (err) {
+        await deleteBlobIgnore404(auth, cacheBlobId);
+        throw err;
+      }
 
-      if (oldCacheBlobId) {
-        await deleteBlobIgnore404(auth, oldCacheBlobId);
+      if (updated.stale) {
+        await deleteBlobIgnore404(auth, cacheBlobId);
+        return updated.resolvedBlobId;
+      }
+
+      if (updated.oldCacheBlobId) {
+        await deleteBlobIgnore404(auth, updated.oldCacheBlobId);
       }
       await evictExternalCacheIfNeeded(auth, {
         protectFileIds: new Set([file.id]),
@@ -1656,10 +1689,10 @@ export function createAiDeskServer(options = {}) {
 
       return cacheBlobId;
     })().finally(() => {
-      state.inflightCacheFills.delete(file.id);
+      state.inflightCacheFills.delete(fillKey);
     });
 
-    state.inflightCacheFills.set(file.id, fillPromise);
+    state.inflightCacheFills.set(fillKey, fillPromise);
     return fillPromise;
   }
 
@@ -3728,6 +3761,13 @@ export function createAiDeskServer(options = {}) {
       return a;
     });
 
+    // 鉴权期间若客户端已提前断连，绝不出队 pendingJobs 或覆盖正常 waitingPoller
+    // 注意：POST 请求体读完后 req.destroyed 在 Node 24 中已为 true，判客户端断连必须看 res/socket/req.aborted
+    const isClientGone = () => Boolean(req.aborted || res.destroyed || res.writableEnded || res.socket?.destroyed);
+    if (isClientGone()) {
+      return;
+    }
+
     const state = getNecoDriveState(auth.account.id);
     state.lastSeenAtMs = now();
     if (nodeId !== null) state.nodeId = nodeId;
@@ -3737,6 +3777,10 @@ export function createAiDeskServer(options = {}) {
     while (state.pendingJobs.length > 0) {
       const nextJob = state.pendingJobs.shift();
       if (!nextJob || nextJob.settled) continue;
+      if (isClientGone()) {
+        state.pendingJobs.unshift(nextJob);
+        return;
+      }
       state.activeJobs.set(nextJob.jobId, nextJob);
       return sendJson(res, 200, { ok: true, job: nextJob.wirePayload });
     }
@@ -3761,13 +3805,16 @@ export function createAiDeskServer(options = {}) {
         }
       };
       const finish = (jobPayload) => {
-        if (done) return;
+        if (done) return false;
         done = true;
         cleanup();
-        if (!res.writableEnded && !res.destroyed) {
-          sendJson(res, 200, { ok: true, job: jobPayload });
+        if (isClientGone()) {
+          resolveWait();
+          return false;
         }
+        sendJson(res, 200, { ok: true, job: jobPayload });
         resolveWait();
+        return true;
       };
       const onDisconnect = () => {
         if (done) return;
@@ -3913,74 +3960,87 @@ export function createAiDeskServer(options = {}) {
       throw new HttpError(400, 'bad-json', '请求体必须是包含布尔值 ok 的 JSON 对象。');
     }
 
-    await withMcpVaultAuth(req, async (auth) => {
-      requireInternalMcpTier(auth);
-      const state = getNecoDriveState(auth.account.id);
-      state.lastSeenAtMs = now();
-      const job = state.activeJobs.get(jobId);
-      if (!job || job.accountId !== auth.account.id) {
-        throw new HttpError(404, 'no-job', '找不到该进行中的 neco-drive 任务。');
-      }
-
-      if (body.ok !== true) {
-        if (job.type === 'push_to_vault' && job.uploadId) {
-          await vault.abortBlobUpload(auth.accessToken, job.uploadId).catch(() => {});
+    let pendingPushJob = null;
+    try {
+      await withMcpVaultAuth(req, async (auth) => {
+        requireInternalMcpTier(auth);
+        const state = getNecoDriveState(auth.account.id);
+        state.lastSeenAtMs = now();
+        const job = state.activeJobs.get(jobId);
+        if (!job || job.accountId !== auth.account.id) {
+          throw new HttpError(404, 'no-job', '找不到该进行中的 neco-drive 任务。');
         }
-        job.reject(
-          new HttpError(
-            502,
-            'neco-drive-job-failed',
-            String(body.error || 'neco-drive 任务执行失败。'),
-            { error: 'neco-drive-job-failed' },
-          ),
-        );
-        return;
-      }
 
-      if (job.type === 'pull_from_vault') {
-        const reportedSha = typeof body.sha256 === 'string' ? body.sha256.trim().toLowerCase() : '';
-        const reportedRef = typeof body.sourceRef === 'string' ? body.sourceRef.trim() : '';
-        const expectedRef = `${job.sha256.slice(0, 2)}/${job.sha256}`;
-        if (reportedSha !== job.sha256 || reportedRef !== expectedRef) {
-          const mismatchErr = new HttpError(
-            400,
-            'bad-complete',
-            'pull_from_vault 回执中的 sha256 或 sourceRef 与期望不一致。',
-            { error: 'bad-complete' },
+        if (body.ok !== true) {
+          if (job.type === 'push_to_vault' && job.uploadId) {
+            await vault.abortBlobUpload(auth.accessToken, job.uploadId).catch(() => {});
+          }
+          job.reject(
+            new HttpError(
+              502,
+              'neco-drive-job-failed',
+              String(body.error || 'neco-drive 任务执行失败。'),
+              { error: 'neco-drive-job-failed' },
+            ),
           );
-          job.reject(mismatchErr);
-          throw mismatchErr;
+          return;
         }
-        job.resolve({
-          sourceRef: reportedRef,
-          sha256: reportedSha,
-          size: typeof body.size === 'number' ? body.size : job.size,
-        });
-        return;
-      }
 
-      if (job.type === 'push_to_vault') {
-        try {
-          const completeRes = await vault.completeBlobUpload(auth.accessToken, job.uploadId);
+        if (job.type === 'pull_from_vault') {
+          const reportedSha = typeof body.sha256 === 'string' ? body.sha256.trim().toLowerCase() : '';
+          const reportedRef = typeof body.sourceRef === 'string' ? body.sourceRef.trim() : '';
+          const expectedRef = `${job.sha256.slice(0, 2)}/${job.sha256}`;
+          if (reportedSha !== job.sha256 || reportedRef !== expectedRef) {
+            const mismatchErr = new HttpError(
+              400,
+              'bad-complete',
+              'pull_from_vault 回执中的 sha256 或 sourceRef 与期望不一致。',
+              { error: 'bad-complete' },
+            );
+            job.reject(mismatchErr);
+            throw mismatchErr;
+          }
           job.resolve({
-            blobId: job.blobId,
-            blob: completeRes.blob,
-            usage: completeRes.usage,
+            sourceRef: reportedRef,
+            sha256: reportedSha,
+            size: typeof body.size === 'number' ? body.size : job.size,
           });
-        } catch (err) {
-          job.reject(err);
-          throw err;
+          return;
         }
-        return;
-      }
 
-      if (job.type === 'gc_blobs') {
-        job.resolve({ deleted: Number(body.deleted ?? 0) });
-        return;
-      }
+        if (job.type === 'push_to_vault') {
+          pendingPushJob = job;
+          try {
+            const completeRes = await vault.completeBlobUpload(auth.accessToken, job.uploadId);
+            job.resolve({
+              blobId: job.blobId,
+              blob: completeRes.blob,
+              usage: completeRes.usage,
+            });
+          } catch (err) {
+            // 若是短期 accessToken 过期导致的 401，交由外层 withMcpVaultAuth 刷新 token 后重试，切勿提前移除 activeJob
+            if (err instanceof VaultHttpError && err.status === 401) {
+              throw err;
+            }
+            job.reject(err);
+            throw err;
+          }
+          return;
+        }
 
-      job.resolve({ ok: true });
-    });
+        if (job.type === 'gc_blobs') {
+          job.resolve({ deleted: Number(body.deleted ?? 0) });
+          return;
+        }
+
+        job.resolve({ ok: true });
+      });
+    } catch (err) {
+      if (pendingPushJob && !pendingPushJob.settled) {
+        pendingPushJob.reject(err);
+      }
+      throw err;
+    }
 
     sendJson(res, 200, { ok: true });
   }
