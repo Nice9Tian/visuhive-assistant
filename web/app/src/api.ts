@@ -1,6 +1,9 @@
 import type { NotebookItemPayload } from '@visuhive/assistant';
 import { Sha256Hasher } from './sha256.ts';
 import type {
+  AssistantBgCancelResponse,
+  AssistantBgListResponse,
+  AssistantBgSteerResponse,
   AssistantMessagesResponse,
   AssistantMessage,
   AssistantScheduleStatus,
@@ -549,6 +552,57 @@ export function cancelAssistantRun(params: {
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify(params.runId ? { runId: params.runId } : {}),
+  });
+}
+
+export function listAssistantBackgrounds(params: {
+  csrfToken: string;
+}): Promise<AssistantBgListResponse> {
+  return requestJson<AssistantBgListResponse>('/api/ai-desk/assistant/bg_list', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export function steerAssistantBackground(params: {
+  bgId: string;
+  message: string;
+  mode: 'followup' | 'interrupt';
+  csrfToken: string;
+}): Promise<AssistantBgSteerResponse> {
+  return requestJson<AssistantBgSteerResponse>('/api/ai-desk/assistant/bg_steer', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      bgId: params.bgId,
+      message: params.message,
+      mode: params.mode,
+    }),
+  });
+}
+
+export function cancelAssistantBackground(params: {
+  bgId: string;
+  reason?: string;
+  csrfToken: string;
+}): Promise<AssistantBgCancelResponse> {
+  return requestJson<AssistantBgCancelResponse>('/api/ai-desk/assistant/bg_cancel', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      bgId: params.bgId,
+      ...(params.reason ? { reason: params.reason } : {}),
+    }),
   });
 }
 

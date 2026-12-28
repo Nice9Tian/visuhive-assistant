@@ -42,6 +42,7 @@ import {
   isValidScheduleId,
   normalizeAssistantAttachment,
   normalizeAssistantFileSummaries,
+  normalizeAssistantSteerRecords,
   normalizeAssistantToolCalls,
   normalizeAssistantScheduleDoc,
   parseCronExpression,
@@ -1212,6 +1213,16 @@ export function createAssistantService({
               route: live.route,
               routeLabel: live.routeLabel,
             });
+            if (live.bgId && nowMs - (live.lastProgressAt || 0) >= 250) {
+              live.lastProgressAt = nowMs;
+              broadcastSse(bucket, 'background_progress', {
+                bgId: live.bgId,
+                runId,
+                toolSteps: live.toolCalls.length,
+                detail: live.statusDetail || '',
+                preview: live.streamedText.slice(-160),
+              });
+            }
           } else if (type === 'status' || type === 'tool') {
             const detail = typeof body.detail === 'string'
               ? body.detail
@@ -1226,8 +1237,12 @@ export function createAssistantService({
                 live.toolCalls = mergeLiveToolCalls(live.toolCalls, incomingTools);
               }
             }
-            if (live.bgId) broadcastSse(bucket, 'background_progress', { bgId: live.bgId, runId,
-              toolSteps: live.toolCalls.length, detail });
+            if (live.bgId) {
+              live.lastProgressAt = nowMs;
+              broadcastSse(bucket, 'background_progress', { bgId: live.bgId, runId,
+                toolSteps: live.toolCalls.length, detail,
+                ...(live.streamedText ? { preview: live.streamedText.slice(-160) } : {}) });
+            }
             if (!live.bgId || live.inPlace) broadcastSse(bucket, 'status', {
               runId,
               kind: live.kind,
@@ -2399,7 +2414,14 @@ export function createAssistantService({
       const [userMessage, assistantMessage] = projectAssistantMessages(
         [updated.userMessage, updated.assistantMessage], getRequestSearchParams(req).get('includeSecret') === '1',
       );
-      return { ok: true, runId: accepted, merged: updated.merged, userMessage, assistantMessage };
+      return {
+        ok: true,
+        runId: accepted,
+        merged: updated.merged,
+        ...(updated.revoked ? { replacesRunId: updated.revoked } : {}),
+        userMessage,
+        assistantMessage,
+      };
     }
   }
 
@@ -2487,6 +2509,10 @@ export function createAssistantService({
           }
           const updatedMessage = freezeDraft(session, bg, live?.streamedText, stamp);
           bg.steered = true;
+          const steerEntry = normalizeAssistantSteerRecords([{ mode: body.mode, summary: text, at: stamp }])[0];
+          if (steerEntry) {
+            bg.steerRecords = [...(Array.isArray(bg.steerRecords) ? bg.steerRecords : []), steerEntry].slice(-20);
+          }
           if (bg.status === 'pending') {
             bg.step = [bg.step || bg.instruction, text].join('\n\n');
           } else {

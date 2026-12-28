@@ -23,6 +23,7 @@ import {
   ApiError,
   NotLoggedInError,
   buildFileContentUrl,
+  cancelAssistantBackground,
   cancelAssistantRun,
   compactAssistantSession,
   fetchAssistantMessages,
@@ -30,15 +31,18 @@ import {
   fetchAssistantState,
   formatFileSize,
   formatUpdatedAt,
+  listAssistantBackgrounds,
   postAssistantMessage,
   setAssistantSecret,
   saveAssistantBoard,
   selectAssistantRoute,
+  steerAssistantBackground,
 } from '../api.ts';
 import { useUploadQueue, type UploadTask } from '../useUploadQueue.ts';
 import type {
   AccountInfo,
   AssistantAttachment,
+  AssistantBackgroundState,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessagesPageInfo,
@@ -50,6 +54,7 @@ import type {
   AssistantSubView,
   FileManifestItem,
 } from '../types.ts';
+import { BackgroundDrawer } from './BackgroundDrawer.tsx';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { SchedulesView } from './SchedulesView.tsx';
 
@@ -274,6 +279,54 @@ const EMPTY_MESSAGE_LIST_STATE: MessageListState = {
   prependSeq: 0,
 };
 
+function applyTurnCreated(
+  prev: AssistantMessage[],
+  payload: {
+    runId?: string;
+    replacesRunId?: string | null;
+    incoming: AssistantMessage[];
+    fromHttp?: boolean;
+  },
+): AssistantMessage[] {
+  const { replacesRunId, incoming, fromHttp } = payload;
+  if (!replacesRunId) {
+    if (fromHttp) {
+      // A delayed HTTP 201 must never overwrite an assistant bubble whose runId
+      // has already rotated due to a subsequent unproductive restart.
+      const safeIncoming = incoming.filter((inc) => {
+        if (inc.role !== 'assistant') return true;
+        const cur = prev.find((m) => m.id === inc.id);
+        return !cur || cur.runId === inc.runId;
+      });
+      return upsertMessages(prev, safeIncoming);
+    }
+    return upsertMessages(prev, incoming);
+  }
+  const nextRunId = payload.runId || incoming.find((m) => m.role === 'assistant')?.runId || '';
+  const updated = prev.map((m) => {
+    if (m.runId !== replacesRunId) return m;
+    const replacement = incoming.find((inc) => inc.id === m.id);
+    if (replacement) return replacement;
+    return nextRunId ? { ...m, runId: nextRunId } : m;
+  });
+  return upsertMessages(updated, incoming.filter((inc) => !updated.some((m) => m.id === inc.id)));
+}
+
+function patchMessageByTarget(
+  messages: AssistantMessage[],
+  msgId: string,
+  runId: string,
+  updater: (msg: AssistantMessage) => AssistantMessage,
+): AssistantMessage[] {
+  return messages.map((m) => {
+    if (m.role !== 'assistant') return m;
+    // Always target by exact messageId when present so dual streams, canceled
+    // drafts, and handoff bubbles sharing a sourceRunId never cross-talk.
+    const matched = msgId ? m.id === msgId : Boolean(runId && m.runId === runId);
+    return matched ? updater(m) : m;
+  });
+}
+
 function mergeSingleMessage(
   cur: AssistantMessage | undefined,
   msg: AssistantMessage,
@@ -469,6 +522,16 @@ export function AssistantView({
   const [atTimelineTop, setAtTimelineTop] = useState(false);
   const [compactSummary, setCompactSummary] = useState<string>('');
   const [compactCursor, setCompactCursor] = useState<number>(0);
+  const [compactSnapshotMsgId, setCompactSnapshotMsgId] = useState<string | null>(null);
+  const [interactEpoch, setInteractEpoch] = useState<number>(1);
+  const [handoffInboxCount, setHandoffInboxCount] = useState<number>(0);
+  const [activeBackgrounds, setActiveBackgrounds] = useState<AssistantBackgroundState[]>([]);
+  const [recentBackgrounds, setRecentBackgrounds] = useState<AssistantBackgroundState[]>([]);
+  const [backgroundLimit, setBackgroundLimit] = useState<number>(3);
+  const [bgDrawerOpen, setBgDrawerOpen] = useState<boolean>(false);
+  const [bgDrawerLoading, setBgDrawerLoading] = useState<boolean>(false);
+  const [bgDrawerError, setBgDrawerError] = useState<string | null>(null);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState<boolean>(false);
   const [board, setBoard] = useState<AssistantBoardDoc>({
     version: 0,
     updatedAt: '',
@@ -592,16 +655,38 @@ export function AssistantView({
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const routesRef = useRef(routes);
   routesRef.current = routes;
+  const bgDrawerOpenRef = useRef(false);
+  bgDrawerOpenRef.current = bgDrawerOpen;
+  const prevActiveBgCountRef = useRef(0);
 
   const activeAssistantMsg = useMemo(
     () =>
       [...messages]
         .reverse()
-        .find((m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'))
+        .find((m) => m.role === 'assistant' && !m.handoffFromBgId && (m.status === 'pending' || m.status === 'running'))
       ?? null,
     [messages],
   );
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeAssistantMsg?.runId ?? null;
+  const hasActiveDemoted = useMemo(
+    () =>
+      messages.some((m) => m.role === 'assistant' && Boolean(m.handoffFromBgId) && (m.status === 'pending' || m.status === 'running'))
+      || activeBackgrounds.some((b) => b.kind === 'demoted'),
+    [messages, activeBackgrounds],
+  );
+  const activeWorkerCount = useMemo(
+    () => activeBackgrounds.filter((b) => b.kind !== 'compact').length,
+    [activeBackgrounds],
+  );
+  const activeCompactBg = useMemo(
+    () => activeBackgrounds.find((b) => b.kind === 'compact') ?? null,
+    [activeBackgrounds],
+  );
   const isGenerating = Boolean(activeAssistantMsg);
+  const isPrivacyLockedTurn = Boolean(isGenerating && (includeSecret || activeAssistantMsg?.secret));
+  const isSecretMutateBlocked = isGenerating || hasActiveDemoted;
+  const isClearBlocked = isGenerating || activeWorkerCount > 0 || (messages.length === 0 && !compactSummary);
 
   const routeGroups = useMemo(() => groupAssistantRoutes(routes), [routes]);
   const quotaText = useMemo(() => formatRunnerQuota(runner.quotas), [runner.quotas]);
@@ -638,6 +723,21 @@ export function AssistantView({
       setSelectedRoute(snap.session?.selectedRoute || DEFAULT_ASSISTANT_ROUTE);
       setCompactSummary(snap.session?.compactSummary || '');
       setCompactCursor(Number(snap.session?.compactCursor) || 0);
+      setCompactSnapshotMsgId(snap.session?.compactSnapshotMsgId ?? null);
+      if (typeof snap.session?.interactEpoch === 'number' && Number.isFinite(snap.session.interactEpoch)) {
+        setInteractEpoch(snap.session.interactEpoch);
+      }
+      if (Array.isArray(snap.session?.activeBackgrounds)) {
+        setActiveBackgrounds(snap.session.activeBackgrounds);
+        prevActiveBgCountRef.current = snap.session.activeBackgrounds.length;
+        setCompacting(snap.session.activeBackgrounds.some((b) => b.kind === 'compact'));
+      }
+      if (Array.isArray(snap.session?.recentBackgrounds)) {
+        setRecentBackgrounds(snap.session.recentBackgrounds);
+      }
+      if (Array.isArray(snap.session?.handoffInbox)) {
+        setHandoffInboxCount(snap.session.handoffInbox.length);
+      }
       setBoard(snap.board || { version: 0, updatedAt: '', content: '' });
       if (Array.isArray(snap.schedules)) {
         setSchedules(snap.schedules);
@@ -650,6 +750,68 @@ export function AssistantView({
       }
     },
     [],
+  );
+
+  const refreshBackgrounds = useCallback(async () => {
+    setBgDrawerLoading(true);
+    setBgDrawerError(null);
+    try {
+      const res = await listAssistantBackgrounds({ csrfToken });
+      setBackgroundLimit(res.limit);
+      setActiveBackgrounds(res.active);
+      setRecentBackgrounds(res.recent);
+      prevActiveBgCountRef.current = res.active.length;
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setBgDrawerError(err instanceof ApiError ? err.message : '加载后台任务失败，请重试。');
+    } finally {
+      setBgDrawerLoading(false);
+    }
+  }, [csrfToken]);
+
+  const handleOpenBgDrawer = useCallback(() => {
+    setBgDrawerOpen(true);
+    void refreshBackgrounds();
+  }, [refreshBackgrounds]);
+
+  const handleSteerBackground = useCallback(
+    async (bgId: string, message: string, mode: 'followup' | 'interrupt'): Promise<boolean> => {
+      setBgDrawerError(null);
+      try {
+        const res = await steerAssistantBackground({ bgId, message, mode, csrfToken });
+        if (res.status === 'already_completed') {
+          onFlashStatus('该后台任务已完工，可在时间线查看结果');
+        } else {
+          onFlashStatus(mode === 'interrupt' ? '已发送纠偏指令' : '已追加补充指令');
+        }
+        await refreshBackgrounds();
+        return true;
+      } catch (err) {
+        if (err instanceof NotLoggedInError) return false;
+        setBgDrawerError(err instanceof ApiError ? err.message : '发送后台指令失败，请重试。');
+        return false;
+      }
+    },
+    [csrfToken, onFlashStatus, refreshBackgrounds],
+  );
+
+  const handleCancelBackground = useCallback(
+    async (bgId: string) => {
+      setBgDrawerError(null);
+      try {
+        const res = await cancelAssistantBackground({ bgId, csrfToken });
+        if (res.status === 'already_completed') {
+          onFlashStatus('该后台任务已完工');
+        } else {
+          onFlashStatus('已停止后台任务');
+        }
+        await refreshBackgrounds();
+      } catch (err) {
+        if (err instanceof NotLoggedInError) return;
+        setBgDrawerError(err instanceof ApiError ? err.message : '停止后台任务失败，请重试。');
+      }
+    },
+    [csrfToken, onFlashStatus, refreshBackgrounds],
   );
 
   const refreshSchedules = useCallback(async () => {
@@ -704,6 +866,12 @@ export function AssistantView({
     setAtTimelineTop(false);
     setCompactSummary('');
     setCompactCursor(0);
+    setCompactSnapshotMsgId(null);
+    setActiveBackgrounds([]);
+    setRecentBackgrounds([]);
+    setHandoffInboxCount(0);
+    setHasUnreadBelow(false);
+    prevActiveBgCountRef.current = 0;
     onFilesChanged();
   }, [onFilesChanged]);
 
@@ -773,8 +941,11 @@ export function AssistantView({
       }
       if (incoming.length > 0) {
         if (incoming.some(m => m.secret)) onFilesChanged();
+        const runId = typeof data.runId === 'string' ? data.runId : undefined;
+        const replacesRunId = typeof data.replacesRunId === 'string' ? data.replacesRunId : null;
+        if (!autoScrollRef.current) setHasUnreadBelow(true);
         setMessageState((prev) => {
-          const nextMessages = upsertMessages(prev.messages, incoming);
+          const nextMessages = applyTurnCreated(prev.messages, { runId, replacesRunId, incoming });
           const added = Math.max(0, nextMessages.length - prev.messages.length);
           return {
             ...prev,
@@ -786,6 +957,94 @@ export function AssistantView({
       if (typeof data.selectedRoute === 'string' && data.selectedRoute) {
         setSelectedRoute(data.selectedRoute);
       }
+    };
+
+    const onTurnDemoted = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const msgId = typeof data.assistantMessageId === 'string' ? data.assistantMessageId : '';
+      const bgId = typeof data.bgId === 'string' ? data.bgId : '';
+      const inPlace = Boolean(data.inPlace);
+      if (!msgId) return;
+      setMessageState((prev) => {
+        if (!inPlace) {
+          const nextMessages = prev.messages.filter((m) => m.id !== msgId);
+          if (nextMessages.length === prev.messages.length) return prev;
+          return {
+            ...prev,
+            messages: nextMessages,
+            total: Math.max(nextMessages.length, prev.total - 1),
+          };
+        }
+        return {
+          ...prev,
+          messages: prev.messages.map((m) =>
+            m.id === msgId ? { ...m, handoffFromBgId: bgId || m.handoffFromBgId } : m,
+          ),
+        };
+      });
+    };
+
+    const onInteractWake = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data || !data.assistantMessage || typeof data.assistantMessage !== 'object') return;
+      const wakeMsg = data.assistantMessage as AssistantMessage;
+      if (!autoScrollRef.current) setHasUnreadBelow(true);
+      setMessageState((prev) => {
+        const nextMessages = upsertMessages(prev.messages, [wakeMsg]);
+        const added = Math.max(0, nextMessages.length - prev.messages.length);
+        return {
+          ...prev,
+          messages: nextMessages,
+          total: Math.max(nextMessages.length, prev.total + added),
+        };
+      });
+    };
+
+    const onBackgroundsChanged = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      if (typeof data.interactEpoch === 'number' && Number.isFinite(data.interactEpoch)) {
+        setInteractEpoch(data.interactEpoch);
+      }
+      if ('compactSnapshotMsgId' in data) {
+        setCompactSnapshotMsgId(typeof data.compactSnapshotMsgId === 'string' ? data.compactSnapshotMsgId : null);
+      }
+      if (typeof data.inboxCount === 'number' && Number.isFinite(data.inboxCount)) {
+        setHandoffInboxCount(data.inboxCount);
+      }
+      if (Array.isArray(data.activeBackgrounds)) {
+        const nextActive = data.activeBackgrounds as AssistantBackgroundState[];
+        const dropped = nextActive.length < prevActiveBgCountRef.current;
+        prevActiveBgCountRef.current = nextActive.length;
+        setActiveBackgrounds(nextActive);
+        if (!nextActive.some((b) => b.kind === 'compact')) {
+          setCompacting(false);
+          setCompactStatusText(null);
+        }
+        if (bgDrawerOpenRef.current || dropped) {
+          void refreshBackgrounds();
+        }
+      }
+    };
+
+    const onBackgroundProgress = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (!data) return;
+      const bgId = typeof data.bgId === 'string' ? data.bgId : '';
+      if (!bgId) return;
+      setActiveBackgrounds((prev) =>
+        prev.map((bg) => {
+          if (bg.bgId !== bgId) return bg;
+          return {
+            ...bg,
+            ...(typeof data.toolSteps === 'number' ? { toolSteps: data.toolSteps } : {}),
+            ...(typeof data.detail === 'string' ? { detail: data.detail } : {}),
+            ...(typeof data.preview === 'string' ? { preview: data.preview } : {}),
+            ...(Array.isArray(data.pageIds) ? { pageIds: data.pageIds as string[], pageId: (data.pageIds[0] as string) ?? null } : {}),
+          };
+        }),
+      );
     };
 
     const onDelta = (evt: MessageEvent) => {
@@ -801,19 +1060,13 @@ export function AssistantView({
       if (!runId && !msgId) return;
       setMessageState((prev) => ({
         ...prev,
-        messages: prev.messages.map((m) => {
-          if (m.role !== 'assistant') return m;
-          if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
-            return {
-              ...m,
-              status: 'running',
-              content: fullContent !== null ? fullContent : `${m.content}${deltaText}`,
-              ...(route ? { route } : {}),
-              ...(routeLabel ? { routeLabel } : {}),
-            };
-          }
-          return m;
-        }),
+        messages: patchMessageByTarget(prev.messages, msgId, runId, (m) => ({
+          ...m,
+          status: 'running',
+          content: fullContent !== null ? fullContent : `${m.content}${deltaText}`,
+          ...(route ? { route } : {}),
+          ...(routeLabel ? { routeLabel } : {}),
+        })),
       }));
     };
 
@@ -838,20 +1091,14 @@ export function AssistantView({
       if (!runId && !msgId) return;
       setMessageState((prev) => ({
         ...prev,
-        messages: prev.messages.map((m) => {
-          if (m.role !== 'assistant') return m;
-          if ((msgId && m.id === msgId) || (runId && m.runId === runId)) {
-            return {
-              ...m,
-              status: m.status === 'pending' ? 'running' : m.status,
-              statusDetail: detail,
-              ...(route ? { route } : {}),
-              ...(routeLabel ? { routeLabel } : {}),
-              ...(incomingToolCalls ? { toolCalls: incomingToolCalls } : {}),
-            };
-          }
-          return m;
-        }),
+        messages: patchMessageByTarget(prev.messages, msgId, runId, (m) => ({
+          ...m,
+          status: m.status === 'pending' ? 'running' : m.status,
+          statusDetail: detail,
+          ...(route ? { route } : {}),
+          ...(routeLabel ? { routeLabel } : {}),
+          ...(incomingToolCalls ? { toolCalls: incomingToolCalls } : {}),
+        })),
       }));
     };
 
@@ -877,10 +1124,16 @@ export function AssistantView({
         return;
       }
 
-      setCanceling(false);
+      if (!data.runId || data.runId === activeRunIdRef.current) {
+        setCanceling(false);
+      }
       if (data.message && typeof data.message === 'object') {
         const finalMsg = data.message as AssistantMessage;
         setMessageState((prev) => {
+          const isNew = !prev.messages.some((m) => m.id === finalMsg.id);
+          if (isNew && !autoScrollRef.current) {
+            setHasUnreadBelow(true);
+          }
           const nextMessages = upsertMessages(prev.messages, [finalMsg]);
           const added = Math.max(0, nextMessages.length - prev.messages.length);
           return {
@@ -942,6 +1195,10 @@ export function AssistantView({
     es.addEventListener('init', onInit);
     es.addEventListener('runner_status', onRunnerStatus);
     es.addEventListener('turn_created', onTurnCreated);
+    es.addEventListener('turn_demoted', onTurnDemoted);
+    es.addEventListener('interact_wake', onInteractWake);
+    es.addEventListener('backgrounds_changed', onBackgroundsChanged);
+    es.addEventListener('background_progress', onBackgroundProgress);
     es.addEventListener('delta', onDelta);
     es.addEventListener('status', onStatus);
     es.addEventListener('complete', onComplete);
@@ -953,7 +1210,7 @@ export function AssistantView({
     return () => {
       es.close();
     };
-  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged, resetConversation]);
+  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged, resetConversation, refreshBackgrounds]);
 
   // 手机锁屏切回页面时静默刷新一次完整状态，保证不丢半截流式内容
   useEffect(() => {
@@ -1061,11 +1318,18 @@ export function AssistantView({
     const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
     if (distanceFromBottom < AUTO_SCROLL_BOTTOM_THRESHOLD) {
       autoScrollRef.current = true;
+      setHasUnreadBelow(false);
     } else if (currentTop < prevTop) {
       autoScrollRef.current = false;
     }
     syncTimelineTopState(el);
   }, [syncTimelineTopState, stopPress]);
+
+  const handleJumpToBottom = useCallback(() => {
+    autoScrollRef.current = true;
+    setHasUnreadBelow(false);
+    scrollTimelineToBottom();
+  }, [scrollTimelineToBottom]);
 
   const handleLoadMore = useCallback(async () => {
     if (loadingMoreRef.current || !hasMoreMessages) return;
@@ -1171,9 +1435,10 @@ export function AssistantView({
     Array.from(e.dataTransfer?.types ?? []).includes('Files');
 
   const handleSend = useCallback(async () => {
-    const trimmed = inputText.trim();
+    const submittedText = inputText;
+    const trimmed = submittedText.trim();
     const attachmentRefs = readyAttachments.map((t) => ({ fileId: (t.file as FileManifestItem).id }));
-    if ((!trimmed && attachmentRefs.length === 0) || sending || isGenerating || hasUploadingAttachment) return;
+    if ((!trimmed && attachmentRefs.length === 0) || sending || isPrivacyLockedTurn || hasUploadingAttachment) return;
     if (trimmed.length > MAX_ASSISTANT_MESSAGE_CHARS) {
       setActionError(`单条消息不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
       return;
@@ -1181,6 +1446,7 @@ export function AssistantView({
     setSending(true);
     setActionError(null);
     autoScrollRef.current = true;
+    setHasUnreadBelow(false);
     scrollTimelineToBottom();
     try {
       const epoch = sessionEpochRef.current;
@@ -1191,11 +1457,16 @@ export function AssistantView({
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
         csrfToken,
       });
-      setInputText('');
+      setInputText((cur) => (cur === submittedText ? '' : cur));
       uploadQueue.clearFinished();
       if (epoch !== sessionEpochRef.current) return;
       setMessageState((prev) => {
-        const nextMessages = upsertMessages(prev.messages, [res.userMessage, res.assistantMessage]);
+        const nextMessages = applyTurnCreated(prev.messages, {
+          runId: res.runId,
+          replacesRunId: res.replacesRunId ?? null,
+          incoming: [res.userMessage, res.assistantMessage],
+          fromHttp: true,
+        });
         const added = Math.max(0, nextMessages.length - prev.messages.length);
         return {
           ...prev,
@@ -1209,7 +1480,7 @@ export function AssistantView({
     } finally {
       setSending(false);
     }
-  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isGenerating, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
+  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
 
   const handleCancel = useCallback(async () => {
     if (canceling || !activeAssistantMsg) return;
@@ -1242,7 +1513,7 @@ export function AssistantView({
   }, [activeAssistantMsg, canceling, csrfToken, onFlashStatus]);
 
   const handleTriggerCompact = useCallback(async () => {
-    if (compacting || isGenerating) return;
+    if (compacting || messages.length === 0) return;
     setCompacting(true);
     setActionError(null);
     setCompactStatusText('正在请求压缩上下文…');
@@ -1255,7 +1526,7 @@ export function AssistantView({
       setCompactStatusText(null);
       setActionError(err instanceof ApiError ? err.message : '压缩上下文失败，请重试。');
     }
-  }, [compacting, csrfToken, isGenerating, onFlashStatus]);
+  }, [compacting, csrfToken, messages.length, onFlashStatus]);
 
   const handleConfirmClear = useCallback(async () => {
     if (clearing) return;
@@ -1402,6 +1673,15 @@ export function AssistantView({
           <div className="assistant-topbar__actions">
             <button
               type="button"
+              className={`btn btn--xs ${activeWorkerCount > 0 || activeCompactBg ? 'btn--primary bg-badge-btn' : 'btn--secondary'}`}
+              data-testid="assistant-bg-drawer-btn"
+              onClick={handleOpenBgDrawer}
+              title="查看并操控后台并发任务池（追加补充 / 纠偏 / 停止）"
+            >
+              后台{activeWorkerCount > 0 ? ` ${activeWorkerCount}` : (activeCompactBg ? ' 压缩中' : '')}
+            </button>
+            <button
+              type="button"
               className={`btn btn--xs ${detailMode ? 'btn--primary' : 'btn--ghost'}`}
               data-testid="assistant-detail-mode-toggle"
               aria-pressed={detailMode}
@@ -1430,7 +1710,7 @@ export function AssistantView({
             <button
               type="button"
               className="btn btn--ghost btn--xs"
-              disabled={compacting || isGenerating || messages.length === 0}
+              disabled={compacting || messages.length === 0}
               onClick={() => void handleTriggerCompact()}
             >
               {compacting ? '压缩中…' : '压缩上下文'}
@@ -1438,7 +1718,7 @@ export function AssistantView({
             <button
               type="button"
               className="btn btn--ghost btn--xs"
-              disabled={isGenerating || (messages.length === 0 && !compactSummary)}
+              disabled={isClearBlocked}
               onClick={() => setClearDialogOpen(true)}
             >
               清空
@@ -1455,7 +1735,7 @@ export function AssistantView({
             className="assistant-route-select"
             aria-label="选择模型与运行器"
             value={selectedRoute}
-            disabled={routeSaving || isGenerating}
+            disabled={routeSaving}
             onChange={(e) => void handleRouteChange(e.target.value)}
           >
             {routeGroups.map((group) => (
@@ -1616,11 +1896,15 @@ export function AssistantView({
                   const isUser = msg.role === 'user';
                   const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
                   const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
+                  const isDemotedInPlace = !isUser && Boolean(msg.handoffFromBgId) && isActive;
+                  const isBgDirectDone = !isUser && !isActive && (msg.triggerSource === 'handoff' || Boolean(msg.handoffFromBgId));
+                  const isCompactAnchor = detailMode && Boolean(compactSnapshotMsgId && msg.id === compactSnapshotMsgId);
                   return (
                     <div
                       key={msg.id}
                       className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
                       data-msg-id={msg.id}
+                      data-bg-id={msg.handoffFromBgId || undefined}
                       data-secret={msg.secret || undefined}
                       onPointerDown={e => {
                         if (e.pointerType === 'mouse') return;
@@ -1666,6 +1950,24 @@ export function AssistantView({
                           {msg.triggerSource === 'schedule' && (
                             <span className="assistant-schedule-pill">
                               ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
+                            </span>
+                          )}
+                          {isDemotedInPlace && (
+                            <span
+                              className="assistant-handoff-pill assistant-handoff-pill--live"
+                              data-testid="assistant-demoted-badge"
+                              title={msg.handoffFromBgId ? `后台任务：${msg.handoffFromBgId}` : undefined}
+                            >
+                              后台继续生成
+                            </span>
+                          )}
+                          {isBgDirectDone && (
+                            <span
+                              className="assistant-handoff-pill"
+                              data-testid="assistant-handoff-badge"
+                              title={msg.handoffFromBgId ? `来自后台任务：${msg.handoffFromBgId}` : undefined}
+                            >
+                              后台任务完成
                             </span>
                           )}
                           {msg.status === 'canceled' && (
@@ -1721,6 +2023,7 @@ export function AssistantView({
                         {detailMode && (
                           (msg.toolCalls && msg.toolCalls.length > 0)
                           || (msg.fileSummaries && msg.fileSummaries.length > 0)
+                          || (msg.steerRecords && msg.steerRecords.length > 0)
                           || msg.triggerSource === 'handoff'
                           || Boolean(msg.handoffFromBgId)
                         ) && (
@@ -1733,6 +2036,9 @@ export function AssistantView({
                               {msg.fileSummaries && msg.fileSummaries.length > 0 && (
                                 <span className="assistant-detail-panel__chip">摘要 {msg.fileSummaries.length}</span>
                               )}
+                              {msg.steerRecords && msg.steerRecords.length > 0 && (
+                                <span className="assistant-detail-panel__chip">转交 {msg.steerRecords.length}</span>
+                              )}
                               {(msg.triggerSource === 'handoff' || msg.handoffFromBgId) && (
                                 <span className="assistant-detail-panel__chip">后台交接</span>
                               )}
@@ -1744,6 +2050,22 @@ export function AssistantView({
                                   <div className="assistant-detail-handoff-row">
                                     来源：{msg.handoffFromBgId || '后台任务'}
                                   </div>
+                                </div>
+                              )}
+                              {msg.steerRecords && msg.steerRecords.length > 0 && (
+                                <div className="assistant-detail-section" data-testid="assistant-detail-steers">
+                                  <div className="assistant-detail-section__title">bg_steer 转交记录</div>
+                                  <ul className="assistant-detail-list">
+                                    {msg.steerRecords.map((rec, idx) => (
+                                      <li key={`${rec.at}-${idx}`} className="assistant-detail-file-item">
+                                        <span className="assistant-detail-file-item__id">
+                                          {rec.mode === 'interrupt' ? 'interrupt (纠偏)' : 'followup (补充)'}
+                                          {rec.at ? ` · ${formatUpdatedAt(rec.at)}` : ''}
+                                        </span>
+                                        <span className="assistant-detail-file-item__summary">{rec.summary}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
                                 </div>
                               )}
                               {msg.toolCalls && msg.toolCalls.length > 0 && (
@@ -1800,17 +2122,22 @@ export function AssistantView({
                     )}
                     <div className="assistant-privacy-actions">
                       {msg.secret && <span>🔒 助手可见摘要：{msg.redactedContent}</span>}
-                      <button className="btn btn--xs btn--ghost" type="button" disabled={isGenerating}
+                      <button className="btn btn--xs btn--ghost" type="button" disabled={isSecretMutateBlocked}
                         onClick={() => void changeSecret(msg)}>{msg.secret ? '取消保密' : '设为保密'}</button>
                       <button type="button" className="btn btn--ghost btn--xs" aria-label="保密选项"
                         onClick={() => setMenuId(menuId === msg.id ? null : msg.id)}>⋯</button>
                       {menuId === msg.id && <>
-                        <button type="button" className="btn btn--xs btn--secondary" disabled={isGenerating}
+                        <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
                           onClick={() => void changeSecret(msg, true)}>{msg.secret ? '仅解除此条' : '仅保密此条'}</button>
-                        {msg.secret && <button type="button" className="btn btn--xs btn--secondary" disabled={isGenerating}
+                        {msg.secret && <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
                           onClick={() => void changeSecret(msg, false, true)}>重新脱敏</button>}
                       </>}
                     </div>
+                    {isCompactAnchor && (
+                      <div className="assistant-compact-anchor" data-testid="assistant-compact-snapshot-marker">
+                        无感接班锚点 · {compactSnapshotMsgId} · Epoch #{interactEpoch}
+                      </div>
+                    )}
                   </div>
                 );
                 })}
@@ -1822,12 +2149,25 @@ export function AssistantView({
 
       <div className="assistant-composer">
         <div className="assistant-composer__inner">
+          {hasUnreadBelow && (
+            <div className="assistant-jump-bottom-wrap">
+              <button
+                type="button"
+                className="btn btn--secondary btn--xs assistant-jump-bottom-btn"
+                data-testid="assistant-scroll-bottom-btn"
+                onClick={handleJumpToBottom}
+              >
+                ↓ 有新消息，回到底部
+              </button>
+            </div>
+          )}
           {includeSecret && <div className="assistant-private">🔒 新问答将保密 · 离开页面或闲置 5 分钟自动锁定</div>}
           {isGenerating && (
             <div className="assistant-stop-row">
               <span className="assistant-stop-row__hint">
                 {activeAssistantMsg?.statusDetail
                   || `正在通过 ${activeAssistantMsg?.routeLabel || getAssistantRouteLabel(selectedRoute, routes)} 生成回复…`}
+                {!isPrivacyLockedTurn && '（可直接补充或插话）'}
               </span>
               <button
                 type="button"
@@ -1942,7 +2282,7 @@ export function AssistantView({
               className="btn btn--primary assistant-send-btn"
               disabled={
                 sending
-                || isGenerating
+                || isPrivacyLockedTurn
                 || hasUploadingAttachment
                 || (!inputText.trim() && readyAttachments.length === 0)
               }
@@ -1953,6 +2293,23 @@ export function AssistantView({
           </div>
         </div>
       </div>
+
+      <BackgroundDrawer
+        open={bgDrawerOpen}
+        loading={bgDrawerLoading}
+        error={bgDrawerError}
+        limit={backgroundLimit}
+        active={activeBackgrounds}
+        recent={recentBackgrounds}
+        routes={routes}
+        compactSnapshotMsgId={compactSnapshotMsgId}
+        interactEpoch={interactEpoch}
+        handoffInboxCount={handoffInboxCount}
+        onClose={() => setBgDrawerOpen(false)}
+        onRefresh={() => void refreshBackgrounds()}
+        onSteer={handleSteerBackground}
+        onCancel={handleCancelBackground}
+      />
 
       {boardOpen && (
         <div
