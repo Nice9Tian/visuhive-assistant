@@ -289,27 +289,55 @@ function applyTurnCreated(
   },
 ): AssistantMessage[] {
   const { replacesRunId, incoming, fromHttp } = payload;
-  if (!replacesRunId) {
-    if (fromHttp) {
-      // A delayed HTTP 201 must never overwrite an assistant bubble whose runId
-      // has already rotated due to a subsequent unproductive restart.
-      const safeIncoming = incoming.filter((inc) => {
-        if (inc.role !== 'assistant') return true;
+  const existingAssistant = incoming.find(
+    (inc) => inc.role === 'assistant' && prev.some((m) => m.id === inc.id),
+  );
+  const safeIncoming = !replacesRunId && fromHttp
+    // A delayed HTTP 201 must never overwrite messages whose runId has already
+    // rotated due to a subsequent unproductive restart.
+    ? incoming.filter((inc) => {
         const cur = prev.find((m) => m.id === inc.id);
         return !cur || cur.runId === inc.runId;
-      });
-      return upsertMessages(prev, safeIncoming);
-    }
-    return upsertMessages(prev, incoming);
+      })
+    : incoming;
+
+  let next: AssistantMessage[];
+  if (replacesRunId) {
+    const nextRunId = payload.runId || safeIncoming.find((m) => m.role === 'assistant')?.runId || '';
+    next = prev.map((m) => {
+      if (m.runId !== replacesRunId) return m;
+      const replacement = safeIncoming.find((inc) => inc.id === m.id);
+      if (replacement) return replacement;
+      return nextRunId ? { ...m, runId: nextRunId } : m;
+    });
+  } else {
+    next = prev.map((m) => {
+      const replacement = safeIncoming.find((inc) => inc.id === m.id);
+      return replacement ? mergeSingleMessage(m, replacement) : m;
+    });
   }
-  const nextRunId = payload.runId || incoming.find((m) => m.role === 'assistant')?.runId || '';
-  const updated = prev.map((m) => {
-    if (m.runId !== replacesRunId) return m;
-    const replacement = incoming.find((inc) => inc.id === m.id);
-    if (replacement) return replacement;
-    return nextRunId ? { ...m, runId: nextRunId } : m;
-  });
-  return upsertMessages(updated, incoming.filter((inc) => !updated.some((m) => m.id === inc.id)));
+
+  const fresh = safeIncoming.filter((inc) => !next.some((m) => m.id === inc.id));
+  if (fresh.length === 0) return next;
+
+  // Short-window batching splices new user follow-ups directly before the reused
+  // assistant bubble so timeline order matches the server ([U0, U1, A0]).
+  if (existingAssistant) {
+    const batchIdx = next.findIndex((m) => m.id === existingAssistant.id);
+    if (batchIdx >= 0) {
+      const batchUsers = fresh.filter((m) => m.role === 'user');
+      const others = fresh.filter((m) => m.role !== 'user');
+      if (batchUsers.length > 0) {
+        next.splice(batchIdx, 0, ...batchUsers);
+      }
+      if (others.length > 0) {
+        next.push(...others);
+      }
+      return next;
+    }
+  }
+
+  return [...next, ...fresh];
 }
 
 function patchMessageByTarget(

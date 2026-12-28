@@ -2915,6 +2915,10 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     await sendBtn.click();
     await page.locator('.assistant-msg--user', { hasText: 'M1 补充' }).waitFor({ state: 'visible' });
     assert.equal(await page.locator('.assistant-msg--assistant').count(), 1, '短窗合批不得产生幽灵重复气泡');
+    const batchedRoles = await page.locator('.assistant-msg').evaluateAll((els) =>
+      els.map((el) => el.getAttribute('data-msg-role')),
+    );
+    assert.deepEqual(batchedRoles, ['user', 'user', 'assistant'], '短窗合批的新用户消息必须插在复用的助手气泡之前');
 
     // 2. Runner 认领并执行工具（未吐字） -> 用户发 M2 -> 原回合降级后台，空气泡移除，无幽灵残留
     const job1 = (await runner.poll()).job;
@@ -3159,6 +3163,15 @@ test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班�
     });
     const compactJob = (await runner.poll()).job;
     assert.equal(compactJob.kind, 'compact');
+    // 打开后台抽屉并手动刷新，确认进行中的 compact 压缩任务不会被 bg_list 覆盖隐藏
+    await page.getByTestId('assistant-bg-drawer-btn').click();
+    const drawer = page.getByTestId('assistant-bg-drawer');
+    const compactCard = drawer.locator('[data-bg-kind="compact"]');
+    await compactCard.waitFor({ state: 'visible' });
+    await drawer.getByRole('button', { name: '刷新' }).click();
+    await compactCard.waitFor({ state: 'visible' });
+    assert.match(await page.getByTestId('assistant-bg-drawer-btn').innerText(), /压缩中/);
+    await drawer.getByRole('button', { name: '关闭' }).click();
     await runner.complete(compactJob, '', {
       compactUpdate: { compactSummary: '无感压缩摘要', snapshotMsgId: 'hist_17' },
     });

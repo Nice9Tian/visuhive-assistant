@@ -2471,8 +2471,10 @@ export function createAssistantService({
         const outcome = await updateSessionWithRetry(auth, session => {
           const pool = workers(session);
           if (action === 'bg_list') {
+            // Runner/MCP callers keep the worker-only view; browsers also see active compact jobs.
+            const list = fromRunner ? pool : session.activeBackgrounds;
             return { skipWrite: true, response: { limit: maxBackgrounds,
-              active: pool.map(b => backgroundView(b, bucket.liveRuns.get(b.runId))),
+              active: list.map(b => backgroundView(b, bucket.liveRuns.get(b.runId))),
               recent: (session.recentBackgrounds || []).map(b => backgroundView(b)) } };
           }
           if (action === 'bg_spawn') {
