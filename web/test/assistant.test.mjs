@@ -47,9 +47,9 @@ function runnerHeaders(mcpKey) {
 }
 
 /** 建立 SSE 连接并提供按事件名等待帧的工具函数。 */
-async function openSseStream(origin, sessionToken) {
+async function openSseStream(origin, sessionToken, query = '') {
   const ac = new AbortController();
-  const res = await fetch(`${origin}/api/ai-desk/assistant/stream`, {
+  const res = await fetch(`${origin}/api/ai-desk/assistant/stream${query}`,  {
     headers: { cookie: `vh_session=${sessionToken}`, accept: 'text/event-stream' },
     signal: ac.signal,
   });
@@ -1387,7 +1387,7 @@ async function agentFixture(t) {
   async function api(path, data, expected = 200) {
     const result = await apiJson(bffOrigin, `/api/ai-desk/assistant/${path}`, {
       method: !data ? 'GET' : path.split('?')[0] === 'board' ? 'PUT' : 'POST',
-      headers: path.startsWith('runner/') ? runnerHeaders(mcpKey) : data ? browser : headers,
+      headers: path.startsWith('runner/') || path === 'history' ? runnerHeaders(mcpKey) : data ? browser : headers,
       body: JSON.stringify(data),
     });
     assert.equal(result.status, expected, `${path}: ${result.text.slice(0, 200)}`);
@@ -1609,4 +1609,128 @@ test('toolCalls: 截断上限 <= 30、live overlay、保密模式(#24)严格剥�
   const revealedSec = secretView.session.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
   assert.equal(revealedSec.toolCalls?.length, 1);
   assert.equal(revealedSec.toolCalls[0].name, 'vault_search');
+});
+
+
+test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先脱敏后回查', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const streams = await Promise.all(['', '?includeSecret=1'].map(q => openSseStream(world.bffOrigin, world.sessionToken, q)));
+  const [normal, privateView] = streams;
+  t.after(() => Promise.all(streams.map(s => s.close())));
+  const safe = obj => assert.doesNotMatch(JSON.stringify(obj), /PII|attachments|fileSummaries|toolCalls/);
+  const file = vault.seedFile({ id: 'file_priv1234', group: 'temp', fileName: 'PII.png',
+    content: Buffer.from('fake image'), mimeType: 'image/png' });
+  const { runId, userMessage } = await api('messages', {
+    secret: true, content: 'PII-question', attachments: [{ fileId: file.id }],
+  }, 201);
+  safe(userMessage);
+  assert.equal(vault.readDecrypted('files.json').files[0].access, 'secret');
+  const poll = () => api('runner/poll', { timeoutMs: 0, runnerInfo: { cacheLedger: true } });
+  const { job } = await poll();
+  assert.equal(job.userMessage.content, 'PII-question');
+  assert.equal(job.secret, true);
+  const filesHeaders = { cookie: `vh_session=${world.sessionToken}` };
+  const list = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: filesHeaders });
+  assert.equal(list.status, 200);
+  assert.doesNotMatch(list.text, /PII/);
+  const url = `${world.bffOrigin}/api/ai-desk/files/${file.id}/content`;
+  assert.equal((await fetch(url, { headers: filesHeaders })).status, 404);
+  assert.equal(await (await fetch(`${url}?includeSecret=1`, { headers: filesHeaders })).text(), 'fake image');
+  const chunk = (grant = '') => fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${file.id}/chunk/0`, {
+    headers: { ...runnerHeaders(world.mcpKey), 'x-assistant-attachment': grant },
+  });
+  assert.equal((await chunk()).status, 404);
+  assert.equal((await chunk('invalid')).status, 404);
+  assert.equal(await (await chunk(job.attachmentGrant)).text(), 'fake image');
+  assert.equal(job.forceNewSession, true);
+  safe(job.session);
+  await api('messages/secret', { runId, secret: true }, 409);
+  await api('runner/event', { runId, type: 'delta', text: 'PII-delta' });
+  await api('runner/event', { runId, type: 'tool', detail: 'PII-live', toolCall: { name: 'PII-name' } });
+  await privateView.waitForEvent(e => e.data.delta === 'PII-delta');
+  safe(await api('state'));
+  safe(await api('messages'));
+  assert.match(JSON.stringify(await api('state?includeSecret=1')), /PII-live/);
+  await api('runner/complete', { runId, status: 'done', content: 'PII-answer', error: 'PII-error',
+    cliSessionUpdate: { route: job.route, sessionId: 'PII-cli' }, boardUpdate: 'PII-board',
+    fileSummaries: [{ fileId: file.id, summary: 'PII-summary' }], toolCalls: [{ name: 'PII-tool' }] });
+  await normal.waitForEvent(e => e.event === 'complete');
+  assert.equal((await chunk(job.attachmentGrant)).status, 404);
+  const privatePage = await api('messages?includeSecret=1');
+  assert.equal(privatePage.messages[1].toolCalls[0].name, 'PII-tool');
+  assert.equal(privatePage.messages[1].fileSummaries[0].summary, 'PII-summary');
+  assert.deepEqual(vault.readDecrypted(assistantSessionKey()).cliSessions, {});
+  safe(await api('state'));
+  safe(await api('messages'));
+  const { runId: nextId } = await api('messages', { content: 'ordinary' }, 201);
+  const { job: d, cacheSync } = await poll();
+  assert.equal(d.kind, 'desensitize');
+  assert.equal(d.targetMessages[0].content, 'PII-question');
+  assert.doesNotMatch(JSON.stringify(d), /PII-answer|PII-tool|PII-summary|cliSessions|board|session|attachments|schedules/);
+  assert.deepEqual(cacheSync.active, []);
+  assert.equal((await poll()).job, null);
+  await api('runner/complete', { runId: d.runId, kind: d.kind, targetRunId: runId, status: 'done',
+    desensitizeUpdate: { items: [
+      { id: d.targetIds[0], redactedContent: '咨询医疗建议' },
+      { id: d.targetIds[1], redactedContent: '北京王某123456超长私人信息' },
+    ] } });
+  await normal.waitForEvent(e => e.event === 'messages_secret_changed');
+  safe(normal.events);
+  const { job: next } = await poll();
+  assert.equal(next.runId, nextId);
+  assert.deepEqual(next.session.cliSessions, {});
+  safe(next);
+  assert.deepEqual(next.session.messages.slice(0, 2).map(m => [m.content, m.desensitizeStatus]), [
+    ['[保密提问：咨询医疗建议]', 'done'], ['[保密回复]', 'error'],
+  ]);
+  assert.equal((await api('history', { query: 'PII', includeSecret: true })).total, 0);
+  await api('runner/complete', { runId: nextId, status: 'done' });
+  await api('messages/secret', { runId, secret: false }, 403);
+  await api('messages/secret', { runId, secret: false, includeSecret: true });
+  assert.equal((await api('messages')).messages[0].content, 'PII-question');
+  assert.equal(vault.readDecrypted('files.json').files[0].access, 'normal');
+});
+
+test('P4 旧轮上锁：孤儿认领、解锁与迟到回写、清空热缓存与压缩底座', async t => {
+  const { api, world, turn, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const { runId, route } = await turn();
+  await api('runner/complete', { runId, status: 'done', content: 'private-reply', cliSessionUpdate: { route, sessionId: 'old' } });
+  const session = vault.readDecrypted(assistantSessionKey());
+  assert.equal(session.cliSessions[route].sessionId, 'old');
+  session.compactSummary = 'private-summary';
+  session.compactCursor = 2;
+  session.pendingBase = { summary: 'private-base', snapshotMsgId: session.messages[1].id, createdAt: session.updatedAt };
+  vault.seed(assistantSessionKey(), session);
+  await api('messages/secret', { runId, messageIds: ['bogus'], secret: true }, 400);
+  await api('messages/secret', { messageIds: [session.messages[0].id, 'bogus'], secret: true }, 404);
+  const locked = await api('messages/secret', { messageId: session.messages[0].id, secret: true });
+  assert.equal(locked.messages.length, 2);
+  const stored = vault.readDecrypted(assistantSessionKey());
+  assert.deepEqual(stored.cliSessions, {});
+  assert.equal(stored.pendingBase, null);
+  assert.equal(stored.compactSummary, '');
+  const poll = async () => (await api('runner/poll', { timeoutMs: 0 })).job;
+  const first = await poll();
+  world.setClock(() => Date.now() + 100_000);
+  const again = await poll();
+  assert.notEqual(again.runId, first.runId);
+  const complete = d => api('runner/complete', { runId: d.runId, kind: d.kind, status: 'done', targetRunId: runId,
+    desensitizeUpdate: { items: d.targetIds.map(id => ({ id, redactedContent: '一般信息咨询' })) } });
+  await complete(first);
+  assert.equal((await api('messages')).messages[0].desensitizeStatus, 'pending');
+  await complete(again);
+  const compact = await poll();
+  assert.equal(compact.kind, 'compact');
+  assert.doesNotMatch(JSON.stringify(compact), /private-|hello/);
+  await api('messages/secret', { runId, secret: true, regenerate: true });
+  await api('runner/complete', { runId: compact.runId, kind: 'compact', status: 'done', compactUpdate: { compactSummary: 'stale' } });
+  const retry = await poll();
+  await api('messages/secret', { runId, secret: false, includeSecret: true });
+  await complete(retry);
+  const state = (await api('state')).session;
+  assert.equal(state.compactSummary, '');
+  assert.equal(state.messages[1].content, 'private-reply');
+  assert.equal(state.messages[1].desensitizeStatus, undefined);
 });

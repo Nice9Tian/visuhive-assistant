@@ -110,6 +110,9 @@ function normalizeFilesList(payload) {
   const out = [];
   for (const f of list) {
     if (!f || typeof f !== 'object' || Array.isArray(f)) continue;
+    // A chat lock is stricter than ordinary file access: even internal keys cannot list,
+    // probe by title, mutate or delete these attachments through the model's tools.
+    if (Array.isArray(f.assistantLocks) && f.assistantLocks.length) continue;
     const id = typeof f.id === 'string' ? f.id.trim() : '';
     if (!id) continue;
 

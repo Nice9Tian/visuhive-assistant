@@ -17,6 +17,7 @@ import {
   MAX_ASSISTANT_SHAREBOARD_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
   getAssistantRouteLabel,
+  projectAssistantMessages,
 } from '@visuhive/assistant';
 import {
   ApiError,
@@ -30,6 +31,7 @@ import {
   formatFileSize,
   formatUpdatedAt,
   postAssistantMessage,
+  setAssistantSecret,
   saveAssistantBoard,
   selectAssistantRoute,
 } from '../api.ts';
@@ -46,7 +48,6 @@ import type {
   AssistantScheduleItem,
   AssistantSessionDoc,
   AssistantSubView,
-  BlobUsageInfo,
   FileManifestItem,
 } from '../types.ts';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
@@ -61,7 +62,7 @@ interface AssistantViewProps {
   onChangeSubView: (subView: AssistantSubView) => void;
   onFlashStatus: (msg: string) => void;
   /** 聊天上传完成后同步主列表的文件清单与配额，保证切回「文件」页立刻可见。 */
-  onFileUploaded: (file: FileManifestItem, usage: BlobUsageInfo) => void;
+  onFilesChanged: () => void;
   /** 在文件详情页预览指定文件。 */
   onOpenFileById: (fileId: string) => void;
 }
@@ -117,11 +118,14 @@ function DraftThumb({ task }: { task: UploadTask }) {
 
 function AttachmentItem({
   att,
+  includeSecret,
   onOpen,
 }: {
   att: AssistantAttachment;
+  includeSecret: boolean;
   onOpen: (fileId: string) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [imageMissing, setImageMissing] = useState(false);
   const isImage = INLINE_IMAGE_MIME_RE.test(att.mimeType);
   if (isImage && !imageMissing) {
@@ -131,10 +135,11 @@ function AttachmentItem({
         className="assistant-attachment assistant-attachment--image"
         data-testid="assistant-attachment-image"
         title={att.fileName}
-        onClick={() => onOpen(att.fileId)}
+        onClick={() => includeSecret ? setExpanded(!expanded) : onOpen(att.fileId)}
       >
         <img
-          src={buildFileContentUrl(att.fileId, { disposition: 'inline' })}
+          src={buildFileContentUrl(att.fileId, { disposition: 'inline', includeSecret })}
+          style={expanded ? { maxWidth: '100%', maxHeight: '70vh' } : undefined}
           alt={att.fileName}
           loading="lazy"
           onError={() => setImageMissing(true)}
@@ -160,12 +165,12 @@ function AttachmentItem({
         <span className="assistant-attachment__name" title={att.fileName}>{att.fileName}</span>
         <span className="assistant-attachment__meta">{formatFileSize(att.size)}</span>
       </span>
-      <button type="button" className="btn btn--ghost btn--xs" onClick={() => onOpen(att.fileId)}>
+      {!includeSecret && <button type="button" className="btn btn--ghost btn--xs" onClick={() => onOpen(att.fileId)}>
         预览
-      </button>
+      </button>}
       <a
         className="btn btn--ghost btn--xs"
-        href={buildFileContentUrl(att.fileId, { disposition: 'attachment' })}
+        href={buildFileContentUrl(att.fileId, { disposition: 'attachment', includeSecret })}
         download={att.fileName}
       >
         下载
@@ -273,7 +278,7 @@ function mergeSingleMessage(
   cur: AssistantMessage | undefined,
   msg: AssistantMessage,
 ): AssistantMessage {
-  if (!cur) return msg;
+  if (!cur || msg.secret || cur.secret) return msg;
   // 防止 POST /messages 的 HTTP 201 响应晚于 SSE delta/complete 到达时把已流式接收的内容与状态回退成 pending/空串
   if (cur.role === 'assistant' && msg.role === 'assistant') {
     const curRank = statusRank(cur.status);
@@ -424,7 +429,7 @@ export function AssistantView({
   subView,
   onChangeSubView,
   onFlashStatus,
-  onFileUploaded,
+  onFilesChanged,
   onOpenFileById,
 }: AssistantViewProps) {
   const [detailModeState, setDetailModeState] = useState<boolean>(readStoredDetailMode);
@@ -492,8 +497,11 @@ export function AssistantView({
   const [shellDragActive, setShellDragActive] = useState(false);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
   const shellDragDepthRef = useRef(0);
-  const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFileUploaded });
+  const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFilesChanged });
   const draftTasks = uploadQueue.tasks;
+  const draftRef = useRef(draftTasks);
+  draftRef.current = draftTasks;
+  const removeDraft = uploadQueue.remove;
   const readyAttachments = useMemo(
     () => draftTasks.filter((t) => t.status === 'done' && t.file),
     [draftTasks],
@@ -508,6 +516,75 @@ export function AssistantView({
   const lastScrollTopRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const sessionEpochRef = useRef(0);
+  const [includeSecret, setIncludeSecret] = useState(false);
+  const [menuId, setMenuId] = useState<string | null>(null);
+  const longPress = useRef<number | undefined>(undefined);
+  const stopPress = useCallback(() => window.clearTimeout(longPress.current), []);
+  const revealRef = useRef(false);
+  const loaded = useRef(0);
+  loaded.current = messages.length;
+  const viewEpoch = useRef(0);
+  const switchView = useCallback((reveal: boolean) => {
+    if (reveal === revealRef.current) return;
+    revealRef.current = reveal;
+    viewEpoch.current++;
+    sessionEpochRef.current++;
+    stopPress();
+    setMenuId(null);
+    setIncludeSecret(reveal);
+    if (!reveal) {
+      // Erase immediately, even offline. Never merge these replacements over plaintext.
+      setMessageState(prev => ({ ...prev, messages: projectAssistantMessages(prev.messages) }));
+      setInputText('');
+      for (const task of draftRef.current) removeDraft(task.key);
+    }
+  }, [stopPress, removeDraft]);
+
+  useEffect(() => {
+    if (!includeSecret) return;
+    if (subView !== 'chat') { switchView(false); return; }
+    let timer: number;
+    const lock = () => switchView(false);
+    const activity = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(lock, 5 * 60_000);
+    };
+    const hidden = () => { if (document.hidden || document.visibilityState === 'hidden') lock(); };
+    const events = ['keydown', 'pointerdown', 'scroll', 'input'];
+    events.forEach(e => window.addEventListener(e, activity, true));
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', lock);
+    activity();
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach(e => window.removeEventListener(e, activity, true));
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', lock);
+    };
+  }, [includeSecret, subView, switchView]);
+  useEffect(() => stopPress, [stopPress]);
+
+  const replacePrivate = useCallback((incoming: AssistantMessage[]) => {
+    sessionEpochRef.current++;
+    onFilesChanged();
+    const byId = new Map(incoming.map(m => [m.id, m]));
+    setMessageState(prev => ({ ...prev, messages: prev.messages.map(m => byId.get(m.id) ?? m) }));
+  }, [onFilesChanged]);
+
+  const changeSecret = async (msg: AssistantMessage, single = false, regenerate = false) => {
+    const epoch = sessionEpochRef.current;
+    setMenuId(null);
+    setActionError(null);
+    try {
+      const result = await setAssistantSecret(csrfToken, {
+        ...(single ? { messageIds: [msg.id] } : { runId: msg.runId }),
+        secret: regenerate || !msg.secret, regenerate, includeSecret,
+      });
+      if (epoch === sessionEpochRef.current) replacePrivate(result.messages);
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : '保密设置未更新，请重试。');
+    }
+  };
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const routesRef = useRef(routes);
   routesRef.current = routes;
@@ -583,7 +660,19 @@ export function AssistantView({
         setLoadError(null);
       }
       try {
-        const res = await fetchAssistantState();
+        const epoch = sessionEpochRef.current;
+        const need = loaded.current;
+        const res = await fetchAssistantState({ includeSecret, limit: need > ASSISTANT_MESSAGE_PAGE_SIZE ? need : undefined });
+        if (epoch !== sessionEpochRef.current) return;
+        // Preserve the anchor when changing modes even beyond the server's 100-message cap.
+        while (res.session.messages.length < need && res.messagesPage?.hasMore) {
+          const before = res.session.messages[0]?.id;
+          if (!before) break;
+          const older = await fetchAssistantMessages({ includeSecret, before, limit: need - res.session.messages.length });
+          if (epoch !== sessionEpochRef.current || !older.messages.length) return;
+          res.session.messages.unshift(...older.messages);
+          res.messagesPage = older;
+        }
         applyStateSnapshot(res);
         setLoadError(null);
       } catch (err) {
@@ -595,20 +684,22 @@ export function AssistantView({
         if (!silent) setLoading(false);
       }
     },
-    [applyStateSnapshot],
+    [applyStateSnapshot, includeSecret],
   );
 
   // 初始拉取完整状态
   useEffect(() => {
-    void loadState();
+    void loadState({ silent: loaded.current > 0 });
   }, [loadState]);
 
   // 建立同域 SSE 实时推送订阅
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/ai-desk/assistant/stream', { withCredentials: true });
+    const epoch = viewEpoch.current;
+    const es = new EventSource(`/api/ai-desk/assistant/stream${includeSecret ? '?includeSecret=1' : ''}`, { withCredentials: true });
 
     const parseJson = (raw: string): Record<string, unknown> | null => {
+      if (epoch !== viewEpoch.current) return null;
       try {
         const parsed = JSON.parse(raw);
         return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
@@ -666,6 +757,7 @@ export function AssistantView({
         incoming.push(data.assistantMessage as AssistantMessage);
       }
       if (incoming.length > 0) {
+        if (incoming.some(m => m.secret)) onFilesChanged();
         setMessageState((prev) => {
           const nextMessages = upsertMessages(prev.messages, incoming);
           const added = Math.max(0, nextMessages.length - prev.messages.length);
@@ -817,6 +909,7 @@ export function AssistantView({
 
     const onSessionCleared = (evt: MessageEvent) => {
       const data = parseJson(evt.data);
+      if (!data) return;
       sessionEpochRef.current += 1;
       prependAnchorRef.current = null;
       setMessageState(EMPTY_MESSAGE_LIST_STATE);
@@ -830,6 +923,13 @@ export function AssistantView({
       }
     };
 
+    es.addEventListener('messages_secret_changed', evt => {
+      const data = parseJson(evt.data);
+      if (!data || !Array.isArray(data.messages)) return;
+      replacePrivate(data.messages as AssistantMessage[]);
+      setCompactSummary(String(data.compactSummary || ''));
+      setCompactCursor(Number(data.compactCursor) || 0);
+    });
     es.addEventListener('init', onInit);
     es.addEventListener('runner_status', onRunnerStatus);
     es.addEventListener('turn_created', onTurnCreated);
@@ -844,7 +944,7 @@ export function AssistantView({
     return () => {
       es.close();
     };
-  }, [applyStateSnapshot, onFlashStatus]);
+  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged]);
 
   // 手机锁屏切回页面时静默刷新一次完整状态，保证不丢半截流式内容
   useEffect(() => {
@@ -942,6 +1042,7 @@ export function AssistantView({
   }, [subView, scrollTimelineToBottom, syncTimelineTopState]);
 
   const handleTimelineScroll = useCallback(() => {
+    stopPress();
     const el = timelineRef.current;
     if (!el) return;
     const currentTop = el.scrollTop;
@@ -955,7 +1056,7 @@ export function AssistantView({
       autoScrollRef.current = false;
     }
     syncTimelineTopState(el);
-  }, [syncTimelineTopState]);
+  }, [syncTimelineTopState, stopPress]);
 
   const handleLoadMore = useCallback(async () => {
     if (loadingMoreRef.current || !hasMoreMessages) return;
@@ -969,10 +1070,17 @@ export function AssistantView({
     const capturedEpoch = sessionEpochRef.current;
 
     try {
-      const res = await fetchAssistantMessages({
-        before: oldestId,
-        limit: ASSISTANT_MESSAGE_PAGE_SIZE,
-      });
+      let before = oldestId;
+      let res: AssistantMessagesResponse;
+      const pages: AssistantMessage[] = [];
+      do {
+        res = await fetchAssistantMessages({ before, includeSecret, limit: ASSISTANT_MESSAGE_PAGE_SIZE });
+        if (capturedEpoch !== sessionEpochRef.current) return;
+        pages.unshift(...res.messages);
+        if (!res.oldestMessageId || res.oldestMessageId === before) break;
+        before = res.oldestMessageId;
+      } while (!includeSecret && res.hasMore && res.messages.length && res.messages.every(m => m.secret));
+      res = { ...res, messages: pages };
       if (capturedEpoch !== sessionEpochRef.current) return;
       const el = timelineRef.current;
       if (el) {
@@ -990,7 +1098,7 @@ export function AssistantView({
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [hasMoreMessages, messages]);
+  }, [hasMoreMessages, messages, includeSecret]);
 
   // 输入框自适应高度
   const syncTextareaHeight = useCallback(() => {
@@ -1066,7 +1174,9 @@ export function AssistantView({
     autoScrollRef.current = true;
     scrollTimelineToBottom();
     try {
+      const epoch = sessionEpochRef.current;
       const res = await postAssistantMessage({
+        secret: includeSecret,
         content: trimmed,
         route: selectedRoute,
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
@@ -1074,6 +1184,7 @@ export function AssistantView({
       });
       setInputText('');
       uploadQueue.clearFinished();
+      if (epoch !== sessionEpochRef.current) return;
       setMessageState((prev) => {
         const nextMessages = upsertMessages(prev.messages, [res.userMessage, res.assistantMessage]);
         const added = Math.max(0, nextMessages.length - prev.messages.length);
@@ -1089,7 +1200,7 @@ export function AssistantView({
     } finally {
       setSending(false);
     }
-  }, [csrfToken, hasUploadingAttachment, inputText, isGenerating, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
+  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isGenerating, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
 
   const handleCancel = useCallback(async () => {
     if (canceling || !activeAssistantMsg) return;
@@ -1355,6 +1466,11 @@ export function AssistantView({
               </optgroup>
             ))}
           </select>
+          <button type="button" data-testid="secret-mode" aria-pressed={includeSecret}
+            className={`btn btn--xs ${includeSecret ? 'assistant-private' : 'btn--secondary'}`}
+            onClick={() => switchView(!includeSecret)}>
+            {includeSecret ? '退出保密模式' : '🔒 保密模式'}
+          </button>
           {account && <span className="account-pill assistant-account-pill">{account.name}</span>}
         </div>
       </header>
@@ -1490,6 +1606,10 @@ export function AssistantView({
               )}
               <div className="assistant-messages">
                 {messages.map((msg) => {
+                  if (msg.secret && !includeSecret) {
+                    return <button type="button" key={msg.id} className="assistant-private-card" data-msg-id={msg.id}
+                      onClick={() => switchView(true)} title="开启保密模式查看原文">🔒 {msg.redactedContent}</button>;
+                  }
                   const isUser = msg.role === 'user';
                   const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
                   const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
@@ -1498,6 +1618,20 @@ export function AssistantView({
                       key={msg.id}
                       className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
                       data-msg-id={msg.id}
+                      data-secret={msg.secret || undefined}
+                      onPointerDown={e => {
+                        if (e.pointerType === 'mouse') return;
+                        stopPress();
+                        longPress.current = window.setTimeout(() => {
+                          if (!window.getSelection()?.toString()) setMenuId(msg.id);
+                        }, 500);
+                      }}
+                      onPointerMove={stopPress} onPointerUp={stopPress} onPointerCancel={stopPress}
+                      onContextMenu={e => {
+                        if (window.getSelection()?.toString()) return;
+                        e.preventDefault();
+                        setMenuId(msg.id);
+                      }}
                       data-msg-role={msg.role}
                       data-msg-status={msg.status || 'done'}
                     >
@@ -1514,7 +1648,7 @@ export function AssistantView({
                         {msg.attachments && msg.attachments.length > 0 && (
                           <div className="assistant-msg-attachments">
                             {msg.attachments.map((att) => (
-                              <AttachmentItem key={att.fileId} att={att} onOpen={onOpenFileById} />
+                              <AttachmentItem key={att.fileId} att={att} includeSecret={Boolean(includeSecret && msg.secret)} onOpen={onOpenFileById} />
                             ))}
                           </div>
                         )}
@@ -1575,7 +1709,7 @@ export function AssistantView({
                         {msg.attachments && msg.attachments.length > 0 && (
                           <div className="assistant-msg-attachments">
                             {msg.attachments.map((att) => (
-                              <AttachmentItem key={att.fileId} att={att} onOpen={onOpenFileById} />
+                              <AttachmentItem key={att.fileId} att={att} includeSecret={Boolean(includeSecret && msg.secret)} onOpen={onOpenFileById} />
                             ))}
                           </div>
                         )}
@@ -1661,6 +1795,19 @@ export function AssistantView({
                         )}
                       </div>
                     )}
+                    <div className="assistant-privacy-actions">
+                      {msg.secret && <span>🔒 助手可见摘要：{msg.redactedContent}</span>}
+                      <button className="btn btn--xs btn--ghost" type="button" disabled={isGenerating}
+                        onClick={() => void changeSecret(msg)}>{msg.secret ? '取消保密' : '设为保密'}</button>
+                      <button type="button" className="btn btn--ghost btn--xs" aria-label="保密选项"
+                        onClick={() => setMenuId(menuId === msg.id ? null : msg.id)}>⋯</button>
+                      {menuId === msg.id && <>
+                        <button type="button" className="btn btn--xs btn--secondary" disabled={isGenerating}
+                          onClick={() => void changeSecret(msg, true)}>{msg.secret ? '仅解除此条' : '仅保密此条'}</button>
+                        {msg.secret && <button type="button" className="btn btn--xs btn--secondary" disabled={isGenerating}
+                          onClick={() => void changeSecret(msg, false, true)}>重新脱敏</button>}
+                      </>}
+                    </div>
                   </div>
                 );
                 })}
@@ -1672,6 +1819,7 @@ export function AssistantView({
 
       <div className="assistant-composer">
         <div className="assistant-composer__inner">
+          {includeSecret && <div className="assistant-private">🔒 新问答将保密 · 离开页面或闲置 5 分钟自动锁定</div>}
           {isGenerating && (
             <div className="assistant-stop-row">
               <span className="assistant-stop-row__hint">

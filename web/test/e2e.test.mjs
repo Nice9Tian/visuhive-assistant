@@ -2721,3 +2721,50 @@ test('E2E: Assistant 详细模式（390×844）默认隐藏、开关持久化、
     await world.close();
   }
 });
+
+
+test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS 与切后台自动锁回', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, pageErrors } = await createMobileContext(world);
+  const text = 'secret-value<img src=x onerror="window.__privateXss=1">';
+  const messages = Array.from({ length: 42 }, (_, i) => ({
+    id: `m${i}`, runId: `run_${Math.floor(i / 2)}`, role: i % 2 ? 'assistant' : 'user',
+    content: i < 2 ? 'earliest' : text, secret: i >= 2 && i < 22,
+    createdAt: '2026-12-28T12:00:00Z',
+  }));
+  world.vault.seed('assistant_session_cloud-main.json', { messages });
+  try {
+    page.setDefaultTimeout(5000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    const timeline = page.locator('.assistant-timeline');
+    await timeline.evaluate(el => { el.scrollTop = 0; });
+    await page.getByTestId('assistant-load-more-btn').click();
+    await page.locator('[data-msg-id="m0"]').waitFor();
+    const turn = page.locator('[data-msg-id="m40"]');
+    await turn.getByText('设为保密', { exact: true }).click();
+    await page.locator('button[data-msg-id="m40"]').waitFor();
+    assert.doesNotMatch(await turn.innerText(), /secret-value/);
+    assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 1);
+    await turn.click();
+    await turn.getByText('取消保密', { exact: true }).waitFor();
+    assert.match(await turn.innerText(), /secret-value/);
+    assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'true');
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.locator('button[data-msg-id="m40"]').waitFor();
+    assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'false');
+    await page.evaluate(() => { delete document.visibilityState; });
+    await page.getByTestId('secret-mode').click();
+    await turn.getByText('取消保密', { exact: true }).click();
+    await turn.getByText('设为保密', { exact: true }).waitFor();
+    await page.getByTestId('secret-mode').click();
+    assert.match(await turn.innerText(), /secret-value/);
+    assert.equal(await page.evaluate(() => window.__privateXss), undefined);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

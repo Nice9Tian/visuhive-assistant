@@ -1123,6 +1123,9 @@ export function createAiDeskServer(options = {}) {
 
   function assertFileReplaceAllowed(auth, existing, isMcp) {
     if (!existing) return;
+    if (existing.assistantLocks?.length) {
+      throw new HttpError(409, 'secret-attachment', '请先解除消息保密再替换附件。');
+    }
     if (isMcp && auth.keyTier !== 'internal' && existing.access === 'secret') {
       throw new HttpError(403, 'secret-forbidden', '外部 MCP 密钥无权覆盖保密文件。', { error: 'secret-forbidden' });
     }
@@ -1755,7 +1758,11 @@ export function createAiDeskServer(options = {}) {
    * 外部 MCP 密钥访问 access='secret' 云盘文件时的 5 分钟审批票据守卫；
    * 内部 MCP 密钥（auth.keyTier === 'internal'）免票据直接放行。
    */
-  async function ensureMcpSecretFileAccess(auth, file) {
+  async function ensureMcpSecretFileAccess(auth, file, grant) {
+    if (file.assistantLocks?.length) {
+      if (assistantService.allowsLockedAttachment(auth, file.id, grant)) return;
+      throw new HttpError(404, 'not-found', '找不到该文件。');
+    }
     if (file.access !== 'secret') return;
     if (auth.keyTier === 'internal') return;
 
@@ -3573,7 +3580,7 @@ export function createAiDeskServer(options = {}) {
         if (!found) {
           throw new HttpError(404, 'not-found', `找不到文件：${fileId}`);
         }
-        await ensureMcpSecretFileAccess(auth, found);
+        await ensureMcpSecretFileAccess(auth, found, req.headers['x-assistant-attachment']);
         return { file: found, accountId: auth.account.id };
       });
       const targetBlobId = await resolveReadableBlobId(runWithMcpAuth, accountId, file, { usePreview });
@@ -4288,7 +4295,7 @@ export function createAiDeskServer(options = {}) {
       const sorted = sortFilesByUpdatedDesc(snap.files);
       return {
         ok: true,
-        files: sorted,
+        files: sorted.filter(file => !file.assistantLocks?.length),
         usage,
         necoDrive: getNecoDriveStatus(auth.account.id),
         cacheUsageBytes: computeExternalCacheUsageBytes(sorted),
@@ -4358,6 +4365,9 @@ export function createAiDeskServer(options = {}) {
         }
         const nextFiles = files.map((f) => ({ ...f }));
         const cur = { ...nextFiles[idx] };
+        if (cur.assistantLocks?.length) {
+          throw new HttpError(409, 'secret-attachment', '请先解除消息保密再修改附件。');
+        }
         const effectiveAccess = hasAccess ? nextAccess : (cur.access || 'normal');
         if (isForbiddenSecretBackend(effectiveAccess, cur.backend)) {
           throw new HttpError(
@@ -4789,7 +4799,7 @@ export function createAiDeskServer(options = {}) {
       const { file, accountId } = await runWithBrowserAuth(async (auth) => {
         const snap = await readFilesManifestSafe(auth);
         const found = snap.files.find((f) => f.id === fileId);
-        if (!found) {
+        if (!found || (found.assistantLocks?.length && urlObj.searchParams.get('includeSecret') !== '1')) {
           throw new HttpError(404, 'not-found', '找不到该文件。');
         }
         return { file: found, accountId: auth.account.id };

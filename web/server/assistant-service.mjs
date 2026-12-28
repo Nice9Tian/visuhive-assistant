@@ -1,9 +1,11 @@
 // AI Desk Assistant 服务端模块（零外部运行时依赖，严格按 accountId 多租户隔离）。
 // 负责 Vault 零明文加解密持久化（会话与 ShareBoard）、
 // Runner 长轮询/流式增量/取消/完结桥接，以及浏览器同域 SSE 实时推送。
+import { readAssistantHistory } from '../../mcp/assistant-history.mjs';
 import { randomBytes } from 'node:crypto';
 import {
   ASSISTANT_BOARD_KEY,
+  ASSISTANT_TOPICS, projectAssistantMessages, projectSessionForRunner, secretPlaceholder,
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
@@ -246,6 +248,7 @@ export function createAssistantService({
         pendingForceNewSession: new Map(),
         pendingCompactRunId: null,
         schedulesRevision: 0,
+        cacheRevision: 0,
         boardLock: Promise.resolve(),
         claimLock: Promise.resolve(),
       };
@@ -287,13 +290,24 @@ export function createAssistantService({
 
   function broadcastSse(bucket, eventName, payload) {
     if (bucket.sseClients.size === 0) return;
-    if (eventName === 'complete' && payload.message?.secret) {
-      payload = { ...payload, message: { ...payload.message } };
-      delete payload.message.fileSummaries;
-      delete payload.message.toolCalls;
-    }
-    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const frames = new Map();
     for (const client of [...bucket.sseClients]) {
+      const reveal = client.includeSecret;
+      if (!reveal && (eventName === 'status' || eventName === 'delta')
+        && bucket.liveRuns.get(payload.runId)?.secret) continue;
+      if (!frames.has(reveal)) {
+        let data = payload;
+        if (eventName === 'turn_created') {
+          const [userMessage, assistantMessage] = projectAssistantMessages([payload.userMessage, payload.assistantMessage], reveal);
+          data = { ...payload, userMessage, assistantMessage };
+        } else if (eventName === 'complete' && payload.message) {
+          data = { ...payload, message: projectAssistantMessages([payload.message], reveal)[0] };
+        } else if (eventName === 'messages_secret_changed') {
+          data = { ...payload, messages: projectAssistantMessages(payload.messages, reveal) };
+        }
+        frames.set(reveal, `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+      const frame = frames.get(reveal);
       try {
         if (client.res.destroyed || client.res.writableEnded) {
           client.cleanup();
@@ -774,30 +788,13 @@ export function createAssistantService({
     return normalizeAssistantToolCalls(merged);
   }
 
-  // Never mutate the stored history when projecting for Runner or ordinary clients.
-  function projectSession(session, includeSecret = false) {
-    const cloned = structuredClone(session);
-    if (!includeSecret) {
-      const hidden = new Set(cloned.messages.filter(m => m.secret).map(m => m.runId));
-      for (const msg of cloned.messages) {
-        if (hidden.has(msg.runId)) {
-          delete msg.fileSummaries;
-          delete msg.toolCalls;
-        }
-      }
-    }
-    return cloned;
-  }
-
   function overlayLiveRunsOnSession(session, bucket, includeSecret) {
-    const cloned = projectSession(session, includeSecret);
-    const hidden = !includeSecret
-      ? new Set(cloned.messages.filter(m => m.secret).map(m => m.runId))
-      : null;
+    const cloned = includeSecret ? { ...session, messages: projectAssistantMessages(session.messages, true) }
+      : projectSessionForRunner(session);
     for (const msg of cloned.messages) {
       if (msg.role !== 'assistant') continue;
       const live = bucket.liveRuns.get(msg.runId);
-      if (!live) continue;
+      if (!live || (!includeSecret && (msg.secret || live.secret))) continue;
       if (msg.status === 'pending' || msg.status === 'running') {
         msg.status = 'running';
         if (live.streamedText) {
@@ -812,7 +809,7 @@ export function createAssistantService({
         if (live.routeLabel) {
           msg.routeLabel = live.routeLabel;
         }
-        if (Array.isArray(live.toolCalls) && live.toolCalls.length > 0 && (!hidden || !hidden.has(msg.runId))) {
+        if (Array.isArray(live.toolCalls) && live.toolCalls.length > 0) {
           msg.toolCalls = live.toolCalls;
         }
       }
@@ -829,6 +826,25 @@ export function createAssistantService({
 
       // 1. 优先从当前助手的 Vault 分片 发现待执行（pending）或孤儿（running > 90s 无心跳）对话任务
       const sessionOutcome = await updateSessionWithRetry(auth, async (session) => {
+        // Claims live in Vault. A stale response cannot complete a newly regenerated or
+        // unlocked target, even if it is subsequently locked again.
+        const active = new Set(session.messages.filter(m => m.status === 'pending' || m.status === 'running').map(m => m.runId));
+        const pending = session.messages.filter(m => m.secret && m.desensitizeStatus === 'pending' && !active.has(m.runId));
+        if (pending.length) {
+          if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '保密任务须由内部 Runner 处理。');
+          if (pending.some(m => m.desensitizeClaim && nowMs - m.desensitizeClaim.at < orphanClaimTimeoutMs)) {
+            return { skipWrite: true, waiting: true };
+          }
+          const targetRunId = pending[0].runId;
+          const targets = pending.filter(m => m.runId === targetRunId);
+          const runId = `desens_${randomBytes(8).toString('hex')}`;
+          for (const m of targets) m.desensitizeClaim = { id: runId, at: nowMs };
+          // Deliberately exclude assistant text, attachments, schedules, board, history and CLI IDs.
+          const user = session.messages.find(m => m.runId === targetRunId && m.role === 'user');
+          return { desensitize: { kind: 'desensitize', agentId: auth.agentId, runId, targetRunId,
+            route: DEFAULT_ASSISTANT_ROUTE, topics: ASSISTANT_TOPICS, targetIds: targets.map(m => m.id),
+            targetMessages: user ? [{ id: user.id, role: 'user', content: user.content }] : [] } };
+        }
         const candidate = session.messages.find((m) => {
           if (m.role !== 'assistant') return false;
           if (m.status === 'pending') return true;
@@ -856,6 +872,10 @@ export function createAssistantService({
         const userMsg = session.messages.find(
           (u) => u.role === 'user' && u.runId === candidate.runId,
         );
+        if (candidate.secret || userMsg?.secret) {
+          if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '保密任务须由内部 Runner 处理。');
+          session.cliSessions = {};
+        }
         candidate.status = 'running';
         candidate.claimedAt = nowIso;
         if (!candidate.statusDetail || candidate.statusDetail === '等待 Runner 接单…') {
@@ -884,9 +904,12 @@ export function createAssistantService({
         return { claimedTurn, fields, schedules };
       });
 
+      bucket.activeCliSessions = sessionOutcome.session.cliSessions;
+      if (sessionOutcome.waiting) return null;
+      if (sessionOutcome.desensitize) return { job: sessionOutcome.desensitize };
       const { claimedTurn } = sessionOutcome;
       if (claimedTurn) {
-        const forceNewSession = Boolean(bucket.pendingForceNewSession.get(claimedTurn.runId));
+        const forceNewSession = claimedTurn.secret || Boolean(bucket.pendingForceNewSession.get(claimedTurn.runId));
         clearLiveRun(bucket, claimedTurn.runId);
         bucket.liveRuns.set(claimedTurn.runId, {
           boardVersion: sessionOutcome.fields.board.version,
@@ -898,6 +921,10 @@ export function createAssistantService({
           scheduleId: claimedTurn.scheduleId,
           scheduleTitle: claimedTurn.scheduleTitle,
           secret: Boolean(claimedTurn.secret),
+          // Only the runner staging this live turn may read its locked file chunks.
+          attachmentGrant: claimedTurn.secret && claimedTurn.userMessage.attachments?.length
+            ? randomBytes(32).toString('hex') : null,
+          fileIds: new Set(claimedTurn.userMessage.attachments?.map(a => a.fileId)),
           forceNewSession,
           claimedAt: nowMs,
           lastEventAt: nowMs,
@@ -931,14 +958,20 @@ export function createAssistantService({
           ...(claimedTurn.triggerSource ? { triggerSource: claimedTurn.triggerSource } : {}),
           ...(claimedTurn.scheduleId ? { scheduleId: claimedTurn.scheduleId } : {}),
           ...(claimedTurn.scheduleTitle ? { scheduleTitle: claimedTurn.scheduleTitle } : {}),
+          secret: claimedTurn.secret,
+          ...(claimedTurn.secret ? { attachmentGrant: bucket.liveRuns.get(claimedTurn.runId).attachmentGrant } : {}),
           userMessage: claimedTurn.userMessage,
-          session: projectSession(sessionOutcome.session),
+          session: projectSessionForRunner(sessionOutcome.session),
           ...sessionOutcome.fields,
         };
         return { job, schedules: sessionOutcome.schedules };
       }
 
       // 2. 其次检查待执行的后台上下文压缩任务
+      if (sessionOutcome.session.needsRecompact && !bucket.pendingCompactRunId
+        && ![...bucket.liveRuns.values()].some(l => l.kind === 'compact')) {
+        bucket.pendingCompactRunId = `compact_${randomBytes(8).toString('hex')}`;
+      }
       if (bucket.pendingCompactRunId) {
         const compactRunId = bucket.pendingCompactRunId;
         const session = sessionOutcome.session;
@@ -973,7 +1006,7 @@ export function createAssistantService({
           statusDetail: '正在压缩上下文…',
           detail: '正在压缩上下文…',
         });
-        return { job: { kind: 'compact', runId: compactRunId, session: projectSession(session), ...fields }, schedules };
+        return { job: { kind: 'compact', runId: compactRunId, session: projectSessionForRunner(session), ...fields }, schedules };
       }
 
       return null;
@@ -1061,12 +1094,18 @@ export function createAssistantService({
         }
 
         const initialSchedulesRev = bucket.schedulesRevision;
+        const cacheRevision = bucket.cacheRevision;
+        const cache = () => runnerInfo?.cacheLedger === true ? {
+          cacheSync: { agentId: auth.agentId, active: Object.entries(bucket.activeCliSessions || {}).map(
+            ([route, state]) => ({ route, sessionId: state.sessionId }),
+          ) },
+        } : {};
         const immediateJob = await tryClaimJob(auth, bucket);
-        if (immediateJob) return { ok: true, ...immediateJob };
+        if (immediateJob) return { ok: true, ...immediateJob, ...cache() };
 
         if (timeoutMs <= 0 || abortDisconnect || closed) {
           const schedules = await readActiveSchedulesForRunner(auth);
-          return { ok: true, job: null, schedules };
+          return { ok: true, job: null, schedules, ...cache() };
         }
 
         const deadline = now() + timeoutMs;
@@ -1102,15 +1141,15 @@ export function createAssistantService({
 
           bucket.runnerState.lastSeenAt = now();
           const wokenJob = await tryClaimJob(auth, bucket);
-          if (wokenJob) return { ok: true, ...wokenJob };
-          if (bucket.schedulesRevision !== initialSchedulesRev) {
+          if (wokenJob) return { ok: true, ...wokenJob, ...cache() };
+          if (bucket.schedulesRevision !== initialSchedulesRev || cacheRevision !== bucket.cacheRevision) {
             const schedules = await readActiveSchedulesForRunner(auth);
-            return { ok: true, job: null, schedules };
+            return { ok: true, job: null, schedules, ...cache() };
           }
         }
 
         const schedules = await readActiveSchedulesForRunner(auth);
-        return { ok: true, job: null, schedules };
+        return { ok: true, job: null, schedules, ...cache() };
       });
 
       if (abortDisconnect || res.destroyed || res.writableEnded) {
@@ -1191,7 +1230,7 @@ export function createAssistantService({
             detail,
             route: live.route,
             routeLabel: live.routeLabel,
-            ...(!live.secret && Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
+            ...(Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
           });
         }
       }
@@ -1203,6 +1242,27 @@ export function createAssistantService({
     });
 
     sendJson(res, 200, result);
+  }
+
+  async function completeDesensitize(auth, bucket, runId, status, body) {
+    if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '需要内部 Runner。');
+    const raw = body.desensitizeUpdate?.items;
+    const items = status === 'done' && Array.isArray(raw) ? raw : [];
+    const updated = await updateSessionWithRetry(auth, session => {
+      const messages = session.messages.filter(m => m.secret && m.desensitizeStatus === 'pending'
+        && m.desensitizeClaim?.id === runId && m.runId === body.targetRunId);
+      if (!messages.length) return { skipWrite: true };
+      for (const m of messages) {
+        const item = items.find(i => i?.id === m.id);
+        m.redactedContent = secretPlaceholder(m.role, item?.redactedContent);
+        m.desensitizeStatus = m.redactedContent.includes('：') ? 'done' : 'error';
+        delete m.desensitizeClaim;
+      }
+      if (messages.some(m => session.messages.indexOf(m) < session.compactCursor)) invalidateSnapshots(session, bucket);
+      return { messages };
+    });
+    if (!updated.skipWrite) secretChanged(bucket, updated.session, updated.messages);
+    return { ok: true };
   }
 
   async function handleRunnerComplete(req, res) {
@@ -1224,6 +1284,10 @@ export function createAssistantService({
       const bucket = getBucket(auth);
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
+      return withClaimLock(bucket, async () => {
+      if (body.kind === 'desensitize' || runId.startsWith('desens_')) {
+        return completeDesensitize(auth, bucket, runId, status, body);
+      }
       bucket.runnerState.lastSeenAt = nowMs;
       if (bucket.runnerState.activeRunId === runId) {
         bucket.runnerState.activeRunId = null;
@@ -1234,6 +1298,8 @@ export function createAssistantService({
         ? body.kind
         : (live?.kind || 'turn');
 
+      if (live && kind !== live.kind) return { ok: true };
+      let sensitive = Boolean(live?.secret);
       const routeUsed = typeof body.routeUsed === 'string' && body.routeUsed.trim()
         ? body.routeUsed.trim()
         : null;
@@ -1246,12 +1312,13 @@ export function createAssistantService({
         const { session } = await readSessionSafe(auth);
         const running = session.messages.some(m => m.role === 'assistant' && m.runId === runId && m.status === 'running');
         if (!running || kind !== 'turn') return { ok: true };
+        sensitive = session.messages.some(m => m.runId === runId && m.secret);
       }
       let updatedBoard = null;
       let boardSkipped = null;
       // Only acknowledge what this job actually received, never a more recent Web edit.
       const acknowledged = status === 'done' ? live?.boardVersion : undefined;
-      const hasUpdate = status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
+      const hasUpdate = !sensitive && status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
       if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
       else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
       else if (hasUpdate) {
@@ -1304,7 +1371,7 @@ export function createAssistantService({
               msg.usage = isPlainObject(body.usage) ? body.usage : null;
             }
             const user = session.messages.find(m => m.role === 'user' && m.runId === runId);
-            const secret = user?.secret || msg.secret;
+            sensitive ||= Boolean(user?.secret || msg.secret);
             if (status === 'done' && user?.attachments?.length) {
               const allowed = new Set(user.attachments.map(a => a.fileId));
               const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
@@ -1319,15 +1386,12 @@ export function createAssistantService({
             }
             msg.completedAt = nowIso;
             updatedMessage = { ...msg };
-            // Shared SSE and cloud metadata must never expose a secret turn.
-            if (secret) {
-              delete updatedMessage.fileSummaries;
-              delete updatedMessage.toolCalls;
-            }
+
           }
         }
 
-        if (isPlainObject(body.cliSessionUpdate)) {
+        if (sensitive) session.cliSessions = {};
+        if (!sensitive && kind === 'turn' && isPlainObject(body.cliSessionUpdate)) {
           const csRoute = typeof body.cliSessionUpdate.route === 'string'
             ? body.cliSessionUpdate.route.trim()
             : '';
@@ -1337,7 +1401,8 @@ export function createAssistantService({
           }
         }
 
-        if (isPlainObject(body.compactUpdate)) {
+        if (kind === 'compact' && status === 'done' && isPlainObject(body.compactUpdate)) {
+          delete session.needsRecompact;
           if (typeof body.compactUpdate.compactSummary === 'string') {
             session.compactSummary = body.compactUpdate.compactSummary;
           }
@@ -1352,7 +1417,8 @@ export function createAssistantService({
         return { updatedMessage };
       });
 
-      const summaries = sessionRes.updatedMessage?.fileSummaries;
+      if (sensitive || body.compactUpdate?.resetCliSessions) invalidateCache(bucket);
+      const summaries = !sensitive && sessionRes.updatedMessage?.fileSummaries;
       if (status === 'done' && summaries?.length) {
         const byId = new Map(summaries.map(s => [s.fileId, s.summary]));
         try {
@@ -1378,7 +1444,7 @@ export function createAssistantService({
         || live?.scheduleId
         || (isValidScheduleId(body.scheduleId) ? body.scheduleId : null);
 
-      if (linkedScheduleId) {
+      if (!sensitive && linkedScheduleId) {
         const lastStatus = status === 'done' ? 'done' : 'error';
         const lastResult = buildScheduleLastResultSummary(status, body.content, live?.streamedText, body.error);
         const schedRes = await updateSchedulesWithRetry(auth, (doc) => {
@@ -1411,7 +1477,9 @@ export function createAssistantService({
         ...(boardSkipped ? { boardSkipped } : {}),
       });
 
+      if (sensitive) wakePollWaiters(bucket);
       return boardSkipped ? { ok: true, boardSkipped } : { ok: true };
+      });
     });
 
     sendJson(res, 200, result);
@@ -1594,7 +1662,7 @@ export function createAssistantService({
             id: sessionOutcome.userMessage.id,
             content: sessionOutcome.userMessage.content,
           },
-          session: projectSession(sessionOutcome.session),
+          session: projectSessionForRunner(sessionOutcome.session),
           ...sessionOutcome.fields,
         };
 
@@ -1864,7 +1932,7 @@ export function createAssistantService({
 
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
+      'cache-control': 'no-store, no-transform',
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
       'x-content-type-options': 'nosniff',
@@ -1873,6 +1941,7 @@ export function createAssistantService({
 
     const { bucket, payload } = initCtx;
     const client = {
+      includeSecret: searchParams.get('includeSecret') === '1',
       res,
       keepaliveTimer: null,
       cleaned: false,
@@ -1913,6 +1982,139 @@ export function createAssistantService({
     }, sseKeepaliveMs);
   }
 
+  function markSecret(msg) {
+    msg.secret = true;
+    msg.desensitizeStatus = 'pending';
+    msg.redactedContent = secretPlaceholder(msg.role);
+    delete msg.desensitizeClaim;
+  }
+
+  // Lock before committing the session, unlock afterwards. A failed cross-document CAS
+  // can leave a conservative lock, never an exposed file. Track references across agents.
+  async function lockTempAttachments(auth, messages, add) {
+    const refs = new Map();
+    for (const m of messages) {
+      for (const file of m.attachments || []) {
+        if (file.group !== 'temp') continue;
+        if (!refs.has(file.fileId)) refs.set(file.fileId, new Set());
+        refs.get(file.fileId).add(`${auth.agentId}:${m.id}`);
+      }
+    }
+    if (!refs.size) return;
+    await updateFilesManifestWithRetry(auth, (files, manifest) => {
+      let changed = false;
+      const nextFiles = manifest.files.map(file => {
+        const keys = refs.get(file?.id);
+        if (!keys) return file;
+        if (add && file.backend === 'google-drive') {
+          throw new HttpError(409, 'secret-backend', '请先将临时附件转至加密云盘。');
+        }
+        const locks = new Set(Array.isArray(file.assistantLocks) ? file.assistantLocks : []);
+        const count = locks.size;
+        for (const key of keys) add ? locks.add(key) : locks.delete(key);
+        if (locks.size === count && (!add || file.access === 'secret')) return file;
+        const f = { ...file };
+        changed = true;
+        if (locks.size) {
+          if (!count) f.assistantRestoreNormal = !f.access || f.access === 'normal';
+          f.assistantLocks = [...locks];
+          f.access = 'secret';
+        } else {
+          if (f.assistantRestoreNormal === true) f.access = 'normal';
+          delete f.assistantLocks;
+          delete f.assistantRestoreNormal;
+        }
+        return f;
+      });
+      return { nextFiles, skipWrite: !changed };
+    });
+  }
+
+  function invalidateCache(bucket) {
+    bucket.cacheRevision++;
+    wakePollWaiters(bucket);
+  }
+
+  function invalidateSnapshots(session, bucket) {
+    // Compact includes a tail beyond compactCursor. Even a change in this tail can
+    // invalidate its summary. Never reuse a derived plaintext snapshot while rebuilding.
+    if (session.compactSummary || session.compactCursor || session.pendingBase || session.compactSnapshotMsgId
+      || session.activeBackgrounds?.some(b => b.kind === 'compact')
+      || [...bucket.liveRuns.values()].some(l => l.kind === 'compact')) session.needsRecompact = true;
+    session.compactSummary = '';
+    session.compactCursor = 0;
+    session.compactSnapshotMsgId = null;
+    session.pendingBase = null;
+    session.pendingContextSync = [];
+    session.activeBackgrounds = session.activeBackgrounds?.filter(b => b.kind !== 'compact');
+    session.cliSessions = {};
+    session.interactEpoch++;
+  }
+
+  function secretChanged(bucket, session, messages) {
+    broadcastSse(bucket, 'messages_secret_changed', {
+      messages, compactSummary: session.compactSummary, compactCursor: session.compactCursor,
+    });
+    invalidateCache(bucket);
+  }
+
+  async function handleSecret(req, res) {
+    const token = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 16384);
+    if (!isPlainObject(body) || typeof body.secret !== 'boolean') {
+      throw new HttpError(400, 'bad-secret-flag', 'secret 必须是布尔值。');
+    }
+    const reveal = body.includeSecret === true || getRequestSearchParams(req).get('includeSecret') === '1';
+    if (!body.secret && !reveal) throw new HttpError(403, 'secret-view-required', '请先开启保密模式。');
+    const selectors = ['messageId', 'messageIds', 'runId'].filter(key => Object.hasOwn(body, key));
+    const ids = Array.isArray(body.messageIds) ? [...new Set(body.messageIds)] : [];
+    const valid = s => typeof s === 'string' && s.trim();
+    if (selectors.length !== 1 || (selectors[0] === 'messageIds'
+      ? !ids.length || ids.length > 20 || !ids.every(valid) : !valid(body[selectors[0]]))) {
+      throw new HttpError(400, 'bad-target', '请指定一个轮次、消息或 1～20 条消息。');
+    }
+    const result = await withVaultAuth(token, async base => {
+      const auth = scopedAuth(base, req, body);
+      const bucket = getBucket(auth);
+      return withClaimLock(bucket, async () => {
+        const result = await updateSessionWithRetry(auth, async session => {
+          const runId = body.runId ?? session.messages.find(m => m.id === body.messageId)?.runId;
+          const targets = session.messages.filter(m => ids.length ? ids.includes(m.id) : m.runId === runId);
+          if (!targets.length || ids.length && targets.length !== ids.length) {
+            throw new HttpError(404, 'message-not-found', '未找到指定消息。');
+          }
+          if (session.messages.some(m => m.status === 'running' || m.status === 'pending' && targets.some(t => t.runId === m.runId))) {
+            throw new HttpError(409, 'run-in-progress', '请先停止进行中的回复。');
+          }
+          const changed = targets.filter(m => body.secret
+            ? !m.secret || body.regenerate === true || m.desensitizeStatus === 'error' : m.secret);
+          if (!changed.length) return { skipWrite: true, targets };
+          if (body.secret) await lockTempAttachments(auth, changed, true);
+          for (const msg of changed) {
+            if (body.secret) markSecret(msg);
+            else {
+              delete msg.secret;
+              delete msg.redactedContent;
+              delete msg.desensitizeStatus;
+              delete msg.desensitizeClaim;
+            }
+          }
+          invalidateSnapshots(session, bucket);
+          return { targets };
+        });
+        if (!result.skipWrite) {
+          for (const live of bucket.liveRuns.values()) {
+            if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
+          }
+          secretChanged(bucket, result.session, result.targets);
+        }
+        if (!body.secret) await lockTempAttachments(auth, result.targets, false);
+        return { ok: true, messages: projectAssistantMessages(result.targets, reveal) };
+      });
+    });
+    sendJson(res, 200, result);
+  }
+
   async function handlePostMessage(req, res) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 512 * 1024);
@@ -1942,7 +2144,10 @@ export function createAssistantService({
       throw new HttpError(400, 'content-too-large', `消息内容不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
     }
 
-    const forceNewSession = Boolean(body.forceNewSession);
+    if (body.secret !== undefined && typeof body.secret !== 'boolean') {
+      throw new HttpError(400, 'bad-secret-flag', 'secret 必须是布尔值。');
+    }
+    const forceNewSession = Boolean(body.forceNewSession || body.secret);
     const requestedRoute = body.route !== undefined && body.route !== null && body.route !== ''
       ? body.route
       : null;
@@ -1966,6 +2171,9 @@ export function createAssistantService({
           if (!hit) {
             throw new HttpError(404, 'attachment-not-found', '找不到指定的附件文件，可能已被删除。');
           }
+          if (hit.assistantLocks?.length && !body.secret) {
+            throw new HttpError(403, 'secret-attachment', '该附件正在保密中。');
+          }
           const att = normalizeAssistantAttachment({
             fileId: hit.id,
             fileName: hit.fileName,
@@ -1986,7 +2194,7 @@ export function createAssistantService({
       const userMsgId = `msg_${randomBytes(8).toString('hex')}`;
       const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
 
-      const updated = await updateSessionWithRetry(auth, (session) => {
+      const updated = await updateSessionWithRetry(auth, async (session) => {
         const active = session.messages.find(
           (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
         );
@@ -2025,6 +2233,12 @@ export function createAssistantService({
           completedAt: null,
         };
 
+        if (body.secret) {
+          markSecret(userMessage);
+          markSecret(assistantMessage);
+          session.cliSessions = {};
+          await lockTempAttachments(auth, [userMessage], true);
+        }
         session.selectedRoute = route;
         session.messages.push(userMessage, assistantMessage);
 
@@ -2043,12 +2257,10 @@ export function createAssistantService({
         selectedRoute: updated.route,
       });
 
-      return {
-        ok: true,
-        runId,
-        userMessage: updated.userMessage,
-        assistantMessage: updated.assistantMessage,
-      };
+      const [userMessage, assistantMessage] = projectAssistantMessages(
+        [updated.userMessage, updated.assistantMessage], getRequestSearchParams(req).get('includeSecret') === '1',
+      );
+      return { ok: true, runId, userMessage, assistantMessage };
     });
 
     sendJson(res, 201, result);
@@ -2219,6 +2431,7 @@ export function createAssistantService({
           if (active) {
             throw new HttpError(409, 'run-in-progress', '请先停止当前正在生成的回复再清空对话。');
           }
+          delete session.needsRecompact;
           session.messages = [];
           session.compactSummary = '';
           session.compactCursor = 0;
@@ -2230,6 +2443,9 @@ export function createAssistantService({
           return {};
         });
 
+        bucket.pendingCompactRunId = null;
+        for (const live of bucket.liveRuns.values()) if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
+        invalidateCache(bucket);
         broadcastSse(bucket, 'session_cleared', {
           session: updated.session,
         });
@@ -2572,7 +2788,7 @@ export function createAssistantService({
       const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
       const content = `[计划任务立即触发] ${target.title}\n${target.prompt}`;
 
-      const updated = await updateSessionWithRetry(auth, (session) => {
+      const updated = await updateSessionWithRetry(auth, async (session) => {
         const active = session.messages.find(
           (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
         );
@@ -2729,6 +2945,24 @@ export function createAssistantService({
       await handleStream(req, res);
       return true;
     }
+    if (pathname === '/api/ai-desk/assistant/messages/secret' || pathname === '/api/ai-desk/assistant/history') {
+      if (req.method !== 'POST') throw new HttpError(405, 'method-not-allowed', '仅支持 POST。');
+      if (pathname.endsWith('/secret')) await handleSecret(req, res);
+      else {
+        const args = await readJsonBodyWithLimit(req, 16384);
+        if (!isPlainObject(args)) throw new HttpError(400, 'bad-json', '需要查询参数。');
+        const result = await withMcpVaultAuth(req, auth => {
+          const scoped = scopedAuth(auth, req, args);
+          return readAssistantHistory(makeBffHistoryStore(scoped), { ...args, agentId: scoped.agentId })
+            .catch(err => {
+              if (err instanceof TypeError) throw new HttpError(400, 'bad-query', '历史查询参数有误。');
+              throw err;
+            });
+        });
+        sendJson(res, 200, { ok: true, ...result });
+      }
+      return true;
+    }
     if (pathname === '/api/ai-desk/assistant/messages') {
       if (req.method === 'GET') {
         await handleGetMessages(req, res);
@@ -2857,7 +3091,22 @@ export function createAssistantService({
     }
   }
 
+  function allowsLockedAttachment(auth, fileId, grant) {
+    if (auth.keyTier !== 'internal' || !grant) return false;
+    const agents = accounts.get(auth.account.id);
+    if (!agents) return false;
+    for (const bucket of agents.values()) {
+      for (const live of bucket.liveRuns.values()) {
+        if (live.secret && !live.cancelRequested && live.attachmentGrant === grant && live.fileIds.has(fileId)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   return {
+    allowsLockedAttachment,
     handleRequest,
     close,
   };

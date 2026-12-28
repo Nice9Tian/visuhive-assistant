@@ -2,6 +2,7 @@ import type { NotebookItemPayload } from '@visuhive/assistant';
 import { Sha256Hasher } from './sha256.ts';
 import type {
   AssistantMessagesResponse,
+  AssistantMessage,
   AssistantScheduleStatus,
   AssistantScheduleTriggerType,
   AssistantSchedulesResponse,
@@ -480,26 +481,40 @@ export function deleteMemory(
 }
 
 export function fetchAssistantState(params?: {
+  includeSecret?: boolean;
   limit?: number;
 }): Promise<AssistantStateResponse> {
   const qs = new URLSearchParams();
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.includeSecret) qs.set('includeSecret', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return requestJson<AssistantStateResponse>(`/api/ai-desk/assistant/state${suffix}`);
 }
 
 export function fetchAssistantMessages(params?: {
+  includeSecret?: boolean;
   before?: string;
   limit?: number;
 }): Promise<AssistantMessagesResponse> {
   const qs = new URLSearchParams();
   if (params?.before) qs.set('before', params.before);
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.includeSecret) qs.set('includeSecret', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return requestJson<AssistantMessagesResponse>(`/api/ai-desk/assistant/messages${suffix}`);
 }
 
+export function setAssistantSecret(csrfToken: string, params: {
+  runId?: string; messageIds?: string[]; secret: boolean; regenerate?: boolean; includeSecret: boolean;
+}) {
+  return requestJson<{ messages: AssistantMessage[] }>('/api/ai-desk/assistant/messages/secret', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
+    body: JSON.stringify(params),
+  });
+}
+
 export function postAssistantMessage(params: {
+  secret?: boolean;
   content: string;
   route?: string;
   forceNewSession?: boolean;
@@ -512,7 +527,8 @@ export function postAssistantMessage(params: {
   }
   if (params.route) body.route = params.route;
   if (params.forceNewSession) body.forceNewSession = true;
-  return requestJson<PostAssistantMessageResponse>('/api/ai-desk/assistant/messages', {
+  if (params.secret) body.secret = true;
+  return requestJson<PostAssistantMessageResponse>(`/api/ai-desk/assistant/messages${params.secret ? '?includeSecret=1' : ''}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -683,11 +699,12 @@ export function runAssistantScheduleNow(
 
 export function buildFileContentUrl(
   id: string,
-  opts: { disposition?: 'inline' | 'attachment'; preview?: boolean } = {},
+  opts: { disposition?: 'inline' | 'attachment'; preview?: boolean; includeSecret?: boolean } = {},
 ): string {
   const params = new URLSearchParams();
   if (opts.disposition) params.set('disposition', opts.disposition);
   if (opts.preview) params.set('preview', '1');
+  if (opts.includeSecret) params.set('includeSecret', '1');
   const qs = params.toString();
   return `/api/ai-desk/files/${encodeURIComponent(id)}/content${qs ? `?${qs}` : ''}`;
 }

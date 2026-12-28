@@ -733,3 +733,14 @@ test('visuhive_file_update：批量 updates 原子提交、部分失败整批回
   const concurrentSaved = finalManifest.files.find((f) => f.id === 'file_concurrent_999');
   assert.equal(concurrentSaved.summary, '并发写入摘要');
 });
+
+test('P4 聊天临时附件保密锁对 internal 的列表与文件名盲搜同样生效', async () => {
+  seedFilesSample(w);
+  const manifest = w.vault.read(FILES_MANIFEST_KEY);
+  Object.assign(manifest.files[0], { access: 'secret', assistantLocks: ['cloud-main:private'] });
+  w.vault.seed(FILES_MANIFEST_KEY, manifest);
+  w.secrets.get(w.secret).keyTier = 'internal';
+  const result = await w.call('visuhive_file_list', { query: 'q4-slides' });
+  assert.equal(result.isError, false);
+  assert.doesNotMatch(result.text, /季度汇报|q4-slides|file_000000000001/);
+});
