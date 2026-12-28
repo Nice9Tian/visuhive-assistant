@@ -1,0 +1,43 @@
+[Unit]
+Description=VisuHive File Hub local blob storage (outbound only)
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=neco-drive
+Group=neco-drive
+ExecStart=/opt/neco-drive-svc/bin/neco-drive daemon
+LoadCredential=credentials:/etc/neco-drive/credentials.json
+Environment=NECO_DRIVE_CREDENTIALS_FILE=%d/credentials
+StateDirectory=neco-drive
+StateDirectoryMode=0750
+Environment=NECO_DRIVE_ROOT=/var/lib/neco-drive
+UMask=0027
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/opt/neco-drive-svc
+ReadWritePaths=/var/lib/neco-drive
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

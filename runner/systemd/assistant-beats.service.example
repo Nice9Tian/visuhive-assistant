@@ -1,0 +1,16 @@
+[Unit]
+Description=VisuHive AI Desk assistant runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/assistant-runner/runner.env
+ExecStart=/opt/assistant-runner/bin/assistant-runner
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

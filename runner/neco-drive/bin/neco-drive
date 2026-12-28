@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Entry point for neco-drive daemon and admin CLI."""
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LIB = os.path.abspath(os.path.join(HERE, "..", "lib"))
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+from necodrive.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
