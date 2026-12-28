@@ -2981,6 +2981,18 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     assert.equal(await page.evaluate(() => window.__p6Xss || 0), 0);
     assert.equal(await page.locator('[data-testid="assistant-detail-steers"] img').count(), 0);
 
+    // 6. 将后台直出成品消息设为保密 -> 必须立即清空抽屉 recentBackgrounds 明文摘要与接班锚点
+    const finalBgMsg = page.locator('.assistant-msg--assistant').last();
+    const finalBgMsgId = await finalBgMsg.getAttribute('data-msg-id');
+    assert.ok(finalBgMsgId);
+    await finalBgMsg.getByRole('button', { name: '设为保密', exact: true }).click();
+    await page.locator(`button.assistant-private-card[data-msg-id="${finalBgMsgId}"]`).waitFor({ state: 'visible' });
+    await bgBtn.click();
+    const drawerAfterSecret = page.getByTestId('assistant-bg-drawer');
+    await drawerAfterSecret.waitFor({ state: 'visible' });
+    assert.equal(await drawerAfterSecret.getByTestId('bg-recent-card').count(), 0, '设为保密后不得保留 recentBackgrounds 明文摘要');
+    await drawerAfterSecret.getByRole('button', { name: '关闭' }).click();
+
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);
     assert.deepEqual(pageErrors, []);
@@ -3228,6 +3240,27 @@ test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班�
     assert.equal(await page.locator(`[data-msg-id="${postRes.assistantMessage.id}"]`).count(), 1);
 
     assert.ok(streamCount >= 2, `SSE 断线后应自动重连（实际连接次数：${streamCount}）`);
+
+    // 5. 回归：取消 R1（尚未结束）后立即发 M2，新回合 R2 的「停止生成」按钮必须保持可点（不得被 R1 的取消状态卡死）
+    await page.locator('#assistant-message-input').fill('待取消回合 R1');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const r1 = (await runner.poll()).job;
+    await runner.event(r1, 'delta', { text: 'R1 正在生成…' });
+    await page.locator(`[data-msg-id="${r1.assistantMessageId}"]`, { hasText: 'R1 正在生成…' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '停止生成' }).click();
+    await page.getByRole('button', { name: '正在停止…' }).waitFor({ state: 'visible' });
+
+    await page.locator('#assistant-message-input').fill('新回合 R2');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const stopR2 = page.getByRole('button', { name: '停止生成' });
+    await stopR2.waitFor({ state: 'visible' });
+    assert.equal(await stopR2.isDisabled(), false, '新回合 R2 的停止生成按钮不得被 R1 取消状态锁定');
+    await runner.complete(r1, 'R1 已取消', { status: 'canceled' });
+    const r2 = (await runner.poll()).job;
+    assert.notEqual(r2.runId, r1.runId);
+    await runner.complete(r2, 'R2 正常完成');
+    await page.locator(`[data-msg-id="${r2.assistantMessageId}"]`, { hasText: 'R2 正常完成' }).waitFor({ state: 'visible' });
+
     const unexpectedConsoleErrors = consoleErrors.filter(
       (msg) => !msg.includes('ERR_CONNECTION_RESET'),
     );

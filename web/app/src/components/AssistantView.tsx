@@ -575,7 +575,7 @@ export function AssistantView({
 
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
-  const [canceling, setCanceling] = useState(false);
+  const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [compactStatusText, setCompactStatusText] = useState<string | null>(null);
   const [routeSaving, setRouteSaving] = useState(false);
@@ -630,6 +630,8 @@ export function AssistantView({
     if (!reveal) {
       // Erase immediately, even offline. Never merge these replacements over plaintext.
       setMessageState(prev => ({ ...prev, messages: projectAssistantMessages(prev.messages) }));
+      setRecentBackgrounds([]);
+      setCompactSnapshotMsgId(null);
       setInputText('');
       for (const task of draftRef.current) removeDraft(task.key);
     }
@@ -695,8 +697,7 @@ export function AssistantView({
       ?? null,
     [messages],
   );
-  const activeRunIdRef = useRef<string | null>(null);
-  activeRunIdRef.current = activeAssistantMsg?.runId ?? null;
+  const isCancelingCurrent = cancelingRunId !== null && cancelingRunId === activeAssistantMsg?.runId;
   const hasActiveDemoted = useMemo(
     () =>
       messages.some((m) => m.role === 'assistant' && Boolean(m.handoffFromBgId) && (m.status === 'pending' || m.status === 'running'))
@@ -755,17 +756,18 @@ export function AssistantView({
       if (typeof snap.session?.interactEpoch === 'number' && Number.isFinite(snap.session.interactEpoch)) {
         setInteractEpoch(snap.session.interactEpoch);
       }
-      if (Array.isArray(snap.session?.activeBackgrounds)) {
-        setActiveBackgrounds(snap.session.activeBackgrounds);
-        prevActiveBgCountRef.current = snap.session.activeBackgrounds.length;
-        setCompacting(snap.session.activeBackgrounds.some((b) => b.kind === 'compact'));
-      }
-      if (Array.isArray(snap.session?.recentBackgrounds)) {
-        setRecentBackgrounds(snap.session.recentBackgrounds);
-      }
-      if (Array.isArray(snap.session?.handoffInbox)) {
-        setHandoffInboxCount(snap.session.handoffInbox.length);
-      }
+      const nextActiveBackgrounds = Array.isArray(snap.session?.activeBackgrounds)
+        ? snap.session.activeBackgrounds
+        : [];
+      setActiveBackgrounds(nextActiveBackgrounds);
+      prevActiveBgCountRef.current = nextActiveBackgrounds.length;
+      setCompacting(nextActiveBackgrounds.some((b) => b.kind === 'compact'));
+      setRecentBackgrounds(
+        Array.isArray(snap.session?.recentBackgrounds) ? snap.session.recentBackgrounds : [],
+      );
+      setHandoffInboxCount(
+        Array.isArray(snap.session?.handoffInbox) ? snap.session.handoffInbox.length : 0,
+      );
       setBoard(snap.board || { version: 0, updatedAt: '', content: '' });
       if (Array.isArray(snap.schedules)) {
         setSchedules(snap.schedules);
@@ -781,19 +783,23 @@ export function AssistantView({
   );
 
   const refreshBackgrounds = useCallback(async () => {
+    const epoch = sessionEpochRef.current;
     setBgDrawerLoading(true);
     setBgDrawerError(null);
     try {
       const res = await listAssistantBackgrounds({ csrfToken });
+      // Drop stale snapshots if privacy mode toggled or a message was privatized mid-flight.
+      if (epoch !== sessionEpochRef.current) return;
       setBackgroundLimit(res.limit);
       setActiveBackgrounds(res.active);
       setRecentBackgrounds(res.recent);
       prevActiveBgCountRef.current = res.active.length;
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
+      if (epoch !== sessionEpochRef.current) return;
       setBgDrawerError(err instanceof ApiError ? err.message : '加载后台任务失败，请重试。');
     } finally {
-      setBgDrawerLoading(false);
+      if (epoch === sessionEpochRef.current) setBgDrawerLoading(false);
     }
   }, [csrfToken]);
 
@@ -899,6 +905,7 @@ export function AssistantView({
     setRecentBackgrounds([]);
     setHandoffInboxCount(0);
     setHasUnreadBelow(false);
+    setCancelingRunId(null);
     prevActiveBgCountRef.current = 0;
     onFilesChanged();
   }, [onFilesChanged]);
@@ -1152,8 +1159,10 @@ export function AssistantView({
         return;
       }
 
-      if (!data.runId || data.runId === activeRunIdRef.current) {
-        setCanceling(false);
+      if (typeof data.runId === 'string' && data.runId) {
+        setCancelingRunId((cur) => (cur === data.runId ? null : cur));
+      } else {
+        setCancelingRunId(null);
       }
       if (data.message && typeof data.message === 'object') {
         const finalMsg = data.message as AssistantMessage;
@@ -1217,6 +1226,15 @@ export function AssistantView({
       const data = parseJson(evt.data);
       if (!data || !Array.isArray(data.messages)) return;
       replacePrivate(data.messages as AssistantMessage[]);
+      setRecentBackgrounds([]);
+      setCompactSnapshotMsgId(null);
+      setActiveBackgrounds((prev) => {
+        const next = prev.filter((b) => b.kind !== 'compact');
+        prevActiveBgCountRef.current = next.length;
+        return next;
+      });
+      setCompacting(false);
+      setCompactStatusText(null);
       setCompactSummary(String(data.compactSummary || ''));
       setCompactCursor(Number(data.compactCursor) || 0);
     });
@@ -1511,12 +1529,13 @@ export function AssistantView({
   }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
 
   const handleCancel = useCallback(async () => {
-    if (canceling || !activeAssistantMsg) return;
-    setCanceling(true);
+    const targetRunId = activeAssistantMsg?.runId;
+    if (!targetRunId || cancelingRunId === targetRunId) return;
+    setCancelingRunId(targetRunId);
     setActionError(null);
     try {
       const res = await cancelAssistantRun({
-        runId: activeAssistantMsg.runId,
+        runId: targetRunId,
         csrfToken,
       });
       if (res.status === 'canceled') {
@@ -1528,17 +1547,17 @@ export function AssistantView({
               : m,
           ),
         }));
-        setCanceling(false);
+        setCancelingRunId((cur) => (cur === targetRunId ? null : cur));
         onFlashStatus('已停止生成');
       } else {
         onFlashStatus('正在停止生成…');
       }
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
-      setCanceling(false);
+      setCancelingRunId((cur) => (cur === targetRunId ? null : cur));
       setActionError(err instanceof ApiError ? err.message : '停止生成失败，请重试。');
     }
-  }, [activeAssistantMsg, canceling, csrfToken, onFlashStatus]);
+  }, [activeAssistantMsg, cancelingRunId, csrfToken, onFlashStatus]);
 
   const handleTriggerCompact = useCallback(async () => {
     if (compacting || messages.length === 0) return;
@@ -2200,10 +2219,10 @@ export function AssistantView({
               <button
                 type="button"
                 className="btn btn--danger btn--compact"
-                disabled={canceling}
+                disabled={isCancelingCurrent}
                 onClick={() => void handleCancel()}
               >
-                {canceling ? '正在停止…' : '停止生成'}
+                {isCancelingCurrent ? '正在停止…' : '停止生成'}
               </button>
             </div>
           )}
