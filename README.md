@@ -1,8 +1,8 @@
 # VisuHive Assistant / WinAuto（AI Desk）
 
-个人 AI 桌面工作台与多端同步记事本：覆盖跨端公共核心层、公网多租户 Web 版（`https://visuhive.com/ai-desk/`）、Windows 桌面端（Rust/Tauri 壳 + Python 后台 + 扩展体系）以及个人端在线 MCP 插件。
+个人 AI 桌面工作台与多端同步记事本：覆盖跨端公共核心层、公网多租户 Web 版（`https://visuhive.com/ai-desk/`）、Windows 桌面端（Rust/Tauri 壳 + Python 后台 + 扩展体系）、个人端在线 MCP 插件及自托管出站运行器。
 
-## 顶层目录（四层架构）
+## 顶层目录（五层架构）
 
 | 目录 | 内容 |
 |---|---|
@@ -10,6 +10,7 @@
 | `web/` | 公网多租户 AI Desk 网页版（同域 BFF + 响应式前端，挂载于 `https://visuhive.com/ai-desk/`） |
 | `windows/` | Windows 桌面端完整工程：`shell/`（Tauri 壳）、`backend/`（Python 后台）、`web/`（桌面界面）、`extension/`（扩展体系）、`theme/`、`wallpaper/`、`devserver/`、`task/`、`scripts/`、`tools/`、`archive/` 及桌面共享 Python 模块 |
 | `mcp/` | 个人端 AI 记事本在线 MCP 插件（**固定位于仓库根目录**，供 `visuhive-mcp` 统一网关稀疏拉取并挂载）。架构见 `mcp/README.md`，会话接入教程见 `docs/gemini-mcp-guide.md` |
+| `runner/` | 出站运行器（Linux / Python）：多 CLI 助手、计划任务、上下文压缩及本地源云盘守护进程。配置、部署和联调见 [runner/README.md](runner/README.md) |
 | `docs/` | 产品目的、用户工作流、架构、开发指南、术语表、Agent 机制与接口契约 |
 
 ## 从哪开始
@@ -35,6 +36,12 @@ node --test mcp/test/*.test.mjs
 python windows/backend/server.py                           # 只改桌面前端或 Python 时直接启后台
 python -m unittest discover -s windows/backend -p "test_*.py"
 node windows/devserver/run_browser_tests.mjs
+
+# 4. Web 服务与出站运行器（Linux / 非 root，Node.js 24+、Python 3.10+）
+npm --prefix assistant ci --prefer-offline && npm --prefix web ci --prefer-offline
+npm --prefix web run test:server
+python3 -m unittest discover -s runner/test -p "test_*.py"
+node --test runner/test/*.e2e.test.mjs
 ```
 
 带壳调试、隔离测试实例、打包重装见 `windows/shell/README.md` 和 `windows/shell/ISOLATED_TESTING.md`。测试基线见 `docs/developer_guide.md`「验证」。

@@ -73,6 +73,8 @@
 
 | 项 | 命令 | 什么时候必跑 |
 |---|---|---|
+| Runner 单测 | `python3 -m unittest discover -s runner/test -p "test_*.py"`（Linux、Python 3.10+） | 改 `runner/` |
+| Runner 与真实 BFF 联调 | `node --test runner/test/*.e2e.test.mjs`（非 root，依赖安装见 [运行器说明](../runner/README.md)） | 改运行器或对应 BFF 桥接协议 |
 | 后端单测 | `%LOCALAPPDATA%\WinAuto\venv\Scripts\python.exe -m unittest discover -s backend -p "test_*.py"` | 每次 |
 | 扩展 Python 测试 | 同上，`-s extension/<id>`，`PYTHONPATH=backend` | 改到那个扩展 |
 | 主题检查 | `backend/test_extension_theme.py`、`web/test_extension_theme.cjs` | 改到任何 CSS 或控件 |
