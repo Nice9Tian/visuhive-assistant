@@ -18,6 +18,7 @@ import {
   ASSISTANT_CHAT_UPLOAD_GROUP,
   MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_BOARD_CHARS,
+  normalizeAssistantFileSummaries,
   normalizeAssistantAttachment,
   normalizeAssistantAttachments,
   MAX_ASSISTANT_MESSAGES,
@@ -1153,7 +1154,7 @@ test('长期助手分片、旧文档与消息扩展字段归一化', () => {
   const session = normalizeAssistantSessionDoc({
     interactEpoch: 0, lastSeenBoardVersion: -1, pendingBase: {}, pendingContextSync: ['sync', null],
     messages: [{
-      id: 'msg', runId: 'run', role: 'user', triggerSource: 'mailbox', mailId: 'mail', fromAgentId: 'win-desktop',
+      id: 'msg', runId: 'run', role: 'assistant', triggerSource: 'mailbox', mailId: 'mail', fromAgentId: 'win-desktop',
       secret: true, desensitizeStatus: 'done', redactedContent: '***',
       toolCalls: Array(40).fill({ name: 'test', summary: text }), fileSummaries: [{ fileId: 'file_test', summary: text }],
     }],
@@ -1169,4 +1170,15 @@ test('长期助手分片、旧文档与消息扩展字段归一化', () => {
   assert.equal(m.toolCalls?.[0]?.summary?.length, 300);
   assert.equal(m.fileSummaries?.[0]?.summary.length, 1000);
   assert.deepEqual(normalizeAssistantSessionDoc(session), session);
+});
+
+test('assistant file summaries: strict IDs, first nonblank, control cleanup and limits', () => {
+  const items = normalizeAssistantFileSummaries([
+    null, { fileId: 'file_123', summary: 'bad' }, { fileId: 'file_1234', summary: '\0 ' },
+    { fileId: 'file_1234', summary: ' a\nb\0' }, { fileId: 'file_1234', summary: 'duplicate' },
+    ...Array.from({ length: 12 }, (_, i) => ({ fileId: `file_test${i}`, summary: 'x'.repeat(1200) })),
+  ]);
+  assert.equal(items.length, MAX_ASSISTANT_ATTACHMENTS);
+  assert.deepEqual(items[0], { fileId: 'file_1234', summary: 'a b' });
+  assert.equal(items[1]?.summary.length, 1000);
 });

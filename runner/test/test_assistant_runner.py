@@ -22,6 +22,9 @@ from assistant_runner.context import (
     STATIC_LAYER_0,
     build_prompt_plan,
     extract_board_update,
+    extract_file_summaries,
+    build_compact_prompt,
+    SummaryDeltaFilter,
     extract_compact_summary,
 )
 from assistant_runner.routes import DEFAULT_ROUTE_ID, resolve_route
@@ -213,6 +216,26 @@ class ContextAndCacheTests(unittest.TestCase):
         self.assertEqual(plan.reason, "warm_resume_with_delta")
         self.assertIn("<cross_cli_sync>", plan.prompt)
         self.assertIn("Neon建议采用三层缓存。", plan.prompt)
+        sdoc["messages"][-1]["fileSummaries"] = [{"fileId": "file_test", "summary": "文件中的三层架构"}]
+        for fresh in (False, True):
+            plan = build_prompt_plan(route=ds, user_text="继续", run_id="run_5", session_doc=sdoc,
+                                     board_doc={}, force_new_session=fresh, now_epoch=1798218120.0)
+            self.assertIn("file_test: 文件中的三层架构", plan.prompt)
+        self.assertIn("文件中的三层架构", build_compact_prompt(sdoc["messages"], "", ""))
+
+    def test_file_summary_trailers(self):
+        attachments = [{"fileId": "file_test"}, {"fileId": "file_more"}]
+        tag = '<file_summary file_id="file_test">示例</file_summary>'
+        for example in (f"示例：{tag}", f"```xml\n{tag}\n```", f"~~~\n{tag}", f"{tag}\n正文"):
+            self.assertEqual(extract_file_summaries(example, attachments), (example, []))
+        reply = (f"正文\n{tag}\n{tag}\n" + tag.replace("file_test", "file_fake")
+                 + '\n<file_summary id="file_more">' + "字" * 1050 + "</file_summary>")
+        text, summaries = extract_file_summaries(reply, attachments)
+        self.assertEqual(text, "正文")
+        self.assertEqual(summaries, [{"fileId": "file_test", "summary": "示例"},
+                                     {"fileId": "file_more", "summary": "字" * 1000}])
+        stream = SummaryDeltaFilter()
+        self.assertEqual("".join(stream.feed(c) for c in reply), "正文\n")
 
     def test_board_and_compact_extraction(self):
         txt, board, summary = extract_board_update("这是正常回复。\n<board_update>\n- 新目标：上线 3A\n</board_update>")
@@ -864,7 +887,7 @@ class AttachmentTieringAndCliAdapterTests(unittest.TestCase):
                     "data = open(fpath, 'rb').read()\n"
                     "assert data == b'CHUNK0_DATA+CHUNK1_DATA', f'unexpected file bytes: {data!r}'\n"
                     "assert 'big_dataset.tar.gz' in stdin_txt and 'visuhive_file_download' in stdin_txt\n"
-                    "print(json.dumps({'type':'text','sessionID':'ses_att_1','part':{'type':'text','text':'附件校验通过'}}), flush=True)\n"
+                    "print(json.dumps({'type':'text','sessionID':'ses_att_1','part':{'type':'text','text':'附件校验通过\\n<file_summary file_id=\"file_small_png\">示意图</file_summary>'}}), flush=True)\n"
                 )
             os.chmod(fake_oc, 0o755)
 
@@ -972,6 +995,7 @@ class AttachmentTieringAndCliAdapterTests(unittest.TestCase):
                 self.assertEqual(len(completions), 1)
                 self.assertEqual(completions[0]["status"], "done")
                 self.assertEqual(completions[0]["content"], "附件校验通过")
+                self.assertEqual(completions[0]["fileSummaries"], [{"fileId": "file_small_png", "summary": "示意图"}])
                 # Verify path traversal "../evil/diagram.png" was sanitized into temp/inbox/run_att_e2e/diagram.png
                 staged_file = os.path.join(tmp, "temp", "inbox", "run_att_e2e", "diagram.png")
                 self.assertTrue(os.path.isfile(staged_file))
