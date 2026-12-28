@@ -1,0 +1,405 @@
+"""Cache-aware 3-layer prompt construction, cross-CLI delta sync, and Board extraction.
+
+Layering rules (preserving 0th-token automatic prefix cache on DeepSeek, Gemini, Claude, and OpenAI):
+  - Layer 0 (static prefix): Fixed role & tool instructions. ZERO timestamps or random IDs.
+  - Layer 1 (session-init stable block): Board snapshot + compact summary + recent history window.
+    Injected ONLY when opening a fresh CLI session (never mutated mid-session).
+  - Layer 2 (tail user message): Cross-CLI missed-turn delta (if user spoke on another CLI since this
+    CLI session's lastSeenMessageId) + current wall-clock timestamp + current user message.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import os
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import re
+
+from .routes import RouteSpec
+
+MAX_BOARD_CHARS = 6000
+MAX_RECENT_CHARS = 12000
+MAX_RECENT_MESSAGES = 10
+MAX_DELTA_CHARS = 8000
+MAX_TURNS_BEFORE_REFRESH = 32
+
+# Only match a standalone <board_update>...</board_update> block at the end of the reply
+# (opening tag at line start, closing tag at line end, no nested line-start <board_update>)
+# so inline mentions like `<board_update>` or fenced examples in the body are never swallowed.
+BOARD_UPDATE_RE = re.compile(
+    r"(?im)^[ \t]*<board_update>[ \t]*((?:(?!^[ \t]*<board_update>)[\s\S])*?)</board_update>\s*\Z"
+)
+COMPACT_SUMMARY_RE = re.compile(
+    r"(?im)^[ \t]*<compact_summary>[ \t]*((?:(?!^[ \t]*<compact_summary>)[\s\S])*?)</compact_summary>[ \t]*$"
+)
+
+_STATIC_TEMPLATE = (
+    "你是用户在 VisuHive AI Desk（{origin}/ai-desk/）上的常驻个人 AI 助手。\n"
+    "核心行为准则：\n"
+    "1. 简洁直接、重证据、不迎合。优先用中文清晰作答。\n"
+    "2. 你运行在受控的个人助手工作区中，已挂载 `visuhive` MCP 工具（可按需查询/更新记事本、计划表 `plan`、"
+    "独立 AI 长期记忆 `memory`、计划任务 `visuhive_schedule_*` 与加密云盘文件 `files`）。仅在用户问题确实需要查阅或修改个人数据时调用工具，"
+    "日常闲聊或通用问答直接回答，避免无意义的慢速工具调用。\n"
+    "3. 定时任务与提醒强制规则：凡涉及提醒、叫醒、闹钟、一次性定时或周期自动化任务，**必须**调用 `visuhive_schedule_create` / `visuhive_schedule_list` / "
+    "`visuhive_schedule_update` / `visuhive_schedule_delete` 写入 AI Desk 计划任务表（由顶层调度器到点统一唤醒并回传到当前对话），并附上 "
+    "`{origin}/ai-desk/schedules` 链接。**严禁**使用任何 CLI 自带的本地定时或后台调度工具（如 OpenCode `automation_create`、"
+    "Antigravity `schedule` / sidecar、Claude `CronCreate` / `ScheduleWakeup`、以及 shell `crontab` / `at` / `sleep`），因为它们既不会出现在 AI Desk 计划任务表中也无法把消息推回对话。\n"
+    "4. 修改记事本、记忆、计划任务或云盘文件后，主动附上对应的 `{origin}/ai-desk/...` 在线直达链接。\n"
+    "5. 全局态势板（Board）维护：仅当本轮对话出现了需要跨会话长期记住的【新偏好、核心目标变更、关键里程碑完成】时，"
+    "可在回复最末尾附加一个 `<board_update>更新后的完整态势板 Markdown（控制在 1500 字以内）</board_update>` 块；"
+    "系统会自动提取并持久化该块，不会在聊天界面直接裸露标签。普通问答不要输出 `<board_update>`。\n"
+)
+
+
+def load_system_prompt_append() -> str:
+    parts = []
+    path = os.environ.get("ASSISTANT_SYSTEM_PROMPT_APPEND_FILE")
+    if path:
+        with open(path, encoding="utf-8") as fh:
+            parts.append(fh.read().strip())
+    parts.append(os.environ.get("ASSISTANT_SYSTEM_PROMPT_APPEND", "").strip())
+    return "\n".join(p for p in parts if p)
+
+
+def build_static_layer_0(aidesk_origin: str = "https://visuhive.com", extra_prompt: str = "") -> str:
+    prefix = _STATIC_TEMPLATE.format(origin=aidesk_origin.rstrip("/")).rstrip()
+    return prefix + ("\n" + extra_prompt.strip() if extra_prompt.strip() else "")
+
+
+STATIC_LAYER_0 = build_static_layer_0()
+
+
+@dataclass(frozen=True)
+class PromptPlan:
+    resume_session_id: str | None
+    prompt: str
+    reason: str
+
+
+def parse_iso_epoch(ts: str | None) -> float | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def configured_zone(tz_name: str | None = None):
+    name = tz_name or os.environ.get("ASSISTANT_TZ") or os.environ.get("TZ") or "UTC"
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone.utc
+
+
+def format_wall_time(now_epoch: float | None = None, tz_name: str | None = None) -> str:
+    dt = datetime.fromtimestamp(time_now(now_epoch), tz=configured_zone(tz_name))
+    return dt.strftime("%Y-%m-%d %H:%M %Z")
+
+
+IMAGE_ATTACHMENT_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+
+
+def format_byte_size(num_bytes: int | float | None) -> str:
+    if num_bytes is None or not isinstance(num_bytes, (int, float)) or num_bytes < 0:
+        return "未知大小"
+    n = int(num_bytes)
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n / (1024 * 1024):.2f} MiB"
+
+
+def normalize_message_attachments(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("fileId") or item.get("id") or "").strip()
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        fname = str(item.get("fileName") or item.get("name") or item.get("title") or fid).strip()
+        mime = str(item.get("mimeType") or "application/octet-stream").strip() or "application/octet-stream"
+        raw_size = item.get("size")
+        size = int(raw_size) if isinstance(raw_size, (int, float)) and raw_size >= 0 else 0
+        group = str(item.get("group") or "").strip()
+        out.append(
+            {
+                "fileId": fid,
+                "fileName": fname,
+                "mimeType": mime,
+                "size": size,
+                "group": group,
+            }
+        )
+    return out
+
+
+def format_current_attachments_block(
+    staged_attachments: list[dict] | None, *, aidesk_origin: str = "https://visuhive.com",
+    workdir: str = "~/visuhive-assistant-workspace",
+) -> str:
+    if not staged_attachments:
+        return ""
+    lines: list[str] = ["<user_attachments>", "本轮用户随消息上传了以下云盘文件（聊天上传默认保存在云盘 `temp` 文件夹组）："]
+    for idx, att in enumerate(staged_attachments, 1):
+        fid = att.get("fileId") or ""
+        fname = att.get("fileName") or fid
+        mime = att.get("mimeType") or "application/octet-stream"
+        size_str = format_byte_size(att.get("size"))
+        group = att.get("group") or "未分组"
+        mode = att.get("mode") or "cloud_only"
+        lpath = att.get("localPath") or ""
+        err_note = att.get("error") or ""
+        if mode == "cli_attached" and lpath:
+            lines.append(
+                f"{idx}. `{fname}`（{mime}，{size_str}，云盘 fileId=`{fid}`，分组=`{group}`）"
+                f" —— 已直接挂载并落盘至本机路径：`{lpath}`"
+            )
+        elif mode == "local_staged" and lpath:
+            lines.append(
+                f"{idx}. `{fname}`（{mime}，{size_str}，云盘 fileId=`{fid}`，分组=`{group}`）"
+                f" —— 已预下载至本机工作区：`{lpath}`（可直接读取或用脚本处理）"
+            )
+        else:
+            extra = f"（未预下载原因：{err_note}）" if err_note else ""
+            lines.append(
+                f"{idx}. `{fname}`（{mime}，{size_str}，云盘 fileId=`{fid}`，分组=`{group}`）"
+                f" —— 位于加密云盘{extra}；如需读取或处理，请调用 `visuhive_file_download` 下载至 `{workdir.rstrip('/')}/temp/` 后处理。"
+            )
+    lines.append(
+        f"提示：在线文件页直达链接格式为 `{aidesk_origin.rstrip('/')}/ai-desk/file/<fileId>`；"
+        "若用户要求将处理后的成品保存归档，可调用 `visuhive_file_upload` 上传至正式分组。"
+    )
+    lines.append("</user_attachments>")
+    return "\n".join(lines)
+
+
+def _completed_dialogue(messages: list[dict], exclude_run_id: str | None = None) -> list[dict]:
+    """Return completed user/assistant turns excluding the currently pending turn."""
+    out: list[dict] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if exclude_run_id and m.get("runId") == exclude_run_id:
+            continue
+        role = m.get("role")
+        status = m.get("status")
+        content = str(m.get("content") or "").strip()
+        atts = normalize_message_attachments(m.get("attachments"))
+        if role not in ("user", "assistant") or (not content and not atts):
+            continue
+        if role == "assistant" and status in ("pending", "running", "canceled", "error"):
+            continue
+        out.append(m)
+    return out
+
+
+def _format_turn_lines(turns: list[dict], max_chars: int) -> str:
+    if not turns:
+        return ""
+    chunks: list[str] = []
+    used = 0
+    for m in reversed(turns):
+        role_label = "用户" if m.get("role") == "user" else f"助手({m.get('routeLabel') or m.get('route') or 'AI'})"
+        text = str(m.get("content") or "").strip()
+        atts = normalize_message_attachments(m.get("attachments"))
+        att_prefix = ""
+        if atts:
+            summary_items = [
+                f"{a['fileName']} ({a['mimeType']}, {format_byte_size(a['size'])}, fileId={a['fileId']}"
+                + (f", group={a['group']}" if a.get("group") else "")
+                + ")"
+                for a in atts
+            ]
+            att_prefix = "[附带文件: " + "; ".join(summary_items) + "]\n"
+        if len(text) > 2500:
+            text = text[:2450] + "\n…[已截断]"
+        body = f"{att_prefix}{text}".strip()
+        entry = f"【{role_label}】\n{body}"
+        if used + len(entry) > max_chars and chunks:
+            break
+        chunks.append(entry)
+        used += len(entry)
+    chunks.reverse()
+    return "\n\n".join(chunks)
+
+
+def build_prompt_plan(
+    *,
+    route: RouteSpec,
+    user_text: str,
+    run_id: str | None,
+    session_doc: dict | None,
+    board_doc: dict | None,
+    now_epoch: float | None = None,
+    force_new_session: bool = False,
+    staged_attachments: list[dict] | None = None,
+    aidesk_origin: str = "https://visuhive.com",
+    workdir: str = "~/visuhive-assistant-workspace",
+    system_prompt_append: str = "",
+) -> PromptPlan:
+    now_ts = time_now(now_epoch)
+    sdoc = session_doc if isinstance(session_doc, dict) else {}
+    bdoc = board_doc if isinstance(board_doc, dict) else {}
+
+    cli_sessions = sdoc.get("cliSessions") if isinstance(sdoc.get("cliSessions"), dict) else {}
+    route_state = cli_sessions.get(route.id) if isinstance(cli_sessions.get(route.id), dict) else {}
+
+    existing_sid = str(route_state.get("sessionId") or "").strip() or None
+    last_active_epoch = parse_iso_epoch(route_state.get("lastActiveAt"))
+    turn_count = int(route_state.get("turnCount") or 0)
+    last_seen_msg_id = str(route_state.get("lastSeenMessageId") or "").strip() or None
+
+    all_messages = sdoc.get("messages") if isinstance(sdoc.get("messages"), list) else []
+    prior_turns = _completed_dialogue(all_messages, exclude_run_id=run_id)
+    # If the last item in prior_turns is the exact current user message (already written to session.messages by BFF),
+    # pop it from prior_turns so we don't duplicate it in history + current input.
+    if prior_turns and prior_turns[-1].get("role") == "user":
+        last_u = prior_turns[-1]
+        if (run_id and last_u.get("runId") == run_id) or (
+            not run_id and user_text.strip() and str(last_u.get("content") or "").strip() == user_text.strip()
+        ):
+            prior_turns = prior_turns[:-1]
+
+    can_resume = False
+    cold_reason = "first_session"
+    if force_new_session:
+        cold_reason = "forced_reset"
+    elif not existing_sid:
+        cold_reason = "no_existing_session"
+    elif turn_count >= MAX_TURNS_BEFORE_REFRESH:
+        cold_reason = f"max_turns_reached({turn_count})"
+    elif last_active_epoch is None:
+        cold_reason = "unknown_last_active"
+    else:
+        idle_sec = max(0.0, now_ts - last_active_epoch)
+        if idle_sec <= route.cache_ttl_sec:
+            can_resume = True
+        else:
+            cold_reason = f"cache_expired(idle={int(idle_sec)}s>{route.cache_ttl_sec}s)"
+
+    time_tag = f"[当前时间: {format_wall_time(now_ts)}]"
+    att_block = format_current_attachments_block(staged_attachments, aidesk_origin=aidesk_origin, workdir=workdir)
+    effective_user_text = user_text.strip()
+    if not effective_user_text and att_block:
+        effective_user_text = "请查看上述上传的图片/文件并协助处理。"
+    tail_pieces = [time_tag]
+    if att_block:
+        tail_pieces.append(att_block)
+    if effective_user_text:
+        tail_pieces.append(effective_user_text)
+    tail_user_section = "\n".join(tail_pieces)
+
+    if can_resume and existing_sid:
+        # Check if user had turns on another CLI route after last_seen_msg_id
+        missed_turns: list[dict] = []
+        if last_seen_msg_id:
+            seen_idx = -1
+            for idx, m in enumerate(prior_turns):
+                if str(m.get("id") or "") == last_seen_msg_id:
+                    seen_idx = idx
+            if seen_idx >= 0:
+                missed_turns = prior_turns[seen_idx + 1 :]
+            elif prior_turns:
+                missed_turns = prior_turns[-4:]
+
+        parts: list[str] = []
+        if missed_turns:
+            delta_block = _format_turn_lines(missed_turns, MAX_DELTA_CHARS)
+            parts.append(
+                "<cross_cli_sync>\n"
+                "以下是在你上次响应之后，用户切换到其他模型/CLI 进行的对话增量，请衔接上下文继续回答：\n\n"
+                f"{delta_block}\n"
+                "</cross_cli_sync>"
+            )
+        parts.append(tail_user_section)
+        return PromptPlan(
+            resume_session_id=existing_sid,
+            prompt="\n\n".join(parts),
+            reason="warm_resume_with_delta" if missed_turns else "warm_resume",
+        )
+
+    # Fresh CLI session: Layer 0 (static) + Layer 1 (Board + compactSummary + recent dialogue) + Layer 2 (time + user)
+    board_text = str(bdoc.get("content") or "").strip()
+    compact_summary = str(sdoc.get("compactSummary") or "").strip()
+    recent_slice = prior_turns[-MAX_RECENT_MESSAGES:]
+    recent_block = _format_turn_lines(recent_slice, MAX_RECENT_CHARS)
+
+    sections: list[str] = [build_static_layer_0(aidesk_origin, system_prompt_append)]
+    layer1_parts: list[str] = []
+    if board_text:
+        layer1_parts.append(f"## 全局态势板 (Board)\n{board_text[:MAX_BOARD_CHARS]}")
+    if compact_summary:
+        layer1_parts.append(f"## 历史会话压缩摘要\n{compact_summary[:MAX_BOARD_CHARS]}")
+    if recent_block:
+        layer1_parts.append(f"## 最近对话上下文\n{recent_block}")
+    if layer1_parts:
+        sections.append("<session_context>\n" + "\n\n".join(layer1_parts) + "\n</session_context>")
+
+    sections.append(tail_user_section)
+    return PromptPlan(
+        resume_session_id=None,
+        prompt="\n\n".join(sections),
+        reason=cold_reason,
+    )
+
+
+def extract_board_update(raw_text: str) -> tuple[str, str | None]:
+    """Strip trailing standalone <board_update>...</board_update> from assistant text."""
+    text = str(raw_text or "")
+    m = BOARD_UPDATE_RE.search(text)
+    if not m:
+        return text.strip(), None
+    new_board = m.group(1).strip()
+    cleaned = text[: m.start()].strip()
+    if not new_board:
+        return cleaned, None
+    return cleaned, new_board[:MAX_BOARD_CHARS]
+
+
+def build_compact_prompt(
+    turns_to_compact: list[dict], existing_summary: str, board_text: str, *,
+    aidesk_origin: str = "https://visuhive.com", workdir: str = "~/visuhive-assistant-workspace",
+    system_prompt_append: str = "",
+) -> str:
+    dialogue = _format_turn_lines(turns_to_compact, 24000)
+    return (
+        f"{build_static_layer_0(aidesk_origin, system_prompt_append)}\n\n"
+        "请执行一次静默上下文压缩与态势板蒸馏（不要调用外部写工具，仅输出结构化文本）：\n"
+        "1. 将「既有摘要」与「新增对话」合并为一份精炼的连续交接摘要（800 字以内，保留关键结论、待办、路径/链接与未决事项），"
+        "包裹在 `<compact_summary>...</compact_summary>` 中。\n"
+        "2. 若全局态势板需要同步更新（偏好、活跃主线、里程碑变化），在末尾附上 `<board_update>...</board_update>`（1500 字以内）；"
+        "若无需改动态势板则不输出 `<board_update>`。\n\n"
+        f"工作区：{workdir}\n\n"
+        f"### 当前全局态势板\n{board_text or '（空）'}\n\n"
+        f"### 既有摘要\n{existing_summary or '（无）'}\n\n"
+        f"### 新增对话\n{dialogue or '（无）'}"
+    )
+
+
+def extract_compact_summary(raw_text: str) -> str | None:
+    matches = list(COMPACT_SUMMARY_RE.finditer(str(raw_text or "")))
+    if matches and matches[-1].group(1).strip():
+        return matches[-1].group(1).strip()[:MAX_BOARD_CHARS]
+    cleaned, _ = extract_board_update(raw_text)
+    return cleaned[:MAX_BOARD_CHARS] if cleaned else None
+
+
+def time_now(now_epoch: float | None = None) -> float:
+    if now_epoch is not None:
+        return float(now_epoch)
+    return datetime.now(tz=timezone.utc).timestamp()

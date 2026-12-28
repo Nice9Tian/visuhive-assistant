@@ -33,7 +33,29 @@ runner/neco-drive/bin/neco-drive gc --dry-run
 `/etc/systemd/system/`，`systemctl daemon-reload` 后 `systemctl enable --now neco-drive`。
 由 systemd 创建数据目录并通过 `LoadCredential` 注入仅管理员可读的凭据；手动导入时另指定服务账号可读的凭据副本。
 
-## Assistant 服务模板
+## Assistant
+
+以独立非 root 账号安装并登录选用的 CLI（OpenCode、agy、Claude Code、Codex），按需配置 `visuhive` MCP。
+确认该账号只能访问授权文件，CLI 会接收提示词、历史上下文和附件，可能将它们发送给所选模型服务。
+使用 `runner/assistant/bin/assistant-runner` 启动；凭据路径按 `--credentials`、`ASSISTANT_CREDENTIALS_FILE`、
+`~/.config/visuhive-mcp/credentials.json` 取值。启动目录按 `--workdir`、`ASSISTANT_WORKDIR`、JSON 的
+`workspaceRoot`、`~/visuhive-assistant-workspace` 取值。`temp/inbox` 由运行器管理，准备附件时清理超过 48 小时的旧目录，勿用来存放其他文件。
+
+默认路由为 OpenCode 的 DeepSeek Flash。可用 `ASSISTANT_ROUTES_FILE` 指定 UTF-8 JSON 文件完全替换内置路由，例如：
+
+```json
+[{"id":"codex:default","cli":"codex","model":"","label":"Codex","provider":"Codex","cacheTtlSec":1500,"default":true,"verified":false}]
+```
+
+`ASSISTANT_DEFAULT_ROUTE` 只有匹配路由 ID 才生效，否则用首个标为默认的路由或第一项。
+路由、二进制路径和静态提示词在进程启动时读取；变更后重启，已复用的 CLI 会话需重置后才会使用新前缀。
+时间使用 `ASSISTANT_TZ`、`TZ` 或 UTC。运行器经 `poll` 接收对话、压缩和日程，`event` 传增量及检查取消，
+`complete` 提交回复、会话和态势板。到期任务由 `schedule/trigger` 唤醒，不需要额外定时器。
+
+只有显式加 `--migrate-schedules` 才扫描本账号的 OpenCode 数据库和 agy sidecar，上传计划至 `schedules/import`，
+随后暂停或归档已确认导入或已存在的来源。开启前先核对任务内容、账号并备份；不迁移不影响云端调度。
+
+### 用户级服务
 
 [assistant-beats.service.example](systemd/assistant-beats.service.example) 为用户级模板。
 安装 Assistant 组件到 `/opt/assistant-runner` 后，在隔离普通用户下配置 `~/.config/assistant-runner/runner.env`，
@@ -48,4 +70,4 @@ python3 -m unittest discover -s runner/test -p 'test_*.py'
 node --test runner/test/*.e2e.test.mjs
 ```
 
-联调使用临时目录、回环随机端口、真实 BFF 和内存 Account/Vault 桩，不需要线上凭据。
+使用 Node.js 24+，以普通用户运行。联调使用临时目录、回环随机端口、真实 BFF 和内存 Account/Vault 桩，不需要线上凭据。
