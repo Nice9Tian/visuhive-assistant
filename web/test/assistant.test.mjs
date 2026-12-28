@@ -1379,8 +1379,8 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
   }
 });
 
-async function agentFixture(t) {
-  const world = await startAiDeskWorld({ seedDefault: false });
+async function agentFixture(t, bffOptions) {
+  const world = await startAiDeskWorld({ seedDefault: false, bffOptions });
   t.after(() => world.close());
   const { bffOrigin, sessionToken, mcpKey } = world;
   const headers = { cookie: `vh_session=${sessionToken}` };
@@ -1798,6 +1798,98 @@ test('P4 旧轮上锁：孤儿认领、解锁与迟到回写、清空热缓存�
   assert.equal(state.compactSummary, '');
   assert.equal(state.messages[1].content, 'private-reply');
   assert.equal(state.messages[1].desensitizeStatus, undefined);
+});
+
+test('P4 保密发送遇到并发轮次：回滚未提交的锁，保留文件原权限和其他助手引用', async t => {
+  const { vault, api } = await agentFixture(t);
+  const files = ['normal', 'secret', 'normal'].map((access, i) => vault.seedFile({
+    group: 'temp', fileName: `file-${i}.txt`, content: 'sample', access,
+  }));
+  await api('messages', { secret: true, agentId: 'win-pc', attachments: [{ fileId: files[2].id }] }, 201);
+  const manifest = () => vault.readDecrypted('files.json').files;
+  const before = manifest();
+  let locked;
+  vault.beforePut = key => {
+    if (key !== assistantSessionKey()) return;
+    locked = manifest();
+    vault.seed(key, { messages: [{ id: 'winner', role: 'assistant', runId: 'schedule', status: 'running' }] });
+  };
+  const response = await api('messages', {
+    secret: true, attachments: files.map(f => ({ fileId: f.id })),
+  }, 409);
+  assert.equal(response.code, 'run-in-progress');
+  assert.deepEqual(locked.map(f => f.assistantLocks.length), [1, 1, 2]);
+  assert.deepEqual(manifest(), before);
+  assert.deepEqual(vault.readDecrypted(assistantSessionKey()).messages.map(m => m.id), ['winner']);
+});
+
+test('P4 保密发送连续 CAS 冲突后可重发，成功重试只保留一次锁', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  const body = { secret: true, attachments: [{ fileId: file.id }] };
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  let conflicts = 5;
+  vault.beforePut = key => {
+    if (key === assistantSessionKey() && conflicts > 0) {
+      conflicts--;
+      vault.seed(key, { messages: [] });
+    }
+  };
+  assert.equal((await api('messages', body, 409)).code, 'conflict');
+  assert.deepEqual(manifest(), file);
+  const { userMessage } = await api('messages', body, 201);
+  assert.equal(conflicts, 0);
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${userMessage.id}`]);
+});
+
+test('P4 保密发送 Vault 异常：仅撤销未提交的锁，已落盘但丢失响应仍保密', async t => {
+  let commit = false;
+  const { vault, api } = await agentFixture(t, { async fetchImpl(url, init) {
+    if (init.method === 'PUT' && url.pathname.endsWith(`/${assistantSessionKey()}`)) {
+      if (commit) await (await fetch(url, init)).json();
+      throw new Error('lost session response');
+    }
+    return fetch(url, init);
+  } });
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  const body = { secret: true, attachments: [{ fileId: file.id }] };
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  await api('messages', body, 502);
+  assert.deepEqual(manifest(), file);
+  commit = true;
+  await api('messages', body, 502);
+  const [user] = vault.readDecrypted(assistantSessionKey()).messages;
+  assert.equal(user.secret, true);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${user.id}`]);
+});
+
+test('P4 保密发送文件锁已写入但响应丢失，回滚也冲突时下次会话读取重试', async t => {
+  let dropResponse = true;
+  const { vault, api } = await agentFixture(t, { async fetchImpl(url, init) {
+    const response = await fetch(url, init);
+    if (dropResponse && init.method === 'PUT' && url.pathname.endsWith('/files.json')) {
+      dropResponse = false;
+      await response.json();
+      throw new Error('lost manifest response');
+    }
+    return response;
+  } });
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  vault.beforePut = key => {
+    if (!dropResponse && key === 'files.json') vault.seed(key, vault.readDecrypted(key));
+  };
+  await api('messages', { secret: true, attachments: [{ fileId: file.id }] }, 502);
+  const [locked] = vault.readDecrypted('files.json').files;
+  assert.equal(locked.assistantLocks.length, 1);
+  assert.equal(locked.access, 'secret');
+  vault.beforePut = null;
+  await api('messages?agentId=win-pc');
+  assert.deepEqual(vault.readDecrypted('files.json').files, [locked]);
+  const state = await api('messages');
+  assert.deepEqual(state.messages, []);
+  assert.doesNotMatch(JSON.stringify(state), /retry.txt|assistantLocks|pendingPostRollbacks/);
+  assert.deepEqual(vault.readDecrypted('files.json').files, [file]);
 });
 
 test('P4 清空仅移除本助手的临时附件引用；共享文件保持保密，文件页可管理', async t => {

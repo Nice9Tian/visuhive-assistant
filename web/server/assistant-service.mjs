@@ -246,6 +246,7 @@ export function createAssistantService({
         sseClients: new Set(),
         liveRuns: new Map(),
         pendingForceNewSession: new Map(),
+        pendingPostRollbacks: new Set(),
         pendingCompactRunId: null,
         schedulesRevision: 0,
         cacheRevision: 0,
@@ -370,6 +371,10 @@ export function createAssistantService({
     const store = makeBffHistoryStore(auth);
     const nowIso = new Date(now()).toISOString();
     if (agentId === DEFAULT_ASSISTANT_AGENT_ID) await ensureDefaultAgent(auth);
+    // Snapshot the queue before the read: an older in-flight GET must not decide
+    // whether a later failed POST committed. Never persist rollback IDs in the chat.
+    const rollbacks = getBucket(auth).pendingPostRollbacks;
+    const pending = [...rollbacks];
     let snap = await store.read(key);
     // Never resurrect the backup after an explicit deletion (non-zero tombstone).
     if (!snap.exists && !snap.version && agentId === DEFAULT_ASSISTANT_AGENT_ID) {
@@ -389,6 +394,13 @@ export function createAssistantService({
     if (snap.exists && !isPlainObject(snap.payload)) throw new VaultUnreadableError('Assistant 会话文档格式异常。', 'corrupt');
     const session = snap.exists ? normalizeAssistantSessionDoc({ ...snap.payload, agentId }, nowIso)
       : createEmptyAssistantSession(nowIso, agentId);
+    if (pending.length && (!snap.exists || Array.isArray(snap.payload.messages))) {
+      const committed = new Set(snap.payload?.messages?.map(m => m?.id));
+      try {
+        await updateTempAttachmentLocks(auth, pending.filter(ref => !committed.has(ref.messageId)), 'unlock');
+        for (const ref of pending) rollbacks.delete(ref);
+      } catch { /* keep locked and retry on the next read */ }
+    }
     // Internal cleanup metadata stays outside the normalized session (HTTP, SSE, runner).
     const cleanup = await drainRetiredAttachments(auth, snap.payload, snap.version);
     return { exists: snap.exists, session, ...cleanup };
@@ -2202,6 +2214,11 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
+      return withClaimLock(bucket, () => createTurn(auth, bucket));
+    });
+    sendJson(res, 201, result);
+
+    async function createTurn(auth, bucket) {
       await finalizeTimedOutCancellations(auth, bucket);
       const effectiveRoutes = getEffectiveRoutes(bucket);
 
@@ -2241,6 +2258,9 @@ export function createAssistantService({
       const userMsgId = `msg_${randomBytes(8).toString('hex')}`;
       const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
 
+      // The new message ID is stable across CAS attempts. Track the exact references
+      // before the files PUT: even a lost response may mean the lock was written.
+      let lockRefs;
       const updated = await updateSessionWithRetry(auth, async (session) => {
         const active = session.messages.find(
           (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
@@ -2284,12 +2304,23 @@ export function createAssistantService({
           markSecret(userMessage);
           markSecret(assistantMessage);
           session.cliSessions = {};
-          await updateTempAttachmentLocks(auth, tempAttachmentRefs([userMessage]), 'lock');
+          if (!lockRefs) {
+            lockRefs = tempAttachmentRefs([userMessage]);
+            await updateTempAttachmentLocks(auth, lockRefs, 'lock');
+          }
         }
         session.selectedRoute = route;
         session.messages.push(userMessage, assistantMessage);
 
         return { userMessage, assistantMessage, route };
+      }).catch(async err => {
+        if (lockRefs?.length) {
+          for (const ref of lockRefs) bucket.pendingPostRollbacks.add(ref);
+          // A session PUT can commit even if its response was lost. Only release
+          // after checking the current Vault session, never on the exception alone.
+          try { await readSessionSafe(auth); } catch { /* retry on the next authenticated read */ }
+        }
+        throw err;
       });
 
       if (forceNewSession) {
@@ -2308,9 +2339,7 @@ export function createAssistantService({
         [updated.userMessage, updated.assistantMessage], getRequestSearchParams(req).get('includeSecret') === '1',
       );
       return { ok: true, runId, userMessage, assistantMessage };
-    });
-
-    sendJson(res, 201, result);
+    }
   }
 
   async function handleCancel(req, res) {
