@@ -2504,3 +2504,122 @@ test('私密模式双态势板与解密上下文：403门阀、独立版本/历�
   await api('runner/complete', { runId: compactJob.runId, kind: 'compact', status: 'canceled' });
   void pubTurn; void secTurn;
 });
+
+test('私密历史回查 /runner/history：四重门阀、已压缩早期私密原文检索、跨助手隔离与完结失效', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const extKey = 'mcpk_ext_privhist_0001';
+  world.mcpSecrets.set(extKey, {
+    ...world.mcpSecrets.get(world.mcpKey),
+    keyId: 'key_ext_privhist',
+    keyName: 'ext-privhist',
+    keyTier: 'external',
+  });
+
+  const file = vault.seedFile({ group: 'temp', fileName: 'secret-checkup.pdf', mimeType: 'application/pdf', content: 'pdf' });
+  vault.seed(assistantSessionKey(), {
+    compactCursor: 2,
+    compactSummary: 'only-public-summary',
+    messages: [
+      { id: 'c_u', runId: 'r_c', role: 'user', createdAt: '2026-12-20T01:00:00Z',
+        content: '被压缩的机密提问关键词XYZ', secret: true, redactedContent: '[保密提问：咨询医疗健康问题]',
+        attachments: [{ fileId: file.id, fileName: 'secret-checkup.pdf', mimeType: 'application/pdf', size: file.size, group: 'temp' }] },
+      { id: 'c_a', runId: 'r_c', role: 'assistant', createdAt: '2026-12-20T01:00:05Z',
+        content: '被压缩的机密回复内容', secret: true, redactedContent: '[保密回复：提供健康参考]', status: 'done',
+        fileSummaries: [{ fileId: file.id, summary: '机密附件摘要指标99' }] },
+      { id: 'p_u', runId: 'r_p', role: 'user', createdAt: '2026-12-21T01:00:00Z', content: '普通消息' },
+    ],
+  });
+  vault.seed('assistant_session_win-pc.json', {
+    messages: [
+      { id: 'w_u', runId: 'r_w', role: 'user', createdAt: '2026-12-21T02:00:00Z',
+        content: '兄弟助手机密内容', secret: true, redactedContent: '[保密提问]' },
+    ],
+  });
+
+  // 启动并接单一个普通轮
+  await api('messages', { content: 'normal-turn' }, 201);
+  const { job: pubJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(pubJob.secret, false);
+  // 普通轮调用 /runner/history -> 403 forbidden-run-grant
+  const pubDeny = await api('runner/history', {
+    runId: pubJob.runId, runGrant: pubJob.runGrant, query: 'XYZ',
+  }, 403);
+  assert.equal(pubDeny.code, 'forbidden-run-grant');
+
+  // 后台 worker 轮调用 /runner/history -> 403 forbidden-run-grant
+  const { bgId } = await api('bg_spawn', { instruction: 'worker-task' });
+  const { job: workerJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(workerJob.bgId, bgId);
+  const workerDeny = await api('runner/history', {
+    runId: workerJob.runId, runGrant: workerJob.runGrant, query: 'XYZ',
+  }, 403);
+  assert.equal(workerDeny.code, 'forbidden-run-grant');
+  await api('bg_cancel', { bgId });
+  await api('runner/complete', { runId: pubJob.runId, runGrant: pubJob.runGrant, status: 'done', content: 'ok' });
+
+  // 启动并接单一个私密轮
+  await api('messages', { secret: true, content: 'private-turn' }, 201);
+  const { job: secJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(secJob.secret, true);
+
+  // Gate 1: external key -> 403 forbidden-tier
+  const extRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/history', {
+    method: 'POST',
+    headers: { ...runnerHeaders(extKey), 'content-type': 'application/json' },
+    body: JSON.stringify({ runId: secJob.runId, runGrant: secJob.runGrant, query: 'XYZ' }),
+  });
+  assert.equal(extRes.status, 403);
+  assert.equal(extRes.json.code, 'forbidden-tier');
+
+  // Gate 2: missing/wrong runGrant -> 403 forbidden-run-grant
+  assert.equal((await api('runner/history', { runId: secJob.runId, query: 'XYZ' }, 403)).code, 'forbidden-run-grant');
+  assert.equal((await api('runner/history', { runId: secJob.runId, runGrant: 'bad', query: 'XYZ' }, 403)).code, 'forbidden-run-grant');
+
+  // Gate 3: 跨助手隔离（targetAgentId 或 spoofing agentId）
+  const crossRes = await api('runner/history', {
+    agentId: 'cloud-main', targetAgentId: 'win-pc',
+    runId: secJob.runId, runGrant: secJob.runGrant, query: '兄弟助手机密内容',
+  }, 403);
+  assert.equal(crossRes.code, 'forbidden-cross-agent');
+  const spoofRes = await api('runner/history', {
+    agentId: 'win-pc',
+    runId: secJob.runId, runGrant: secJob.runGrant, query: '兄弟助手机密内容',
+  }, 403);
+  assert.equal(spoofRes.code, 'forbidden-run-grant');
+
+  // 正常命中 compactCursor 之前的私密原文与 fileSummaries
+  const hitText = await api('runner/history', {
+    runId: secJob.runId, runGrant: secJob.runGrant, query: '关键词XYZ',
+  });
+  assert.equal(hitText.ok, true);
+  assert.equal(hitText.decrypted, true);
+  assert.equal(hitText.compactCursor, 2);
+  assert.equal(hitText.total, 1);
+  assert.equal(hitText.messages[0].id, 'c_u');
+  assert.match(hitText.messages[0].content, /被压缩的机密提问关键词XYZ/);
+  assert.equal(hitText.messages[0].attachments[0].fileName, 'secret-checkup.pdf');
+
+  const hitSummary = await api('runner/history', {
+    runId: secJob.runId, runGrant: secJob.runGrant, query: '指标99',
+  });
+  assert.equal(hitSummary.total, 1);
+  assert.equal(hitSummary.messages[0].id, 'c_a');
+  assert.equal(hitSummary.messages[0].fileSummaries[0].summary, '机密附件摘要指标99');
+
+  // 非法游标 -> 400 bad-query
+  const badQuery = await api('runner/history', {
+    runId: secJob.runId, runGrant: secJob.runGrant, before: 'not-a-date',
+  }, 400);
+  assert.equal(badQuery.code, 'bad-query');
+
+  // 普通 /history 端点即使带 includeSecret: true 仍 0 命中
+  assert.equal((await api('history', { query: '关键词XYZ', includeSecret: true })).total, 0);
+
+  // 私密轮完结后重放旧 runGrant -> 403 forbidden-run-grant
+  await api('runner/complete', { runId: secJob.runId, runGrant: secJob.runGrant, status: 'done', content: 'done-priv' });
+  const replay = await api('runner/history', {
+    runId: secJob.runId, runGrant: secJob.runGrant, query: 'XYZ',
+  }, 403);
+  assert.equal(replay.code, 'forbidden-run-grant');
+});

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -350,4 +351,165 @@ test('P5 live MCP → Python worker interrupt/resume → direct handoff → warm
   const cold = await ask('cold-turn');
   await until(s => cold(s)?.content === 'fresh-ok' && cold(s).status === 'done');
   await until(() => !existsSync(cache('ses_front')) && !existsSync(cache('ses_snapshot')));
+});
+
+test('real runner + local-bridge + BFF: 私密轮解密回查已压缩早期私密对话，普通轮与跨助手保持脱敏', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'runner-privhist-'));
+  const world = await startAiDeskWorld({ seedDefault: false });
+  const { bffOrigin: origin, mcpKey, sessionToken } = world;
+  world.mcpSecrets.get(mcpKey).keyTier = 'internal';
+
+  // Fake remote MCP gateway that returns the standard redacted history tool and
+  // delegates tools/call to the real BFF redacted /api/ai-desk/assistant/history endpoint.
+  const remoteServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (msg.method === 'tools/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{
+        name: 'visuhive_assistant_history',
+        description: '按需查阅本账号助手历史（含压缩前），始终脱敏。',
+        inputSchema: { type: 'object', properties: { agentId: { type: 'string' }, query: { type: 'string' } } },
+      }] } }));
+      return;
+    }
+    if (msg.method === 'tools/call' && msg.params?.name === 'visuhive_assistant_history') {
+      const r = await fetch(`${origin}/api/ai-desk/assistant/history`, {
+        method: 'POST',
+        headers: { authorization: req.headers.authorization || '', 'content-type': 'application/json' },
+        body: JSON.stringify(msg.params.arguments || {}),
+      });
+      const data = await r.json();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
+        content: [{ type: 'text', text: `匹配 ${data.total} 条。\n${JSON.stringify(data)}` }],
+        isError: !r.ok,
+      } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  });
+  remoteServer.listen(0, '127.0.0.1');
+  await once(remoteServer, 'listening');
+  const remoteUrl = `http://127.0.0.1:${remoteServer.address().port}/assistant`;
+
+  const cliScript = String.raw`#!/usr/bin/env python3
+import json, os, subprocess, sys
+prompt = sys.stdin.read()
+def rpc(payload):
+    out = subprocess.check_output([os.environ['NODE'], os.environ['BRIDGE']],
+        input=json.dumps(payload) + '\n', text=True, timeout=5)
+    return json.loads(out)
+def emit(text):
+    print(json.dumps({'type':'text', 'sessionID':'ses_hist', 'part':{'text':text}}), flush=True)
+if '候选：' in prompt:
+    emit('一般信息咨询')
+elif 'recall-secret-e2e' in prompt:
+    assert os.environ['VH_ASSISTANT_ROLE'] == 'private'
+    assert '完整私密原文' in prompt
+    tools = rpc({'jsonrpc':'2.0','id':1,'method':'tools/list'})['result']['tools']
+    hist_tools = [t for t in tools if t['name'] == 'visuhive_assistant_history']
+    assert len(hist_tools) == 1
+    assert '私密模式' in hist_tools[0]['description']
+    res = rpc({'jsonrpc':'2.0','id':2,'method':'tools/call',
+        'params':{'name':'visuhive_assistant_history','arguments':{'query':'早年暗号9527'}}})['result']
+    assert not res['isError'], res
+    data = json.loads(res['content'][0]['text'].split('\n')[-1])
+    assert data['decrypted'] is True and data['total'] == 1
+    assert data['messages'][0]['content'] == '早年暗号9527的体检报告'
+    sib = rpc({'jsonrpc':'2.0','id':3,'method':'tools/call',
+        'params':{'name':'visuhive_assistant_history','arguments':{'agentId':'win-pc','query':'兄弟暗号'}}})['result']
+    assert not sib['isError'], sib
+    sib_data = json.loads(sib['content'][0]['text'].split('\n')[-1])
+    assert sib_data['total'] == 0
+    emit('PRIVATE_RECALL_OK')
+elif 'normal-history-e2e' in prompt:
+    assert os.environ['VH_ASSISTANT_ROLE'] == 'interact'
+    tools = rpc({'jsonrpc':'2.0','id':1,'method':'tools/list'})['result']['tools']
+    hist_tools = [t for t in tools if t['name'] == 'visuhive_assistant_history']
+    assert len(hist_tools) == 1
+    assert '始终脱敏' in hist_tools[0]['description']
+    res = rpc({'jsonrpc':'2.0','id':2,'method':'tools/call',
+        'params':{'name':'visuhive_assistant_history','arguments':{'query':'早年暗号9527'}}})['result']
+    data = json.loads(res['content'][0]['text'].split('\n')[-1])
+    assert data['total'] == 0
+    placeholder = rpc({'jsonrpc':'2.0','id':3,'method':'tools/call',
+        'params':{'name':'visuhive_assistant_history','arguments':{'query':'健康'}}})['result']
+    p_data = json.loads(placeholder['content'][0]['text'].split('\n')[-1])
+    assert p_data['messages'][0]['content'] == '[保密提问：咨询医疗健康问题]'
+    emit('NORMAL_REDACTED_OK')
+else:
+    raise AssertionError('unexpected prompt: ' + prompt[:200])
+`;
+
+  const creds = join(dir, 'credentials.json');
+  const cli = join(dir, 'opencode');
+  const work = join(dir, 'work');
+  await writeFile(creds, JSON.stringify({ mcpKey, workspaceRoot: work, aideskOrigin: origin, mcpUrl: remoteUrl }), { mode: 0o600 });
+  await writeFile(cli, cliScript, { mode: 0o700 });
+  const runner = spawn(bin, [], { env: {
+    PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1', HOME: dir, XDG_RUNTIME_DIR: dir,
+    VISUHIVE_MCP_CREDENTIALS: creds, NODE: process.execPath,
+    BRIDGE: fileURLToPath(new URL('../../mcp/local-bridge.mjs', import.meta.url)),
+    ASSISTANT_WORKDIR: work, ASSISTANT_CREDENTIALS_FILE: creds, AIDESK_ORIGIN: origin,
+    ASSISTANT_OPENCODE_BIN: cli, ASSISTANT_AGY_BIN: join(dir, 'missing'),
+  } });
+  let logs = '';
+  runner.stderr.on('data', (buf) => { logs += buf; });
+  const closed = once(runner, 'close');
+  t.after(async () => {
+    runner.kill('SIGTERM');
+    const timer = setTimeout(() => runner.kill('SIGKILL'), 3000);
+    remoteServer.close();
+    await world.close();
+    await closed;
+    clearTimeout(timer);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  world.vault.seed(assistantSessionKey(), {
+    compactCursor: 2,
+    messages: [
+      { id: 'old_q', runId: 'r_old', role: 'user', createdAt: '2026-12-01T00:00:00Z',
+        content: '早年暗号9527的体检报告', secret: true, redactedContent: '[保密提问：咨询医疗健康问题]' },
+      { id: 'old_a', runId: 'r_old', role: 'assistant', createdAt: '2026-12-01T00:00:05Z',
+        content: '报告正常', secret: true, redactedContent: '[保密回复：提供健康参考]', status: 'done' },
+      { id: 'recent_u', runId: 'r_rec', role: 'user', createdAt: '2026-12-02T00:00:00Z', content: '公开聊天' },
+    ],
+  });
+  world.vault.seed('assistant_session_win-pc.json', {
+    messages: [
+      { id: 'sib_q', runId: 'r_sib', role: 'user', createdAt: '2026-12-02T00:00:00Z',
+        content: '兄弟暗号内容', secret: true, redactedContent: '[保密提问]' },
+    ],
+  });
+
+  const cookie = `vh_session=${sessionToken}`;
+  const { csrfToken } = await (await fetch(`${origin}/api/ai-desk/bootstrap`, { headers: { cookie } })).json();
+  async function api(path, data) {
+    const res = await fetch(`${origin}/api/ai-desk/assistant/${path}`, data ? {
+      method: 'POST', body: JSON.stringify(data),
+      headers: { cookie, 'content-type': 'application/json', origin, 'sec-fetch-site': 'same-origin', 'x-csrf-token': csrfToken },
+    } : { headers: { cookie } });
+    if (!res.ok) assert.fail(`${res.status}: ${await res.text()}`);
+    return res.json();
+  }
+  async function until(check, timeout = 8000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline && runner.exitCode === null) {
+      const state = await api('state?includeSecret=1');
+      if (check(state)) return state;
+      await delay(40);
+    }
+    assert.fail(`runner did not reach condition: ${logs}`);
+  }
+  await until((s) => s.runner.online);
+
+  const priv = await api('messages', { content: 'recall-secret-e2e', secret: true });
+  await until((s) => s.session.messages.find(m => m.runId === priv.runId && m.role === 'assistant')?.content === 'PRIVATE_RECALL_OK');
+
+  const norm = await api('messages', { content: 'normal-history-e2e' });
+  await until((s) => s.session.messages.find(m => m.runId === norm.runId && m.role === 'assistant')?.content === 'NORMAL_REDACTED_OK');
 });

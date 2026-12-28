@@ -3,7 +3,7 @@ import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { readAssistantHistory } from '../assistant-history.mjs';
+import { projectHistory, queryAssistantHistory, readAssistantHistory } from '../assistant-history.mjs';
 import { createLocalBridge } from '../local-bridge.mjs';
 import { startWorld } from './fakes.mjs';
 
@@ -104,4 +104,119 @@ test('history: 非法 agentId 不读 Vault，兄弟助手缺档或默认助手�
   assert.equal((await readAssistantHistory(vault, { agentId: 'win-pc' })).total, 0);
   assert.equal((await readAssistantHistory(vault)).total, 0);
   assert.deepEqual(reads, ['assistant_session_win-pc.json', 'assistant_session_cloud-main.json']);
+});
+
+test('history: includeSecret 显式开关才解密并保留归一化附件摘要，非布尔值不解密', () => {
+  const doc = {
+    compactCursor: 2,
+    messages: [
+      {
+        id: 'u1', runId: 'r1', role: 'user', createdAt: '2026-12-01T00:00:00Z',
+        secret: true, content: '早期机密体检指标', redactedContent: '[保密提问：咨询医疗健康问题]',
+        attachments: [{ fileId: 'file_lab01', fileName: 'report.pdf', mimeType: 'application/pdf', size: 512, extraSecret: 'leak' }],
+      },
+      {
+        id: 'a1', runId: 'r1', role: 'assistant', createdAt: '2026-12-01T00:00:05Z',
+        secret: true, content: '指标处于正常范围', redactedContent: '[保密回复：提供健康参考]',
+        fileSummaries: [{ fileId: 'file_lab01', summary: '血常规关键指标正常' }],
+        toolCalls: [{ name: 'hidden_tool' }],
+      },
+      {
+        id: 'u2', runId: 'r2', role: 'user', createdAt: '2026-12-02T00:00:00Z',
+        content: '公开消息',
+      },
+    ],
+  };
+
+  for (const flag of [undefined, false, 'true', 1]) {
+    const projected = projectHistory(doc, { includeSecret: flag });
+    assert.equal(projected.messages[0].content, '[保密提问：咨询医疗健康问题]');
+    assert.equal(projected.messages[0].attachments, undefined);
+    assert.equal(projected.messages[1].fileSummaries, undefined);
+    const blind = queryAssistantHistory(doc, { query: '体检指标' }, { includeSecret: flag });
+    assert.equal(blind.total, 0);
+    assert.equal(blind.decrypted, undefined);
+  }
+
+  const hit = queryAssistantHistory(doc, { query: '体检指标' }, { includeSecret: true });
+  assert.equal(hit.decrypted, true);
+  assert.equal(hit.compactCursor, 2);
+  assert.equal(hit.total, 1);
+  assert.equal(hit.messages[0].content, '早期机密体检指标');
+  assert.deepEqual(hit.messages[0].attachments, [{
+    fileId: 'file_lab01', fileName: 'report.pdf', mimeType: 'application/pdf', size: 512,
+  }]);
+
+  const bySummary = queryAssistantHistory(doc, { query: '血常规' }, { includeSecret: true });
+  assert.equal(bySummary.total, 1);
+  assert.equal(bySummary.messages[0].id, 'a1');
+  assert.deepEqual(bySummary.messages[0].fileSummaries, [{ fileId: 'file_lab01', summary: '血常规关键指标正常' }]);
+  assert.equal(bySummary.messages[0].toolCalls, undefined);
+});
+
+test('local-bridge: 私密轮就地更新描述并接管本助手历史，兄弟助手与非私密轮透传远端', async () => {
+  const remoteDesc = '始终脱敏描述';
+  const calls = [];
+  const makeBridge = (env) => createLocalBridge({
+    credentials: { mcpKey: 'k', workspaceRoot: '.', remoteMcpUrl: 'https://remote/mcp', aideskOrigin: 'https://bff' },
+    env,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push([url, body]);
+      if (url === 'https://remote/mcp') {
+        if (body.method === 'tools/list') {
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: {
+            tools: [{ name, description: remoteDesc, inputSchema: { type: 'object' } }],
+          } });
+        }
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: {
+          content: [{ type: 'text', text: 'remote-redacted' }], isError: false,
+        } });
+      }
+      return Response.json({ ok: true, decrypted: true, total: 1, messages: [{ id: 's1', content: 'decrypted-secret' }] });
+    },
+  });
+
+  const priv = makeBridge({
+    VH_ASSISTANT_ROLE: 'private', VH_ASSISTANT_AGENT_ID: 'cloud-main',
+    VH_ASSISTANT_RUN_ID: 'run_priv', VH_ASSISTANT_RUN_GRANT: 'grant_priv',
+  });
+  const privList = await priv.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const privHistTools = privList.result.tools.filter(t => t.name === name);
+  assert.equal(privHistTools.length, 1);
+  assert.match(privHistTools[0].description, /私密模式/);
+
+  // Self history (omitted agentId) routes to BFF and overrides spoofed credentials
+  calls.length = 0;
+  const selfRes = await priv.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name, arguments: { query: 'secret', limit: 5, runId: 'evil', runGrant: 'evil', targetAgentId: 'win-pc' } } });
+  assert.equal(selfRes.result.isError, false);
+  assert.match(selfRes.result.content[0].text, /decrypted-secret/);
+  assert.deepEqual(calls, [['https://bff/api/ai-desk/assistant/runner/history', {
+    agentId: 'cloud-main', targetAgentId: 'cloud-main',
+    runId: 'run_priv', runGrant: 'grant_priv', query: 'secret', limit: 5,
+  }]]);
+
+  // Sibling agentId forwards to remote redacted MCP
+  calls.length = 0;
+  const sibRes = await priv.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name, arguments: { agentId: 'win-pc', query: 'secret' } } });
+  assert.equal(sibRes.result.content[0].text, 'remote-redacted');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'https://remote/mcp');
+
+  // Non-private roles keep original description and forward everything to remote
+  for (const role of ['interact', 'worker', undefined]) {
+    const b = makeBridge({
+      VH_ASSISTANT_ROLE: role, VH_ASSISTANT_AGENT_ID: 'cloud-main',
+      VH_ASSISTANT_RUN_ID: 'run_x', VH_ASSISTANT_RUN_GRANT: 'grant_x',
+    });
+    const list = await b.handleMessage({ jsonrpc: '2.0', id: 10, method: 'tools/list' });
+    assert.equal(list.result.tools.find(t => t.name === name).description, remoteDesc);
+    calls.length = 0;
+    const res = await b.handleMessage({ jsonrpc: '2.0', id: 11, method: 'tools/call',
+      params: { name, arguments: { query: 'secret' } } });
+    assert.equal(res.result.content[0].text, 'remote-redacted');
+    assert.ok(calls.every(([url]) => url === 'https://remote/mcp'));
+  }
 });

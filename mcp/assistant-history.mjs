@@ -72,7 +72,9 @@ function fileEntries(raw, normalize) {
 
 // Project the entire session before applying *any* query, cursor, count or page.
 // Mixed legacy turns hide derived file data on both sides, regardless of order.
-function projectHistory(doc) {
+// Only an explicit `includeSecret: true` option preserves secret content and file data.
+export function projectHistory(doc, { includeSecret = false } = {}) {
+  const reveal = includeSecret === true;
   const raw = Array.isArray(doc?.messages) ? doc.messages : [];
   const restricted = new Set(raw.filter(m => m?.secret).map(m => text(m.runId).trim()));
   const selectedRoute = text(doc?.selectedRoute).trim() || DEFAULT_ROUTE;
@@ -86,13 +88,13 @@ function projectHistory(doc) {
     const route = text(m.route).trim() || selectedRoute;
     const createdAt = typeof m.createdAt === 'string' ? m.createdAt : now;
     const base = { sequence: messages.length + 1, id, runId, role: m.role, createdAt, route };
-    if (m.secret) {
+    if (m.secret && !reveal) {
       messages.push({ ...base, secret: true, content: secretPlaceholder(m.role, m.redactedContent) });
       continue;
     }
-    const result = { ...base, content: text(m.content) };
+    const result = { ...base, ...(m.secret ? { secret: true } : {}), content: text(m.content) };
     if (m.role === 'assistant') result.routeLabel = text(m.routeLabel).trim() || ROUTE_LABELS.get(route) || route;
-    if (!restricted.has(runId)) {
+    if (reveal || !restricted.has(runId)) {
       const files = fileEntries(m.attachments, attachment);
       const summaries = m.role === 'assistant' ? fileEntries(m.fileSummaries, fileSummary) : [];
       if (files.length) result.attachments = files;
@@ -114,13 +116,10 @@ function boundary(messages, raw, before) {
   return m => before ? Date.parse(m.createdAt) < stamp : Date.parse(m.createdAt) > stamp;
 }
 
-export async function readAssistantHistory(vault, args = {}) {
+export function queryAssistantHistory(doc, args = {}, { includeSecret = false } = {}) {
   const agentId = normalizeAssistantAgentId(args.agentId);
-  let snap = await vault.read(`assistant_session_${agentId}.json`);
-  if (agentId === DEFAULT_AGENT && !snap.exists && !snap.version) {
-    snap = await vault.read('assistant_session.json');
-  }
-  const { messages, compactCursor } = projectHistory(snap.payload);
+  const reveal = includeSecret === true;
+  const { messages, compactCursor } = projectHistory(doc, { includeSecret: reveal });
   const before = boundary(messages, args.before, true);
   const after = boundary(messages, args.after, false);
   if (args.query !== undefined && typeof args.query !== 'string') throw new TypeError('query 必须为字符串。');
@@ -136,5 +135,21 @@ export async function readAssistantHistory(vault, args = {}) {
     hits.push(m);
   }
   const page = args.after && !args.before ? hits.slice(0, limit) : hits.slice(-limit);
-  return { agentId, compactCursor, total: hits.length, hasMore: hits.length > limit, messages: page };
+  return {
+    agentId,
+    compactCursor,
+    total: hits.length,
+    hasMore: hits.length > limit,
+    messages: page,
+    ...(reveal ? { decrypted: true } : {}),
+  };
+}
+
+export async function readAssistantHistory(vault, args = {}) {
+  const agentId = normalizeAssistantAgentId(args.agentId);
+  let snap = await vault.read(`assistant_session_${agentId}.json`);
+  if (agentId === DEFAULT_AGENT && !snap.exists && !snap.version) {
+    snap = await vault.read('assistant_session.json');
+  }
+  return queryAssistantHistory(snap.payload, args, { includeSecret: false });
 }

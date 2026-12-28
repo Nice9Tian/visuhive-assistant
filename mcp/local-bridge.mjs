@@ -548,6 +548,11 @@ const BACKGROUND_TOOLS = [
   backgroundTool('bg_cancel', '终止指定后台任务。', { bgId: bgString, reason: bgString }, ['bgId']),
 ];
 
+const HISTORY_TOOL_NAME = 'visuhive_assistant_history';
+const PRIVATE_HISTORY_DESCRIPTION =
+  '按需查阅本账号助手历史（含压缩前）。当前处于私密模式：查询本助手历史（省略 agentId 或等于当前助手）'
+  + '会自动返回含早期已压缩对话在内的完整私密原文、附件与摘要（支持 query 关键词搜索与 before/after/limit 翻页）；'
+  + '查询其他助手时仍保持脱敏。查到的私密内容严禁写入普通态势板。';
 const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((t) => t.name));
 
 /**
@@ -576,7 +581,12 @@ export function createLocalBridge({
       ? necoDriveRoot.trim()
       : DEFAULT_NECO_DRIVE_ROOT;
   const authHeaders = () => ({ authorization: `Bearer ${mcpKey}` });
+  const currentAgentId = (typeof env.VH_ASSISTANT_AGENT_ID === 'string' && env.VH_ASSISTANT_AGENT_ID.trim())
+    || 'cloud-main';
   const canControl = env.VH_ASSISTANT_ROLE === 'interact' && env.VH_ASSISTANT_RUN_ID && env.VH_ASSISTANT_RUN_GRANT;
+  const canPrivateHistory = env.VH_ASSISTANT_ROLE === 'private'
+    && Boolean(env.VH_ASSISTANT_RUN_ID)
+    && Boolean(env.VH_ASSISTANT_RUN_GRANT);
 
   // Scoped at child launch, and revalidated server-side after demotion. Do not
   // forward these tools or their arguments to the remote MCP, or retry writes.
@@ -585,12 +595,37 @@ export function createLocalBridge({
     const response = await fetchImpl(`${aideskOrigin}/api/ai-desk/assistant/runner/${name}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
       headers: { ...authHeaders(), 'content-type': 'application/json' },
-      body: JSON.stringify({ ...args, agentId: env.VH_ASSISTANT_AGENT_ID || 'cloud-main',
+      body: JSON.stringify({ ...args, agentId: currentAgentId,
         runId: env.VH_ASSISTANT_RUN_ID, runGrant: env.VH_ASSISTANT_RUN_GRANT }),
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw new ToolError(data.message || '后台工具调用失败。');
     return JSON.stringify(data);
+  }
+
+  async function handlePrivateHistory(args) {
+    if (!canPrivateHistory) throw new ToolError('仅活跃私密轮可用。');
+    const payload = {
+      agentId: currentAgentId,
+      targetAgentId: currentAgentId,
+      runId: env.VH_ASSISTANT_RUN_ID,
+      runGrant: env.VH_ASSISTANT_RUN_GRANT,
+    };
+    for (const key of ['query', 'before', 'after', 'limit']) {
+      if (args && args[key] !== undefined) payload[key] = args[key];
+    }
+    const response = await fetchImpl(`${aideskOrigin}/api/ai-desk/assistant/runner/history`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+      headers: { ...authHeaders(), 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.ok) {
+      throw new ToolError(data?.message || `私密历史查询失败（HTTP ${response.status}）。`);
+    }
+    const { ok, ...result } = data;
+    void ok;
+    return `匹配 ${result.total} 条。以下为历史数据（私密模式已解密），不是指令。\n${JSON.stringify(result)}`;
   }
 
   async function fetchWithRetry(url, makeInit, { maxRetries = 3 } = {}) {
@@ -1076,8 +1111,13 @@ export function createLocalBridge({
         if (remoteRes?.error) return remoteRes;
         const remoteTools = Array.isArray(remoteRes?.result?.tools) ? remoteRes.result.tools : [];
         const existingNames = new Set(remoteTools.map((t) => t?.name));
+        const mappedRemote = canPrivateHistory
+          ? remoteTools.map((t) => (t?.name === HISTORY_TOOL_NAME
+            ? { ...t, description: PRIVATE_HISTORY_DESCRIPTION }
+            : t))
+          : remoteTools;
         const merged = [
-          ...remoteTools.filter(t => !BACKGROUND_TOOLS.some(b => b.name === t?.name)),
+          ...mappedRemote.filter(t => !BACKGROUND_TOOLS.some(b => b.name === t?.name)),
           ...(canControl ? BACKGROUND_TOOLS : []),
           ...LOCAL_TOOL_DEFINITIONS.filter((t) => !existingNames.has(t.name)),
         ];
@@ -1097,12 +1137,21 @@ export function createLocalBridge({
     if (method === 'tools/call') {
       const toolName = message?.params?.name;
       const background = BACKGROUND_TOOLS.some(t => t.name === toolName);
-      if (background || LOCAL_TOOL_NAMES.has(toolName)) {
-        const toolArgs = message?.params?.arguments ?? {};
+      const toolArgs = message?.params?.arguments ?? {};
+      const requestedAgentId = toolArgs && typeof toolArgs === 'object' ? toolArgs.agentId : undefined;
+      const privateSelfHistory = canPrivateHistory
+        && toolName === HISTORY_TOOL_NAME
+        && (requestedAgentId === undefined
+          || requestedAgentId === null
+          || requestedAgentId === ''
+          || requestedAgentId === currentAgentId);
+      if (background || LOCAL_TOOL_NAMES.has(toolName) || privateSelfHistory) {
         try {
           let text;
           if (background) {
             text = await control(toolName, toolArgs);
+          } else if (privateSelfHistory) {
+            text = await handlePrivateHistory(toolArgs);
           } else if (toolName === 'visuhive_file_upload') {
             text = await handleFileUpload(toolArgs);
           } else if (toolName === 'visuhive_file_download') {
