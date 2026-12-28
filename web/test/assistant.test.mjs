@@ -1536,7 +1536,77 @@ test('板读取失败不发布虚假 running：普通回合、压缩及定时触
   failBoard();
   await api('runner/schedule/trigger', { scheduleId: schedule.id }, 422);
   await repair();
-  const retry = await api('runner/schedule/trigger', { scheduleId: schedule.id });
+    const retry = await api('runner/schedule/trigger', { scheduleId: schedule.id });
   assert.equal(retry.job.scheduleId, schedule.id);
   assert.equal(retry.schedule.runCount, 1);
+});
+
+test('toolCalls: 截断上限 <= 30、live overlay、保密模式(#24)严格剥离', async t => {
+  const { api, vault } = await agentFixture(t);
+  // 1. 普通回合：工具增量事件 -> live overlay -> complete 截断至 30 条
+  const turn = await api('messages', { content: '检查状态' }, 201);
+  const { job } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(job.runId, turn.runId);
+  await api('runner/event', {
+    runId: turn.runId,
+    type: 'tool',
+    detail: '调用工具：read_file',
+    toolCalls: [
+      { id: 'c1', name: 'read_file', summary: 'README.md' },
+      { id: 'c1', name: 'read_file', status: 'ok', durationMs: 42 },
+    ],
+  });
+  const liveState = await api('state');
+  const liveMsg = liveState.session.messages.find(m => m.runId === turn.runId && m.role === 'assistant');
+  assert.equal(liveMsg.toolCalls.length, 1);
+  assert.equal(liveMsg.toolCalls[0].status, 'ok');
+  assert.equal(liveMsg.toolCalls[0].durationMs, 42);
+  assert.equal(liveMsg.toolCalls[0].summary, 'README.md');
+
+  const manyTools = Array.from({ length: 35 }, (_, i) => ({
+    id: `t${i}`,
+    name: `tool_${i}`,
+    status: i === 2 ? 'error' : 'ok',
+    durationMs: i * 10,
+    summary: `sum_${i}_${'x'.repeat(400)}`,
+  }));
+  await api('runner/complete', {
+    runId: turn.runId,
+    status: 'done',
+    content: '已完成',
+    toolCalls: manyTools,
+  });
+  const doneState = await api('state');
+  const doneMsg = doneState.session.messages.find(m => m.runId === turn.runId && m.role === 'assistant');
+  assert.equal(doneMsg.toolCalls.length, 30);
+  assert.equal(doneMsg.toolCalls[0].summary.length, 300);
+  assert.equal(doneMsg.toolCalls[29].name, '…（已截断）');
+  assert.match(doneMsg.toolCalls[29].summary, /共省略 6 条后续工具调用/);
+
+  // 2. 保密回合(#24)：普通视图（state / messages）与 runner/poll 剥离 toolCalls，includeSecret=1 保留
+  const secretTurn = await api('messages', { content: '保密问题' }, 201);
+  await api('runner/poll', { timeoutMs: 0 });
+  await api('runner/complete', {
+    runId: secretTurn.runId,
+    status: 'done',
+    content: '保密答复',
+    toolCalls: [{ id: 'sec1', name: 'vault_search', status: 'ok', summary: '绝密关键词' }],
+  });
+  const stored = vault.readDecrypted(assistantSessionKey());
+  const storedSec = stored.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
+  storedSec.secret = true;
+  vault.seed(assistantSessionKey(), stored);
+
+  const normalView = await api('state');
+  const normalSec = normalView.session.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
+  assert.equal(normalSec.toolCalls, undefined);
+
+  const normalPage = await api('messages');
+  const normalPageSec = normalPage.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
+  assert.equal(normalPageSec.toolCalls, undefined);
+
+  const secretView = await api('state?includeSecret=1');
+  const revealedSec = secretView.session.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
+  assert.equal(revealedSec.toolCalls?.length, 1);
+  assert.equal(revealedSec.toolCalls[0].name, 'vault_search');
 });

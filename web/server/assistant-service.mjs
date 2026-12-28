@@ -36,6 +36,7 @@ import {
   isValidScheduleId,
   normalizeAssistantAttachment,
   normalizeAssistantFileSummaries,
+  normalizeAssistantToolCalls,
   normalizeAssistantScheduleDoc,
   parseCronExpression,
 } from '../../assistant/src/protocol/index.ts';
@@ -289,6 +290,7 @@ export function createAssistantService({
     if (eventName === 'complete' && payload.message?.secret) {
       payload = { ...payload, message: { ...payload.message } };
       delete payload.message.fileSummaries;
+      delete payload.message.toolCalls;
     }
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const client of [...bucket.sseClients]) {
@@ -753,13 +755,35 @@ export function createAssistantService({
     }
   }
 
+  function mergeLiveToolCalls(existing, incoming) {
+    const merged = Array.isArray(existing) ? existing.map((t) => ({ ...t })) : [];
+    const byId = new Map();
+    for (let i = 0; i < merged.length; i += 1) {
+      if (merged[i]?.id) byId.set(merged[i].id, i);
+    }
+    const items = normalizeAssistantToolCalls(incoming);
+    for (const item of items) {
+      if (item.id && byId.has(item.id)) {
+        const idx = byId.get(item.id);
+        merged[idx] = { ...merged[idx], ...item };
+      } else {
+        if (item.id) byId.set(item.id, merged.length);
+        merged.push(item);
+      }
+    }
+    return normalizeAssistantToolCalls(merged);
+  }
+
   // Never mutate the stored history when projecting for Runner or ordinary clients.
   function projectSession(session, includeSecret = false) {
     const cloned = structuredClone(session);
     if (!includeSecret) {
       const hidden = new Set(cloned.messages.filter(m => m.secret).map(m => m.runId));
       for (const msg of cloned.messages) {
-        if (hidden.has(msg.runId)) delete msg.fileSummaries;
+        if (hidden.has(msg.runId)) {
+          delete msg.fileSummaries;
+          delete msg.toolCalls;
+        }
       }
     }
     return cloned;
@@ -767,6 +791,9 @@ export function createAssistantService({
 
   function overlayLiveRunsOnSession(session, bucket, includeSecret) {
     const cloned = projectSession(session, includeSecret);
+    const hidden = !includeSecret
+      ? new Set(cloned.messages.filter(m => m.secret).map(m => m.runId))
+      : null;
     for (const msg of cloned.messages) {
       if (msg.role !== 'assistant') continue;
       const live = bucket.liveRuns.get(msg.runId);
@@ -784,6 +811,9 @@ export function createAssistantService({
         }
         if (live.routeLabel) {
           msg.routeLabel = live.routeLabel;
+        }
+        if (Array.isArray(live.toolCalls) && live.toolCalls.length > 0 && (!hidden || !hidden.has(msg.runId))) {
+          msg.toolCalls = live.toolCalls;
         }
       }
     }
@@ -840,6 +870,7 @@ export function createAssistantService({
           triggerSource: candidate.triggerSource || userMsg?.triggerSource || undefined,
           scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
           scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
+          secret: Boolean(userMsg?.secret || candidate.secret),
           userMessage: userMsg
             ? {
                 id: userMsg.id,
@@ -866,11 +897,13 @@ export function createAssistantService({
           routeLabel: claimedTurn.routeLabel,
           scheduleId: claimedTurn.scheduleId,
           scheduleTitle: claimedTurn.scheduleTitle,
+          secret: Boolean(claimedTurn.secret),
           forceNewSession,
           claimedAt: nowMs,
           lastEventAt: nowMs,
           streamedText: '',
           statusDetail: claimedTurn.statusDetail,
+          toolCalls: [],
           cancelRequested: false,
           cancelAt: null,
           cancelFallbackTimer: null,
@@ -1140,6 +1173,14 @@ export function createAssistantService({
             ? body.detail
             : (typeof body.text === 'string' ? body.text : '');
           live.statusDetail = detail;
+          if (type === 'tool') {
+            const incomingTools = Array.isArray(body.toolCalls)
+              ? body.toolCalls
+              : (isPlainObject(body.toolCall) ? [body.toolCall] : null);
+            if (incomingTools) {
+              live.toolCalls = mergeLiveToolCalls(live.toolCalls, incomingTools);
+            }
+          }
           broadcastSse(bucket, 'status', {
             runId,
             kind: live.kind,
@@ -1150,6 +1191,7 @@ export function createAssistantService({
             detail,
             route: live.route,
             routeLabel: live.routeLabel,
+            ...(!live.secret && Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
           });
         }
       }
@@ -1268,10 +1310,20 @@ export function createAssistantService({
               const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
               if (summaries.length) msg.fileSummaries = summaries;
             }
+            const rawToolCalls = Array.isArray(body.toolCalls)
+              ? body.toolCalls
+              : (Array.isArray(live?.toolCalls) && live.toolCalls.length > 0 ? live.toolCalls : null);
+            if (rawToolCalls) {
+              const normalizedTools = normalizeAssistantToolCalls(rawToolCalls);
+              if (normalizedTools.length) msg.toolCalls = normalizedTools;
+            }
             msg.completedAt = nowIso;
             updatedMessage = { ...msg };
             // Shared SSE and cloud metadata must never expose a secret turn.
-            if (secret) delete updatedMessage.fileSummaries;
+            if (secret) {
+              delete updatedMessage.fileSummaries;
+              delete updatedMessage.toolCalls;
+            }
           }
         }
 

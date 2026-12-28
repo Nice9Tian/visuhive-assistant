@@ -1012,5 +1012,80 @@ class AttachmentTieringAndCliAdapterTests(unittest.TestCase):
                 srv.server_close()
 
 
+class TestToolCallsDetailMode(unittest.TestCase):
+    def test_stream_parser_collects_tool_calls_across_all_clis(self):
+        from assistant_runner.adapters import StreamParser, normalize_tool_calls
+        from assistant_runner.context import build_compact_prompt
+
+        # OpenCode
+        p_oc = StreamParser("opencode")
+        p_oc.feed_line(json.dumps({
+            "type": "tool_use",
+            "part": {
+                "callID": "oc1",
+                "tool": "read",
+                "state": {"status": "completed", "title": "notes.md", "time": {"start": 100, "end": 250}},
+            },
+        }))
+        p_oc.feed_line(json.dumps({"type": "text", "part": {"text": "done"}}))
+        r_oc = p_oc.build_result(0, "")
+        self.assertEqual(r_oc.tool_calls, [{"name": "read", "id": "oc1", "status": "ok", "durationMs": 150, "summary": "notes.md"}])
+
+        # agy
+        p_agy = StreamParser("agy")
+        p_agy.feed_line(json.dumps({
+            "event": "step_update",
+            "step_update": {"step_id": "a1", "step_type": "tool_call", "tool_name": "grep", "state": "COMPLETED", "duration_ms": 88, "summary": "foo"},
+        }))
+        p_agy.feed_line(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}))
+        r_agy = p_agy.build_result(0, "")
+        self.assertEqual(r_agy.tool_calls, [{"name": "grep", "id": "a1", "status": "ok", "durationMs": 88, "summary": "foo"}])
+
+        # Claude
+        p_cl = StreamParser("claude")
+        p_cl.feed_line(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "cl1", "name": "Bash", "input": {"command": "ls -la"}}]},
+        }))
+        p_cl.feed_line(json.dumps({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "cl1", "is_error": True, "content": "boom"}]},
+        }))
+        p_cl.feed_line(json.dumps({"type": "result", "subtype": "success", "result": "ok"}))
+        r_cl = p_cl.build_result(0, "")
+        self.assertEqual(r_cl.tool_calls, [{"name": "Bash", "id": "cl1", "status": "error", "summary": "boom"}])
+
+        # Codex
+        p_cx = StreamParser("codex")
+        p_cx.feed_line(json.dumps({
+            "type": "item.completed",
+            "item": {"id": "cx1", "type": "command_execution", "command": "echo hi", "exit_code": 0, "duration_ms": 55},
+        }))
+        p_cx.feed_line(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))
+        r_cx = p_cx.build_result(0, "")
+        self.assertEqual(r_cx.tool_calls, [{"name": "command_execution", "id": "cx1", "status": "ok", "durationMs": 55, "summary": "echo hi"}])
+
+        # Truncation > 30
+        truncated = normalize_tool_calls([{"name": f"t{i}", "summary": "x" * 500} for i in range(34)])
+        self.assertEqual(len(truncated), 30)
+        self.assertEqual(len(truncated[0]["summary"]), 300)
+        self.assertEqual(truncated[-1]["name"], "…（已截断）")
+        self.assertIn("共省略 5 条", truncated[-1]["summary"])
+
+        # Context compact prompt must NEVER include toolCalls
+        prompt = build_compact_prompt(
+            turns_to_compact=[{
+                "role": "assistant",
+                "content": "最终答复",
+                "toolCalls": [{"name": "secret_tool_xyz", "summary": "LEAK_ME_NOT"}],
+            }],
+            existing_summary="",
+            board_text="",
+        )
+        self.assertIn("最终答复", prompt)
+        self.assertNotIn("secret_tool_xyz", prompt)
+        self.assertNotIn("LEAK_ME_NOT", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

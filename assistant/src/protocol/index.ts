@@ -43,10 +43,54 @@ export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
 export const MAX_ASSISTANT_BOARD_CHARS = 8_000;
 /** 单条聊天消息最多携带的附件数。 */
 export const MAX_ASSISTANT_ATTACHMENTS = 10;
+export const MAX_ASSISTANT_TOOL_CALLS = 30;
+export const MAX_ASSISTANT_TOOL_NAME_CHARS = 120;
+export const MAX_ASSISTANT_TOOL_ID_CHARS = 120;
+export const MAX_ASSISTANT_TOOL_SUMMARY_CHARS = 300;
 /** 聊天界面上传的文件统一归入的云盘文件夹组。 */
 export const ASSISTANT_CHAT_UPLOAD_GROUP = 'temp';
 /** 单个云盘文件上限（与 `mcp/blob-crypto.mjs` 的 `MAX_FILE_BYTES` 对齐）。 */
 export const MAX_ASSISTANT_ATTACHMENT_BYTES = 512 * 1024 * 1024;
+function cleanAssistantPlainText(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim().slice(0, maxChars)
+    .replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+}
+
+export function normalizeAssistantToolCalls(raw: unknown): AssistantToolCallSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AssistantToolCallSummary[] = [];
+  let overflowCount = 0;
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    const name = cleanAssistantPlainText(entry.name, MAX_ASSISTANT_TOOL_NAME_CHARS);
+    if (!name) continue;
+    if (result.length >= MAX_ASSISTANT_TOOL_CALLS) {
+      overflowCount += 1;
+      continue;
+    }
+    const tool: AssistantToolCallSummary = { name };
+    const id = cleanAssistantPlainText(entry.id, MAX_ASSISTANT_TOOL_ID_CHARS);
+    if (id) tool.id = id;
+    if (entry.status === 'ok' || entry.status === 'error') tool.status = entry.status;
+    if (typeof entry.durationMs === 'number' && Number.isFinite(entry.durationMs) && entry.durationMs >= 0) {
+      tool.durationMs = Math.round(entry.durationMs);
+    }
+    const summary = cleanAssistantPlainText(entry.summary, MAX_ASSISTANT_TOOL_SUMMARY_CHARS);
+    if (summary) tool.summary = summary;
+    result.push(tool);
+  }
+  if (overflowCount > 0) {
+    const omitted = overflowCount + 1;
+    result.splice(MAX_ASSISTANT_TOOL_CALLS - 1, 1, {
+      name: '…（已截断）',
+      status: 'ok',
+      summary: `共省略 ${omitted} 条后续工具调用`,
+    });
+  }
+  return result;
+}
+
 export function normalizeAssistantFileSummaries(raw: unknown, allowed?: ReadonlySet<string>): AssistantFileSummary[] {
   if (!Array.isArray(raw)) return [];
   const result: AssistantFileSummary[] = [];
@@ -835,19 +879,8 @@ export function normalizeAssistantMessage(
   if (m.role === 'assistant') {
     const summaries = normalizeAssistantFileSummaries(m.fileSummaries);
     if (summaries.length) msg.fileSummaries = summaries;
-  }
-  if (Array.isArray(m.toolCalls)) {
-    msg.toolCalls = [];
-    for (const t of m.toolCalls) {
-      if (!isPlainObject(t) || typeof t.name !== 'string' || !t.name.trim()) continue;
-      const tool: AssistantToolCallSummary = { name: t.name };
-      if (typeof t.id === 'string') tool.id = t.id;
-      if (t.status === 'ok' || t.status === 'error') tool.status = t.status;
-      if (typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs >= 0) tool.durationMs = t.durationMs;
-      if (typeof t.summary === 'string') tool.summary = t.summary.slice(0, 300);
-      msg.toolCalls.push(tool);
-      if (msg.toolCalls.length === 30) break;
-    }
+    const toolCalls = normalizeAssistantToolCalls(m.toolCalls);
+    if (toolCalls.length) msg.toolCalls = toolCalls;
   }
   return msg;
 }

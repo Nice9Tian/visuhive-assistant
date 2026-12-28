@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .adapters import CliBinaries, QuotaChecker, run_cli_turn
+from .adapters import CliBinaries, QuotaChecker, normalize_tool_calls, run_cli_turn
 from .context import (
     IMAGE_ATTACHMENT_MIMES,
     board_changes_block,
@@ -495,6 +495,7 @@ class BeatsDaemon:
 
         pending_deltas: list[str] = []
         pending_status: list[str] = []
+        pending_tools: list[dict] = []
         flush_done = asyncio.Event()
 
         staged_attachments: list[dict] = []
@@ -555,6 +556,10 @@ class BeatsDaemon:
         def on_status(st_text: str) -> None:
             pending_status.append(st_text)
 
+        def on_tool(tool_call: dict) -> None:
+            if isinstance(tool_call, dict):
+                pending_tools.append(tool_call)
+
         async def _flusher() -> None:
             try:
                 # Notify initial running status
@@ -581,6 +586,25 @@ class BeatsDaemon:
                 await _flush_once()
 
         async def _flush_once() -> None:
+            if pending_tools:
+                batch_tools = normalize_tool_calls(pending_tools)
+                pending_tools.clear()
+                if batch_tools:
+                    try:
+                        r = await self.bff.post(
+                            "event",
+                            {
+                                "agentId": job.get("agentId"), "runId": run_id,
+                                "type": "tool",
+                                "detail": f"调用工具：{batch_tools[-1]['name']}",
+                                "toolCalls": batch_tools,
+                            },
+                            timeout=10.0,
+                        )
+                        if r.get("cancelRequested"):
+                            cancel.set()
+                    except Exception:
+                        pass
             if pending_status:
                 st_text = pending_status[-1]
                 pending_status.clear()
@@ -614,6 +638,7 @@ class BeatsDaemon:
             return await run_cli_turn(
                 route=effective_route, prompt=current.prompt, resume_session_id=current.resume_session_id,
                 workdir=self.workdir, bins=self.bins, on_delta=on_delta, on_status=on_status,
+                on_tool=on_tool,
                 should_cancel=lambda: cancel.is_set() or self._stop,
                 timeout_sec=self.turn_timeout_sec, attached_files=staged_attachments,
             )
@@ -659,6 +684,7 @@ class BeatsDaemon:
                 "lastSeenMessageId": assistant_msg_id or str(user_msg.get("id") or ""),
             }
 
+        tool_calls = normalize_tool_calls(res.tool_calls)
         await self.bff.post(
             "complete",
             {
@@ -666,6 +692,7 @@ class BeatsDaemon:
                 "status": res.status,
                 "content": clean_content,
                 **({"fileSummaries": summaries} if summaries and res.status == "done" else {}),
+                **({"toolCalls": tool_calls} if tool_calls else {}),
                 "error": res.error,
                 "routeUsed": effective_route.id,
                 "routeLabel": effective_route.label,
