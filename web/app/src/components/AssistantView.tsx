@@ -618,6 +618,8 @@ export function AssistantView({
   const revealRef = useRef(false);
   const loaded = useRef(0);
   loaded.current = messages.length;
+  const messageIdsRef = useRef<Set<string>>(new Set());
+  messageIdsRef.current = new Set(messages.map((m) => m.id));
   const viewEpoch = useRef(0);
   const switchView = useCallback((reveal: boolean) => {
     if (reveal === revealRef.current) return;
@@ -666,6 +668,15 @@ export function AssistantView({
     onFilesChanged();
     const byId = new Map(incoming.map(m => [m.id, m]));
     setMessageState(prev => ({ ...prev, messages: prev.messages.map(m => byId.get(m.id) ?? m) }));
+    setRecentBackgrounds([]);
+    setCompactSnapshotMsgId(null);
+    setActiveBackgrounds((prev) => {
+      const next = prev.filter((b) => b.kind !== 'compact');
+      prevActiveBgCountRef.current = next.length;
+      return next;
+    });
+    setCompacting(false);
+    setCompactStatusText(null);
   }, [onFilesChanged]);
 
   const changeSecret = async (msg: AssistantMessage, single = false, regenerate = false) => {
@@ -1166,11 +1177,12 @@ export function AssistantView({
       }
       if (data.message && typeof data.message === 'object') {
         const finalMsg = data.message as AssistantMessage;
+        const isNew = !messageIdsRef.current.has(finalMsg.id);
+        messageIdsRef.current.add(finalMsg.id);
+        if (isNew && !autoScrollRef.current) {
+          setHasUnreadBelow(true);
+        }
         setMessageState((prev) => {
-          const isNew = !prev.messages.some((m) => m.id === finalMsg.id);
-          if (isNew && !autoScrollRef.current) {
-            setHasUnreadBelow(true);
-          }
           const nextMessages = upsertMessages(prev.messages, [finalMsg]);
           const added = Math.max(0, nextMessages.length - prev.messages.length);
           return {
@@ -1226,15 +1238,6 @@ export function AssistantView({
       const data = parseJson(evt.data);
       if (!data || !Array.isArray(data.messages)) return;
       replacePrivate(data.messages as AssistantMessage[]);
-      setRecentBackgrounds([]);
-      setCompactSnapshotMsgId(null);
-      setActiveBackgrounds((prev) => {
-        const next = prev.filter((b) => b.kind !== 'compact');
-        prevActiveBgCountRef.current = next.length;
-        return next;
-      });
-      setCompacting(false);
-      setCompactStatusText(null);
       setCompactSummary(String(data.compactSummary || ''));
       setCompactCursor(Number(data.compactCursor) || 0);
     });

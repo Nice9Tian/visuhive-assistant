@@ -4820,7 +4820,7 @@ button {
   padding: 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  background: var(--bg-surface-subtle);
 }
 
 .bg-card--recent {

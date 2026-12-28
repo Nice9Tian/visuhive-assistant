@@ -145,10 +145,11 @@ function ActiveBgCard({
             maxLength={4000}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmit();
-              }
+              if (e.key !== 'Enter' || e.shiftKey) return;
+              const nativeEvt = e.nativeEvent as KeyboardEvent;
+              if (nativeEvt.isComposing || nativeEvt.keyCode === 229) return;
+              e.preventDefault();
+              void handleSubmit();
             }}
           />
           <div className="bg-card__control-row">
