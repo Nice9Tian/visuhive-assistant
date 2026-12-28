@@ -46,6 +46,14 @@ npm --prefix web test              # 运行 BFF 单测 + Playwright 390×844 E2E
 
 测试脚本默认自动探测 `CHROME_BIN` / `WINAUTO_TEST_CHROME` / `/usr/bin/google-chrome`，无需额外下载浏览器二进制。
 
+## Assistant 分片与 ShareBoard
+
+`/api/ai-desk/assistant/*` 的查询串或 JSON 可选 `agentId`（缺省 `cloud-main`，两处同时指定须一致）。浏览器写入沿用 Cookie + CSRF，Runner 沿用 MCP Bearer。首次访问默认助手自动复制旧会话和态势板，保留两个旧键作为只读备份。默认日程仍使用 `assistant_schedules.json`，其他助手使用 `assistant_schedules_<agentId>.json`。
+
+- `GET /api/ai-desk/assistant/board` 返回 `board`（`text`、旧别名 `content`、Vault `version`、修改信息）。`PUT` 接受 `{ text, summary?, ifVersion? }`，也接受 `content`。新编辑最多 4000 字符；迁移和恢复不截断旧板。版本冲突返回 409。
+- `GET /api/ai-desk/assistant/board/history` 返回 `{ ok, version, ledger }`，`ledger` 是 `hist_assistant_shareboard_<agentId>` 的 `vh-hist-v1` 账本。`POST /api/ai-desk/assistant/board/restore` 传 `{ version, ifVersion?, summary? }`，将历史正文作为新版本写回。
+- Runner 在回复末尾独立输出 `<board_update summary="简短原因">完整正文</board_update>`（可省略属性）。`poll` 下发的 `boardExternalChanges` 在热续聊时也注入当前输入之前。只有成功完结才确认已下发版本；若生成期间又有外部修改，则保留外部版本，`complete` 返回 `boardSkipped: "board-conflict"`，下轮再次通知。
+
 ## 安全模型与许可说明
 
 - **加密与上游依赖**：AI Desk BFF 通过认证会话从 VisuHive Account 获取服务端托管的 `dataKey` 在内存中加解密，并以 AES-256-GCM 密文存取于 VisuHive Vault（**服务端托管密钥的落盘加密 / Server-Managed Encryption at Rest**，非客户端零知识方案）。自托管时需配置兼容的 `VISUHIVE_ACCOUNT_URL`、`VISUHIVE_VAULT_URL`、`AIDESK_PUBLIC_ORIGIN` 与 `AIDESK_ALLOWED_ORIGINS`。

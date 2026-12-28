@@ -748,7 +748,7 @@ export async function startAiDeskWorld({
       }
       const { baseVersion, data } = await readJson(req);
       if (vault.beforePut) vault.beforePut(key, baseVersion);
-      const latestCur = vaultItems.get(key);
+      const latestCur = acctItems.get(key);
       const currentVersion = latestCur?.version ?? 0;
       if (currentVersion !== baseVersion) {
         return reply(res, 409, {

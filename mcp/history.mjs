@@ -44,12 +44,26 @@ export function normalizeHistoryPayload(kind, payload) {
   return { cols, rows };
 }
 
+// Mirrored in vh_history.py. Never stringify or truncate an invalid identity.
+const validAgentId = (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{1,47}$/.test(v);
+
+function sourceFields(ref) {
+  if (!validAgentId(ref?.agentId)) return {};
+  const sourceRef = { agentId: ref.agentId };
+  for (const key of ['runId', 'messageId']) {
+    const value = ref[key];
+    if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value)) sourceRef[key] = value;
+  }
+  return { sourceRef };
+}
+
 export function normalizeWriter(writer) {
   if (!writer || typeof writer !== 'object' || Array.isArray(writer)) return null;
   const out = {};
   if (typeof writer.kind === 'string' && writer.kind.trim()) out.kind = writer.kind.trim();
   if (typeof writer.loginId === 'string' && writer.loginId.trim()) out.loginId = writer.loginId.trim();
   if (typeof writer.name === 'string' && writer.name.trim()) out.name = writer.name.trim();
+  if (validAgentId(writer.agentId)) out.agentId = writer.agentId;
   return Object.keys(out).length ? out : null;
 }
 
@@ -377,6 +391,7 @@ export function normalizeLedger(raw, itemId, kind) {
       version,
       updatedAt: c.updatedAt ?? null,
       writer: normalizeWriter(c.writer),
+      ...sourceFields(c.sourceRef),
       summary: sanitizeSummary(c.summary),
       mode,
     };
@@ -490,6 +505,7 @@ export function pruneLedger(
         version: older[0].version,
         updatedAt: older[0].updatedAt ?? null,
         writer: older[0].writer ?? null,
+        ...sourceFields(older[0].sourceRef),
         summary: older[0].summary || '',
         mode: 'checkpoint',
         snapshot: firstReconstructed.payload,
@@ -517,6 +533,7 @@ export function pruneLedger(
             version: c.version,
             updatedAt: c.updatedAt ?? null,
             writer: c.writer ?? null,
+            ...sourceFields(c.sourceRef),
             summary: c.summary || '',
             mode: 'checkpoint',
             snapshot: rec.payload,
@@ -563,6 +580,7 @@ export function pruneLedger(
             version: c.version,
             updatedAt: c.updatedAt ?? null,
             writer: c.writer ?? null,
+            ...sourceFields(c.sourceRef),
             summary: c.summary || '',
             mode: 'checkpoint',
             snapshot: rec.payload,
@@ -598,6 +616,7 @@ function ensureChainIntegrity(ledger) {
           version: c.version,
           updatedAt: c.updatedAt ?? null,
           writer: c.writer ?? null,
+          ...sourceFields(c.sourceRef),
           summary: c.summary || '',
           mode: 'checkpoint',
           snapshot: rec.payload,
@@ -620,6 +639,7 @@ export function appendCommitToLedger(
     version,
     updatedAt = Date.now(),
     writer = null,
+    sourceRef = null,
     summary = '',
     payload,
     forceCheckpoint = false,
@@ -675,6 +695,7 @@ export function appendCommitToLedger(
         version: ver,
         updatedAt: updatedAt ?? null,
         writer: cleanWriter,
+        ...sourceFields(sourceRef),
         summary: cleanSummary,
         mode: 'delta',
         baseVersion: checkpoint.version,
@@ -688,6 +709,7 @@ export function appendCommitToLedger(
       version: ver,
       updatedAt: updatedAt ?? null,
       writer: cleanWriter,
+      ...sourceFields(sourceRef),
       summary: cleanSummary,
       mode: 'checkpoint',
       snapshot: cleanPayload,
@@ -710,6 +732,7 @@ export function appendCommitToLedger(
           version: c.version,
           updatedAt: c.updatedAt,
           writer: c.writer,
+          ...sourceFields(c.sourceRef),
           summary: c.summary,
           mode: 'checkpoint',
           snapshot: targetPayload,
@@ -739,6 +762,7 @@ export function mergeLedgers(baseLedger, incomingLedger) {
           version: c.version,
           updatedAt: c.updatedAt ?? null,
           writer: c.writer ?? null,
+          ...sourceFields(c.sourceRef),
           summary: c.summary || '',
           payload: rec.payload,
         });
@@ -747,6 +771,7 @@ export function mergeLedgers(baseLedger, incomingLedger) {
           version: c.version,
           updatedAt: c.updatedAt ?? prev.updatedAt,
           writer: c.writer || prev.writer,
+          ...sourceFields(c.sourceRef ?? prev.sourceRef),
           summary: (c.summary && c.summary !== LEGACY_BACKFILL_SUMMARY) ? c.summary : (prev.summary || c.summary),
           payload: rec.payload,
         });
@@ -1328,6 +1353,7 @@ export async function listMergedHistory(store, itemId, kind) {
       version: c.version,
       updatedAt: c.updatedAt ?? null,
       writer: normalizeWriter(c.writer),
+      ...sourceFields(c.sourceRef),
       summary: c.summary || LEGACY_BACKFILL_SUMMARY,
       deleted: false,
       mode: c.mode,
@@ -1372,6 +1398,7 @@ export async function resolveVersionPayload(store, itemId, kind, targetVersion, 
       version: ver,
       updatedAt: fromLedger.commit.updatedAt ?? null,
       writer: normalizeWriter(fromLedger.commit.writer),
+      ...sourceFields(fromLedger.commit.sourceRef),
       summary: fromLedger.commit.summary || LEGACY_BACKFILL_SUMMARY,
       deleted: false,
       payload: fromLedger.payload,
@@ -1496,6 +1523,7 @@ export async function recordHistoryWrite(
     prevPayload = null,
     updatedAt = Date.now(),
     writer = null,
+    sourceRef = null,
     summary = '',
     fallbackAction = '',
     maxRetries = 4,
@@ -1530,6 +1558,7 @@ export async function recordHistoryWrite(
       version: ver,
       updatedAt,
       writer,
+      sourceRef,
       summary: finalSummary,
       payload: cleanPayload,
     });

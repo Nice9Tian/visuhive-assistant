@@ -14,7 +14,7 @@ import {
   DEFAULT_ASSISTANT_ROUTE,
   MAX_ASSISTANT_ATTACHMENTS,
   DEFAULT_ASSISTANT_ROUTES,
-  MAX_ASSISTANT_BOARD_CHARS,
+  MAX_ASSISTANT_SHAREBOARD_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
   getAssistantRouteLabel,
 } from '@visuhive/assistant';
@@ -449,6 +449,7 @@ export function AssistantView({
   const [routeSaving, setRouteSaving] = useState(false);
 
   const [boardOpen, setBoardOpen] = useState(false);
+  const [boardBaseVersion, setBoardBaseVersion] = useState(0);
   const [boardDraft, setBoardDraft] = useState('');
   const [boardSaving, setBoardSaving] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -1126,21 +1127,22 @@ export function AssistantView({
   }, [clearing, csrfToken, onFlashStatus]);
 
   const handleOpenBoard = useCallback(() => {
+    setBoardBaseVersion(board.version);
     setBoardDraft(board.content);
     setBoardError(null);
     setBoardOpen(true);
-  }, [board.content]);
+  }, [board.content, board.version]);
 
   const handleSaveBoard = useCallback(async () => {
     if (boardSaving) return;
-    if (boardDraft.length > MAX_ASSISTANT_BOARD_CHARS) {
-      setBoardError(`态势板内容不能超过 ${MAX_ASSISTANT_BOARD_CHARS} 字符。`);
+    if (boardDraft.length > MAX_ASSISTANT_SHAREBOARD_CHARS) {
+      setBoardError(`态势板内容不能超过 ${MAX_ASSISTANT_SHAREBOARD_CHARS} 字符。`);
       return;
     }
     setBoardSaving(true);
     setBoardError(null);
     try {
-      const res = await saveAssistantBoard({ content: boardDraft, csrfToken });
+      const res = await saveAssistantBoard({ content: boardDraft, ifVersion: boardBaseVersion, csrfToken });
       setBoard(res.board);
       setBoardOpen(false);
       onFlashStatus('态势板已保存');
@@ -1150,7 +1152,7 @@ export function AssistantView({
     } finally {
       setBoardSaving(false);
     }
-  }, [boardDraft, boardSaving, csrfToken, onFlashStatus]);
+  }, [boardBaseVersion, boardDraft, boardSaving, csrfToken, onFlashStatus]);
 
   const handleInputKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -1694,7 +1696,7 @@ export function AssistantView({
                 全局态势板 (Board)
               </h2>
               <span className="assistant-char-count">
-                {boardDraft.length} / {MAX_ASSISTANT_BOARD_CHARS}
+                {boardDraft.length} / {MAX_ASSISTANT_SHAREBOARD_CHARS}
               </span>
             </div>
             <p className="modal-card__desc">
@@ -1708,7 +1710,7 @@ export function AssistantView({
                 id="assistant-board-input"
                 className="modal-textarea assistant-board-textarea"
                 rows={8}
-                maxLength={MAX_ASSISTANT_BOARD_CHARS}
+                maxLength={MAX_ASSISTANT_SHAREBOARD_CHARS}
                 placeholder="例如：当前重点项目、待办事项、偏好与约束…"
                 value={boardDraft}
                 onChange={(e) => setBoardDraft(e.target.value)}

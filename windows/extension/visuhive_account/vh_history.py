@@ -70,6 +70,21 @@ def detect_trackable_kind(key: str, payload) -> str | None:
     return None
 
 
+def _valid_agent_id(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,47}", value))
+
+
+def _source_fields(ref) -> dict:
+    if not isinstance(ref, dict) or not _valid_agent_id(ref.get("agentId")):
+        return {}
+    source = {"agentId": ref["agentId"]}
+    for key in ("runId", "messageId"):
+        value = ref.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+            source[key] = value
+    return {"sourceRef": source}
+
+
 def _normalize_writer(writer) -> dict | None:
     if not isinstance(writer, dict):
         return None
@@ -78,6 +93,8 @@ def _normalize_writer(writer) -> dict | None:
         val = writer.get(field)
         if isinstance(val, str) and val.strip():
             out[field] = val.strip()
+    if _valid_agent_id(writer.get("agentId")):
+        out["agentId"] = writer["agentId"]
     return out or None
 
 
@@ -239,6 +256,7 @@ def normalize_ledger(raw, item_id: str, kind: str | None = None) -> dict:
             "version": ver,
             "updatedAt": c.get("updatedAt"),
             "writer": _normalize_writer(c.get("writer")),
+            **_source_fields(c.get("sourceRef")),
             "summary": sanitize_summary(c.get("summary")),
             "mode": mode,
         }
@@ -321,6 +339,7 @@ def _ensure_chain_integrity(ledger: dict) -> dict:
                     "version": c["version"],
                     "updatedAt": c.get("updatedAt"),
                     "writer": c.get("writer"),
+                    **_source_fields(c.get("sourceRef")),
                     "summary": c.get("summary", ""),
                     "mode": "checkpoint",
                     "snapshot": payload,
@@ -361,6 +380,7 @@ def prune_ledger(ledger: dict, *, recent_window: int = RECENT_FULL_WINDOW, max_t
                     "version": c["version"],
                     "updatedAt": c.get("updatedAt"),
                     "writer": c.get("writer"),
+                    **_source_fields(c.get("sourceRef")),
                     "summary": c.get("summary", ""),
                     "mode": "checkpoint",
                     "snapshot": payload,
@@ -403,6 +423,7 @@ def prune_ledger(ledger: dict, *, recent_window: int = RECENT_FULL_WINDOW, max_t
                         "version": c["version"],
                         "updatedAt": c.get("updatedAt"),
                         "writer": c.get("writer"),
+                        **_source_fields(c.get("sourceRef")),
                         "summary": c.get("summary", ""),
                         "mode": "checkpoint",
                         "snapshot": payload,
@@ -427,6 +448,7 @@ def append_commit_to_ledger(
     payload: dict,
     updated_at=None,
     writer=None,
+    source_ref=None,
     summary: str = "",
     force_checkpoint: bool = False,
     checkpoint_interval: int = CHECKPOINT_INTERVAL,
@@ -468,6 +490,7 @@ def append_commit_to_ledger(
                 "version": ver,
                 "updatedAt": updated_at,
                 "writer": clean_writer,
+                **_source_fields(source_ref),
                 "summary": clean_summary,
                 "mode": "delta",
                 "baseVersion": checkpoint["version"],
@@ -479,6 +502,7 @@ def append_commit_to_ledger(
             "version": ver,
             "updatedAt": updated_at,
             "writer": clean_writer,
+            **_source_fields(source_ref),
             "summary": clean_summary,
             "mode": "checkpoint",
             "snapshot": clean_payload,
@@ -502,6 +526,7 @@ def append_commit_to_ledger(
                     "version": c["version"],
                     "updatedAt": c.get("updatedAt"),
                     "writer": c.get("writer"),
+                    **_source_fields(c.get("sourceRef")),
                     "summary": c.get("summary", ""),
                     "mode": "checkpoint",
                     "snapshot": target_payload,
@@ -529,6 +554,7 @@ def merge_ledgers(base_ledger: dict, incoming_ledger: dict) -> dict:
                     "version": c["version"],
                     "updatedAt": c.get("updatedAt"),
                     "writer": c.get("writer"),
+                    **_source_fields(c.get("sourceRef")),
                     "summary": c.get("summary", ""),
                     "payload": payload,
                 }
@@ -540,6 +566,7 @@ def merge_ledgers(base_ledger: dict, incoming_ledger: dict) -> dict:
                     "version": c["version"],
                     "updatedAt": c.get("updatedAt") if c.get("updatedAt") is not None else prev.get("updatedAt"),
                     "writer": c.get("writer") or prev.get("writer"),
+                    **_source_fields(c.get("sourceRef") or prev.get("sourceRef")),
                     "summary": chosen_sum,
                     "payload": payload,
                 }
@@ -552,6 +579,7 @@ def merge_ledgers(base_ledger: dict, incoming_ledger: dict) -> dict:
             version=entry["version"],
             updated_at=entry["updatedAt"],
             writer=entry["writer"],
+            source_ref=entry.get("sourceRef"),
             summary=entry["summary"],
             payload=entry["payload"],
         )
@@ -748,6 +776,7 @@ def record_write(
     prev_payload=None,
     updated_at=None,
     writer=None,
+    source_ref=None,
     summary: str = "",
     max_retries: int = 4,
 ) -> bool:
@@ -792,6 +821,7 @@ def record_write(
             version=ver,
             updated_at=now_ms,
             writer=writer,
+            source_ref=source_ref,
             summary=final_summary,
             payload=clean_payload,
         )
@@ -864,6 +894,7 @@ def _meta(entry: dict, my_login_id) -> dict:
         "deleted": bool(entry.get("deleted")),
         "size": entry.get("size"),
         "writer": writer,
+        **_source_fields(entry.get("sourceRef")),
         "who": writer_label(writer, my_login_id),
     }
     summary = sanitize_summary(entry.get("summary"))
@@ -909,6 +940,7 @@ def listing(remote, key, my_login_id=None) -> dict:
                     "deleted": False,
                     "size": None,
                     "writer": c.get("writer"),
+                    **_source_fields(c.get("sourceRef")),
                     "summary": c.get("summary") or LEGACY_BACKFILL_SUMMARY,
                 },
                 my_login_id,
@@ -969,6 +1001,7 @@ def _fetch(remote, key, version):
                         "updatedAt": commit.get("updatedAt"),
                         "deleted": False,
                         "writer": commit.get("writer"),
+                        **_source_fields(commit.get("sourceRef")),
                         "summary": commit.get("summary") or LEGACY_BACKFILL_SUMMARY,
                     }
                     return item, payload

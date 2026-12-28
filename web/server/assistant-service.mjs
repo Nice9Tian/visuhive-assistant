@@ -1,5 +1,5 @@
 // AI Desk Assistant 服务端模块（零外部运行时依赖，严格按 accountId 多租户隔离）。
-// 负责 Vault 零明文加解密持久化（assistant_session.json / assistant_board.json）、
+// 负责 Vault 零明文加解密持久化（会话与 ShareBoard）、
 // Runner 长轮询/流式增量/取消/完结桥接，以及浏览器同域 SSE 实时推送。
 import { randomBytes } from 'node:crypto';
 import {
@@ -10,7 +10,7 @@ import {
   DEFAULT_ASSISTANT_ROUTES,
   DEFAULT_SCHEDULE_TZ,
   MAX_ASSISTANT_ATTACHMENTS,
-  MAX_ASSISTANT_BOARD_CHARS,
+  MAX_ASSISTANT_SHAREBOARD_CHARS,
   MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
   MAX_ASSISTANT_SCHEDULES,
@@ -19,7 +19,13 @@ import {
   MAX_SCHEDULE_PROMPT_CHARS,
   MAX_SCHEDULE_TITLE_CHARS,
   computeNextScheduleRunAt,
-  createEmptyAssistantBoard,
+  ASSISTANT_AGENTS_KEY,
+  DEFAULT_ASSISTANT_AGENT_ID,
+  assistantSessionKey,
+  assistantShareboardKey,
+  normalizeAssistantAgentId,
+  normalizeAssistantSessionDoc,
+  normalizeTrackedBoardDoc,
   createEmptyAssistantSchedules,
   createEmptyAssistantSession,
   getAssistantRouteLabel,
@@ -29,10 +35,12 @@ import {
   isValidIanaTimeZone,
   isValidScheduleId,
   normalizeAssistantAttachment,
-  normalizeAssistantAttachments,
   normalizeAssistantScheduleDoc,
   parseCronExpression,
 } from '../../assistant/src/protocol/index.ts';
+import {
+  appendCommitToLedger, computeDocDiff, generateChangeSummary, historyKey, normalizeLedger, recordHistoryWrite, reconstructVersion,
+} from '../../mcp/history.mjs';
 import { VaultConflictError, VaultUnreadableError } from './vault-client.mjs';
 
 const RUNNER_ONLINE_WINDOW_MS = 45_000;
@@ -129,98 +137,6 @@ function sanitizeRunnerRoutes(rawRoutes) {
   return out.length > 0 ? out : null;
 }
 
-function normalizeSessionDoc(raw, nowIso) {
-  const base = createEmptyAssistantSession(nowIso);
-  if (!isPlainObject(raw)) return base;
-
-  const selectedRoute = typeof raw.selectedRoute === 'string' && raw.selectedRoute.trim()
-    ? raw.selectedRoute.trim()
-    : DEFAULT_ASSISTANT_ROUTE;
-  const compactSummary = typeof raw.compactSummary === 'string' ? raw.compactSummary : '';
-  const compactCursor = Number.isFinite(Number(raw.compactCursor)) && Number(raw.compactCursor) >= 0
-    ? Math.floor(Number(raw.compactCursor))
-    : 0;
-
-  const cliSessions = {};
-  if (isPlainObject(raw.cliSessions)) {
-    for (const [k, v] of Object.entries(raw.cliSessions)) {
-      if (typeof k === 'string' && k.trim() && isPlainObject(v)) {
-        cliSessions[k] = { ...v };
-      }
-    }
-  }
-
-  const rawMsgs = Array.isArray(raw.messages) ? raw.messages : [];
-  const messages = [];
-  for (const m of rawMsgs) {
-    if (!isPlainObject(m)) continue;
-    if (m.role !== 'user' && m.role !== 'assistant') continue;
-    const id = typeof m.id === 'string' && m.id.trim() ? m.id.trim() : '';
-    const runId = typeof m.runId === 'string' && m.runId.trim() ? m.runId.trim() : '';
-    if (!id || !runId) continue;
-    const attachments = normalizeAssistantAttachments(m.attachments);
-    const attachmentsField = attachments.length > 0 ? { attachments } : {};
-    if (m.role === 'user') {
-      messages.push({
-        id,
-        runId,
-        role: 'user',
-        content: typeof m.content === 'string' ? m.content : '',
-        route: typeof m.route === 'string' && m.route.trim() ? m.route.trim() : selectedRoute,
-        createdAt: typeof m.createdAt === 'string' ? m.createdAt : nowIso,
-        ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
-        ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
-        ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
-        ...attachmentsField,
-      });
-    } else {
-      const route = typeof m.route === 'string' && m.route.trim() ? m.route.trim() : selectedRoute;
-      const status = typeof m.status === 'string' ? m.status : 'done';
-      messages.push({
-        id,
-        runId,
-        role: 'assistant',
-        content: typeof m.content === 'string' ? m.content : '',
-        route,
-        routeLabel: typeof m.routeLabel === 'string' && m.routeLabel.trim()
-          ? m.routeLabel.trim()
-          : getAssistantRouteLabel(route),
-        status,
-        statusDetail: typeof m.statusDetail === 'string' ? m.statusDetail : '',
-        error: m.error == null ? null : String(m.error),
-        usage: isPlainObject(m.usage) ? m.usage : null,
-        createdAt: typeof m.createdAt === 'string' ? m.createdAt : nowIso,
-        completedAt: typeof m.completedAt === 'string' ? m.completedAt : null,
-        ...(typeof m.claimedAt === 'string' ? { claimedAt: m.claimedAt } : {}),
-        ...(m.triggerSource === 'schedule' || m.triggerSource === 'user' ? { triggerSource: m.triggerSource } : {}),
-        ...(typeof m.scheduleId === 'string' && m.scheduleId.trim() ? { scheduleId: m.scheduleId.trim() } : {}),
-        ...(typeof m.scheduleTitle === 'string' && m.scheduleTitle.trim() ? { scheduleTitle: m.scheduleTitle.trim() } : {}),
-        ...attachmentsField,
-      });
-    }
-  }
-
-  return {
-    version: 1,
-    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : nowIso,
-    selectedRoute,
-    compactSummary,
-    compactCursor,
-    cliSessions,
-    messages,
-  };
-}
-
-function normalizeBoardDoc(raw, nowIso) {
-  const base = createEmptyAssistantBoard(nowIso);
-  if (!isPlainObject(raw)) return base;
-  return {
-    version: 1,
-    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : nowIso,
-    content: typeof raw.content === 'string' ? raw.content : '',
-  };
-}
-
 function trimSessionMessages(session) {
   if (!Array.isArray(session.messages) || session.messages.length <= MAX_ASSISTANT_MESSAGES) {
     return;
@@ -235,6 +151,7 @@ function trimSessionMessages(session) {
 export function createAssistantService({
   vault,
   cryptCtx,
+  makeBffHistoryStore,
   withVaultAuth,
   withMcpVaultAuth,
   readFilesManifestSafe,
@@ -253,8 +170,23 @@ export function createAssistantService({
   const accounts = new Map();
   let closed = false;
 
-  function getBucket(accountId) {
-    let bucket = accounts.get(accountId);
+  // Never mutate BFF's cached auth (shared by simultaneous requests for different agents).
+  function scopedAuth(auth, req, body) {
+    const ids = getRequestSearchParams(req).getAll('agentId');
+    if (body && Object.hasOwn(body, 'agentId')) ids.push(body.agentId);
+    let agentId;
+    try {
+      agentId = normalizeAssistantAgentId(ids[0]);
+      if (ids.some(id => normalizeAssistantAgentId(id) !== agentId)) throw new Error('agentId 不一致。');
+    } catch (err) {
+      throw new HttpError(400, 'bad-agent-id', err.message);
+    }
+    return { ...auth, agentId };
+  }
+
+  function getBucket({ account: { id: accountId }, agentId }) {
+    const key = JSON.stringify([accountId, agentId]);
+    let bucket = accounts.get(key);
     if (!bucket) {
       bucket = {
         accountId,
@@ -272,9 +204,10 @@ export function createAssistantService({
         pendingForceNewSession: new Map(),
         pendingCompactRunId: null,
         schedulesRevision: 0,
+        boardLock: Promise.resolve(),
         claimLock: Promise.resolve(),
       };
-      accounts.set(accountId, bucket);
+      accounts.set(key, bucket);
     }
     return bucket;
   }
@@ -342,17 +275,59 @@ export function createAssistantService({
     bucket.pendingForceNewSession.delete(runId);
   }
 
+  async function ensureDefaultAgent(auth) {
+    const bucket = getBucket(auth);
+    if (bucket.registered) return;
+    const store = makeBffHistoryStore(auth);
+    const id = DEFAULT_ASSISTANT_AGENT_ID;
+    for (let attempt = 0; ; attempt++) {
+      const { payload, version, exists } = await store.read(ASSISTANT_AGENTS_KEY);
+      if (exists && !Array.isArray(payload?.agents)) {
+        throw new VaultUnreadableError('Assistant 注册表格式异常。', 'corrupt');
+      }
+      const agents = payload?.agents ?? [];
+      const registered = agents.some(a => a?.agentId === id);
+      if (registered && payload.defaultAgentId) break;
+      const updatedAt = new Date(now()).toISOString();
+      if (!registered) agents.push({ agentId: id, title: '云端助手', hostKind: 'cloud', createdAt: updatedAt, updatedAt });
+      try {
+        await store.write(ASSISTANT_AGENTS_KEY, version, {
+          version: 1, ...payload, defaultAgentId: payload?.defaultAgentId || id, agents, updatedAt,
+        });
+        break;
+      } catch (err) {
+        if (!(err instanceof VaultConflictError) || attempt >= 3) throw err;
+      }
+    }
+    bucket.registered = true;
+  }
+
   async function readSessionSafe(auth) {
+    const { agentId } = auth;
+    const key = assistantSessionKey(agentId);
+    const store = makeBffHistoryStore(auth);
     const nowIso = new Date(now()).toISOString();
-    const raw = await vault.get(auth.accessToken, ASSISTANT_SESSION_KEY);
-    if (raw.data == null) {
-      return { exists: false, version: raw.version, session: createEmptyAssistantSession(nowIso) };
+    if (agentId === DEFAULT_ASSISTANT_AGENT_ID) await ensureDefaultAgent(auth);
+    let snap = await store.read(key);
+    // Never resurrect the backup after an explicit deletion (non-zero tombstone).
+    if (!snap.exists && !snap.version && agentId === DEFAULT_ASSISTANT_AGENT_ID) {
+      const legacy = await store.read(ASSISTANT_SESSION_KEY);
+      if (legacy.exists) {
+        if (!isPlainObject(legacy.payload)) throw new VaultUnreadableError('Assistant 会话文档格式异常。', 'corrupt');
+        const session = normalizeAssistantSessionDoc({ ...legacy.payload, agentId }, nowIso);
+        try {
+          const { version } = await store.write(key, 0, session);
+          return { exists: true, version, session };
+        } catch (err) {
+          if (!(err instanceof VaultConflictError)) throw err;
+          snap = await store.read(key);
+        }
+      }
     }
-    const decrypted = vault.unsealPayload(raw.data, cryptCtx(auth, ASSISTANT_SESSION_KEY));
-    if (!isPlainObject(decrypted)) {
-      throw new VaultUnreadableError('Assistant 会话文档格式异常。', 'corrupt');
-    }
-    return { exists: true, version: raw.version, session: normalizeSessionDoc(decrypted, nowIso) };
+    if (snap.exists && !isPlainObject(snap.payload)) throw new VaultUnreadableError('Assistant 会话文档格式异常。', 'corrupt');
+    const session = snap.exists ? normalizeAssistantSessionDoc({ ...snap.payload, agentId }, nowIso)
+      : createEmptyAssistantSession(nowIso, agentId);
+    return { exists: snap.exists, version: snap.version, session };
   }
 
   async function updateSessionWithRetry(auth, mutator, maxAttempts = 4) {
@@ -366,9 +341,9 @@ export function createAssistantService({
       trimSessionMessages(working);
       working.version = 1;
       working.updatedAt = new Date(now()).toISOString();
-      const sealed = vault.sealPayload(working, cryptCtx(auth, ASSISTANT_SESSION_KEY));
+      const sealed = vault.sealPayload(working, cryptCtx(auth, assistantSessionKey(auth.agentId)));
       try {
-        const putRes = await vault.put(auth.accessToken, ASSISTANT_SESSION_KEY, snap.version, sealed);
+        const putRes = await vault.put(auth.accessToken, assistantSessionKey(auth.agentId), snap.version, sealed);
         return { version: putRes.version, session: working, ...(outcome || {}) };
       } catch (err) {
         if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
@@ -380,48 +355,171 @@ export function createAssistantService({
     throw new HttpError(409, 'conflict', 'Assistant 会话并发更新冲突，请重试。');
   }
 
-  async function readBoardSafe(auth) {
-    const nowIso = new Date(now()).toISOString();
-    const raw = await vault.get(auth.accessToken, ASSISTANT_BOARD_KEY);
-    if (raw.data == null) {
-      return { exists: false, version: raw.version, board: createEmptyAssistantBoard(nowIso) };
-    }
-    const decrypted = vault.unsealPayload(raw.data, cryptCtx(auth, ASSISTANT_BOARD_KEY));
-    if (!isPlainObject(decrypted)) {
-      throw new VaultUnreadableError('Assistant 态势板文档格式异常。', 'corrupt');
-    }
-    return { exists: true, version: raw.version, board: normalizeBoardDoc(decrypted, nowIso) };
+  // Vault data keys include .json (and use that exact AAD); ledger item ids do not.
+  function boardStore(auth) {
+    const key = assistantShareboardKey(auth.agentId);
+    const itemId = key.slice(0, -'.json'.length);
+    const store = makeBffHistoryStore(auth);
+    return {
+      ...store, key, itemId,
+      versions: () => store.versions(key),
+      version: (_, n) => store.version(key, n),
+    };
   }
 
-  async function updateBoardWithRetry(auth, content, maxAttempts = 4) {
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const snap = await readBoardSafe(auth);
-      const nextBoard = {
-        version: 1,
-        updatedAt: new Date(now()).toISOString(),
-        content,
-      };
-      const sealed = vault.sealPayload(nextBoard, cryptCtx(auth, ASSISTANT_BOARD_KEY));
-      try {
-        const putRes = await vault.put(auth.accessToken, ASSISTANT_BOARD_KEY, snap.version, sealed);
-        return { version: putRes.version, board: nextBoard };
-      } catch (err) {
-        if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
-          continue;
+  function withBoardLock(auth, fn) {
+    const bucket = getBucket(auth);
+    const next = bucket.boardLock.then(() => fn(boardStore(auth)));
+    bucket.boardLock = next.catch(() => {});
+    return next;
+  }
+
+  function publicBoard(doc, version) {
+    return { ...doc, content: doc.text, version };
+  }
+
+  async function recordBoard(store, board, previous) {
+    const result = await recordHistoryWrite(store, {
+      itemId: store.itemId, kind: 'doc', newVersion: board.version, payload: board,
+      prevVersion: previous?.version, prevPayload: previous?.version ? previous : null,
+      updatedAt: Date.parse(board.updatedAt) || now(), writer: board.updatedBy,
+      summary: board.lastSummary, sourceRef: board.sourceRef,
+    });
+    if (!result.ok) throw new HttpError(503, 'board-history-failed', '态势板已保存，历史记录同步失败，请刷新重试。');
+    return result.ledger;
+  }
+
+  async function boardLedger(store, board, { readOnly = false } = {}) {
+    const snap = await store.read(historyKey(store.itemId));
+    const ledger = normalizeLedger(snap.payload, store.itemId, 'doc');
+    // Recover a head written before an interrupted companion write, including external clients.
+    if (board.version && !ledger.commits.some(c => c.version === board.version)) {
+      if (readOnly) {
+        return appendCommitToLedger(ledger, {
+          version: board.version, payload: board, updatedAt: Date.parse(board.updatedAt),
+          writer: board.updatedBy, summary: board.lastSummary, sourceRef: board.sourceRef,
+        });
+      }
+      return recordBoard(store, board);
+    }
+    return ledger;
+  }
+
+  async function loadBoard(auth, store) {
+    const nowIso = new Date(now()).toISOString();
+    let snap = await store.read(store.key);
+    if (!snap.exists && !snap.version && auth.agentId === DEFAULT_ASSISTANT_AGENT_ID) {
+      const old = await store.read(ASSISTANT_BOARD_KEY);
+      if (old.exists) {
+        if (typeof old.payload?.content !== 'string' && typeof old.payload?.text !== 'string') {
+          throw new VaultUnreadableError('旧态势板文档格式异常。', 'corrupt');
         }
-        throw err;
+        const payload = {
+          ...normalizeTrackedBoardDoc(old.payload, nowIso),
+          updatedBy: { kind: 'migration' }, lastSummary: '迁移旧态势板',
+        };
+        try {
+          const { version } = await store.write(store.key, 0, payload);
+          snap = { exists: true, version, payload };
+        } catch (err) {
+          if (!(err instanceof VaultConflictError)) throw err;
+          snap = await store.read(store.key);
+        }
       }
     }
-    throw new HttpError(409, 'conflict', '态势板并发更新冲突，请重试。');
+    if (snap.exists && typeof snap.payload?.text !== 'string' && typeof snap.payload?.content !== 'string') {
+      throw new VaultUnreadableError('Assistant 态势板文档格式异常。', 'corrupt');
+    }
+    const board = publicBoard(normalizeTrackedBoardDoc(snap.payload, nowIso), snap.version);
+    // A crash between these independent CAS writes must not turn migration into an external edit.
+    if (board.version === 1 && board.updatedBy?.kind === 'migration' && !getBucket(auth).migrationAligned) {
+      await boardLedger(store, board);
+      await updateSessionWithRetry(auth, session => {
+        if (session.lastSeenBoardVersion >= board.version) return { skipWrite: true };
+        session.lastSeenBoardVersion = board.version;
+      });
+      getBucket(auth).migrationAligned = true;
+    }
+    return board;
+  }
+
+  function readBoardSafe(auth) {
+    return withBoardLock(auth, store => loadBoard(auth, store));
+  }
+
+  function updateBoardWithRetry(auth, { text, summary, ifVersion, writer, sourceRef, restoreVersion }) {
+    return withBoardLock(auth, async store => {
+      for (let attempt = 0; ; attempt++) {
+        const prev = await loadBoard(auth, store);
+        if (ifVersion !== undefined && ifVersion !== prev.version) {
+          throw new HttpError(409, 'board-conflict', '态势板已更新，请刷新后再编辑。');
+        }
+        if (restoreVersion !== undefined) {
+          const rec = reconstructVersion(await boardLedger(store, prev), restoreVersion);
+          if (!rec) throw new HttpError(404, 'no-version', '没有这个态势板版本。');
+          text = rec.payload.text; // exact restore, even for >4k legacy snapshots
+        }
+        const doc = {
+          text, updatedAt: new Date(now()).toISOString(), updatedBy: writer,
+          lastSummary: generateChangeSummary('doc', prev.version ? prev : null, { text }, { explicitSummary: summary }),
+          ...(sourceRef ? { sourceRef } : {}),
+        };
+        let saved;
+        try {
+          saved = await store.write(store.key, prev.version, doc);
+        } catch (err) {
+          if (!(err instanceof VaultConflictError)) throw err;
+          if (ifVersion !== undefined || attempt >= 3) throw new HttpError(409, 'board-conflict', '态势板写入冲突。');
+          continue;
+        }
+        const board = publicBoard(doc, saved.version);
+        await recordBoard(store, board, prev);
+        return board;
+      }
+    });
+  }
+
+  async function jobBoard(auth, bucket, runId, session) {
+    return withBoardLock(auth, async store => {
+      const board = await loadBoard(auth, store);
+      if (bucket.migrationAligned) session.lastSeenBoardVersion = Math.max(1, session.lastSeenBoardVersion);
+      const fromVersion = session.lastSeenBoardVersion;
+      const toVersion = board.version;
+      const fields = { agentId: auth.agentId, board };
+      if (toVersion > fromVersion) {
+        const ledger = await boardLedger(store, board);
+        const commits = [];
+        let base = fromVersion;
+        let text = reconstructVersion(ledger, base)?.payload.text ?? '';
+        for (const c of ledger.commits) {
+          if (c.version <= fromVersion || c.version > toVersion) continue;
+          const rec = reconstructVersion(ledger, c.version);
+          if (!rec) continue;
+          const diff = computeDocDiff(text, rec.payload.text, { fromVersion: base, toVersion: c.version }).unified;
+          commits.push({ version: c.version, createdAt: c.updatedAt, writer: c.writer, summary: c.summary, diff });
+          base = c.version;
+          text = rec.payload.text;
+        }
+        fields.boardExternalChanges = { fromVersion, toVersion, commits, latestText: board.text };
+      }
+      const live = bucket.liveRuns.get(runId);
+      if (!live) throw new HttpError(409, 'run-ended', '任务已结束。');
+      live.boardVersion = toVersion;
+      return fields;
+    });
+  }
+
+  function schedulesKey({ agentId }) {
+    return agentId === DEFAULT_ASSISTANT_AGENT_ID ? ASSISTANT_SCHEDULES_KEY : `assistant_schedules_${agentId}.json`;
   }
 
   async function readSchedulesSafe(auth) {
     const nowIso = new Date(now()).toISOString();
-    const raw = await vault.get(auth.accessToken, ASSISTANT_SCHEDULES_KEY);
+    const raw = await vault.get(auth.accessToken, schedulesKey(auth));
     if (raw.data == null) {
       return { exists: false, version: raw.version, doc: createEmptyAssistantSchedules(nowIso) };
     }
-    const decrypted = vault.unsealPayload(raw.data, cryptCtx(auth, ASSISTANT_SCHEDULES_KEY));
+    const decrypted = vault.unsealPayload(raw.data, cryptCtx(auth, schedulesKey(auth)));
     if (!isPlainObject(decrypted)) {
       throw new VaultUnreadableError('计划任务文档格式异常。', 'corrupt');
     }
@@ -438,9 +536,9 @@ export function createAssistantService({
       }
       working.version = 1;
       working.updatedAt = new Date(now()).toISOString();
-      const sealed = vault.sealPayload(working, cryptCtx(auth, ASSISTANT_SCHEDULES_KEY));
+      const sealed = vault.sealPayload(working, cryptCtx(auth, schedulesKey(auth)));
       try {
-        const putRes = await vault.put(auth.accessToken, ASSISTANT_SCHEDULES_KEY, snap.version, sealed);
+        const putRes = await vault.put(auth.accessToken, schedulesKey(auth), snap.version, sealed);
         return { version: putRes.version, doc: working, ...(outcome || {}) };
       } catch (err) {
         if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
@@ -644,8 +742,7 @@ export function createAssistantService({
       const nowIso = new Date(nowMs).toISOString();
       const routes = getEffectiveRoutes(bucket);
 
-      // 1. 优先从 Vault assistant_session.json 发现待执行（pending）或孤儿（running > 90s 无心跳）对话任务
-      let claimedTurn = null;
+      // 1. 优先从当前助手的 Vault 分片 发现待执行（pending）或孤儿（running > 90s 无心跳）对话任务
       const sessionOutcome = await updateSessionWithRetry(auth, (session) => {
         const candidate = session.messages.find((m) => {
           if (m.role !== 'assistant') return false;
@@ -675,7 +772,7 @@ export function createAssistantService({
         if (!candidate.statusDetail || candidate.statusDetail === '等待 Runner 接单…') {
           candidate.statusDetail = `正在通过 ${candidate.routeLabel || getAssistantRouteLabel(candidate.route, routes)} 思考…`;
         }
-        claimedTurn = {
+        const claimedTurn = {
           runId: candidate.runId,
           assistantMessageId: candidate.id,
           route: candidate.route || session.selectedRoute || DEFAULT_ASSISTANT_ROUTE,
@@ -694,9 +791,10 @@ export function createAssistantService({
               }
             : { id: '', content: '' },
         };
-        return { claimed: true };
+        return { claimedTurn };
       });
 
+      const { claimedTurn } = sessionOutcome;
       if (claimedTurn) {
         const forceNewSession = Boolean(bucket.pendingForceNewSession.get(claimedTurn.runId));
         clearLiveRun(bucket, claimedTurn.runId);
@@ -719,7 +817,6 @@ export function createAssistantService({
         });
         bucket.runnerState.activeRunId = claimedTurn.runId;
 
-        const boardSnap = await readBoardSafe(auth);
         broadcastSse(bucket, 'status', {
           runId: claimedTurn.runId,
           kind: 'turn',
@@ -743,7 +840,7 @@ export function createAssistantService({
           ...(claimedTurn.scheduleTitle ? { scheduleTitle: claimedTurn.scheduleTitle } : {}),
           userMessage: claimedTurn.userMessage,
           session: sessionOutcome.session,
-          board: boardSnap.board,
+          ...await jobBoard(auth, bucket, claimedTurn.runId, sessionOutcome.session),
         };
       }
 
@@ -751,10 +848,7 @@ export function createAssistantService({
       if (bucket.pendingCompactRunId) {
         const compactRunId = bucket.pendingCompactRunId;
         bucket.pendingCompactRunId = null;
-        const [sessionSnap, boardSnap] = await Promise.all([
-          readSessionSafe(auth),
-          readBoardSafe(auth),
-        ]);
+        const sessionSnap = await readSessionSafe(auth);
         bucket.liveRuns.set(compactRunId, {
           runId: compactRunId,
           kind: 'compact',
@@ -784,7 +878,7 @@ export function createAssistantService({
           kind: 'compact',
           runId: compactRunId,
           session: sessionSnap.session,
-          board: boardSnap.board,
+          ...await jobBoard(auth, bucket, compactRunId, sessionSnap.session),
         };
       }
 
@@ -832,8 +926,9 @@ export function createAssistantService({
     res.once('close', onDisconnect);
 
     try {
-      const result = await withMcpVaultAuth(req, async (auth) => {
-        const bucket = getBucket(auth.account.id);
+      const result = await withMcpVaultAuth(req, async (baseAuth) => {
+        const auth = scopedAuth(baseAuth, req, body);
+        const bucket = getBucket(auth);
         const nowMs = now();
         bucket.runnerState.lastSeenAt = nowMs;
 
@@ -954,8 +1049,9 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-event-type', 'type 必须为 status、delta、tool 或 ping。');
     }
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withMcpVaultAuth(req, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const nowMs = now();
       bucket.runnerState.lastSeenAt = nowMs;
 
@@ -1026,8 +1122,9 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-status', 'status 必须为 done、error 或 canceled。');
     }
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withMcpVaultAuth(req, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
       bucket.runnerState.lastSeenAt = nowMs;
@@ -1047,7 +1144,37 @@ export function createAssistantService({
         ? body.routeLabel.trim()
         : null;
 
+      // Never let an unmatched completion write CLI or compact state into another namespace.
+      if (!live) {
+        const { session } = await readSessionSafe(auth);
+        const running = session.messages.some(m => m.role === 'assistant' && m.runId === runId && m.status === 'running');
+        if (!running || kind !== 'turn') return { ok: true };
+      }
+      let updatedBoard = null;
+      let boardSkipped = null;
+      // Only acknowledge what this job actually received, never a more recent Web edit.
+      const acknowledged = status === 'done' ? live?.boardVersion : undefined;
+      const hasUpdate = status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
+      if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
+      else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
+      else if (hasUpdate) {
+        const { agentId } = auth;
+        try {
+          updatedBoard = await updateBoardWithRetry(auth, {
+            text: body.boardUpdate, summary: body.boardSummary, ifVersion: acknowledged,
+            writer: { kind: 'assistant', agentId },
+            sourceRef: { agentId, runId, messageId: live.assistantMessageId },
+          });
+        } catch (err) {
+          // A concurrent edit wins. Still finish the turn; the next job will receive that diff.
+          if (err.code !== 'board-conflict') throw err;
+          boardSkipped = err.code;
+        }
+      }
       const sessionRes = await updateSessionWithRetry(auth, (session) => {
+        if (acknowledged !== undefined) {
+          session.lastSeenBoardVersion = Math.max(session.lastSeenBoardVersion, updatedBoard?.version ?? acknowledged);
+        }
         let updatedMessage = null;
 
         if (kind === 'turn') {
@@ -1109,13 +1236,6 @@ export function createAssistantService({
         return { updatedMessage };
       });
 
-      let updatedBoard = null;
-      if (typeof body.boardUpdate === 'string' && body.boardUpdate.trim()) {
-        const boardContent = body.boardUpdate.slice(0, MAX_ASSISTANT_BOARD_CHARS);
-        const boardRes = await updateBoardWithRetry(auth, boardContent);
-        updatedBoard = boardRes.board;
-      }
-
       const linkedScheduleId =
         sessionRes.updatedMessage?.scheduleId
         || live?.scheduleId
@@ -1151,9 +1271,10 @@ export function createAssistantService({
         compactSummary: sessionRes.session.compactSummary,
         compactCursor: sessionRes.session.compactCursor,
         board: updatedBoard,
+        ...(boardSkipped ? { boardSkipped } : {}),
       });
 
-      return { ok: true };
+      return boardSkipped ? { ok: true, boardSkipped } : { ok: true };
     });
 
     sendJson(res, 200, result);
@@ -1178,8 +1299,9 @@ export function createAssistantService({
       firedMs = parsed;
     }
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withMcpVaultAuth(req, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       return withClaimLock(bucket, async () => {
         await finalizeTimedOutCancellations(auth, bucket);
         const nowMs = now();
@@ -1311,7 +1433,6 @@ export function createAssistantService({
         });
         bucket.runnerState.activeRunId = runId;
 
-        const boardSnap = await readBoardSafe(auth);
 
         broadcastSse(bucket, 'turn_created', {
           runId,
@@ -1335,7 +1456,7 @@ export function createAssistantService({
             content: sessionOutcome.userMessage.content,
           },
           session: sessionOutcome.session,
-          board: boardSnap.board,
+          ...await jobBoard(auth, bucket, runId, sessionOutcome.session),
         };
 
         return {
@@ -1355,8 +1476,9 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-items', '请求体必须包含 items 数组。');
     }
 
-    const result = await withMcpVaultAuth(req, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withMcpVaultAuth(req, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
       bucket.runnerState.lastSeenAt = nowMs;
@@ -1497,12 +1619,13 @@ export function createAssistantService({
     const sessionToken = requireSessionToken(req);
     const searchParams = getRequestSearchParams(req);
     const limit = parseMessagePageLimit(searchParams.get('limit'));
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
-      const [sessionSnap, boardSnap, schedulesSnap] = await Promise.all([
+      const board = await readBoardSafe(auth);
+      const [sessionSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
-        readBoardSafe(auth),
         readSchedulesSafe(auth),
       ]);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
@@ -1523,7 +1646,7 @@ export function createAssistantService({
         hasMoreMessages: page.hasMore,
         totalMessages: page.total,
         oldestMessageId: page.oldestMessageId,
-        board: boardSnap.board,
+        board,
         schedules: schedulesSnap.doc.items,
         schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
         routes: getEffectiveRoutes(bucket),
@@ -1538,8 +1661,9 @@ export function createAssistantService({
     const searchParams = getRequestSearchParams(req);
     const before = searchParams.get('before');
     const limit = parseMessagePageLimit(searchParams.get('limit'));
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
       const sessionSnap = await readSessionSafe(auth);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
@@ -1560,12 +1684,13 @@ export function createAssistantService({
     const sessionToken = requireSessionToken(req);
     const searchParams = getRequestSearchParams(req);
     const limit = parseMessagePageLimit(searchParams.get('limit'));
-    const initCtx = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const initCtx = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
-      const [sessionSnap, boardSnap, schedulesSnap] = await Promise.all([
+      const board = await readBoardSafe(auth);
+      const [sessionSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
-        readBoardSafe(auth),
         readSchedulesSafe(auth),
       ]);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
@@ -1587,7 +1712,7 @@ export function createAssistantService({
           hasMoreMessages: page.hasMore,
           totalMessages: page.total,
           oldestMessageId: page.oldestMessageId,
-          board: boardSnap.board,
+          board,
           schedules: schedulesSnap.doc.items,
           schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
           routes: getEffectiveRoutes(bucket),
@@ -1683,8 +1808,9 @@ export function createAssistantService({
       ? body.route
       : null;
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
       const effectiveRoutes = getEffectiveRoutes(bucket);
 
@@ -1799,8 +1925,9 @@ export function createAssistantService({
       ? body.runId.trim()
       : null;
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
 
       // 情况 1：任务已被 Runner 认领正在运行（liveRuns 中存在）
       let live = targetRunId ? bucket.liveRuns.get(targetRunId) : null;
@@ -1908,8 +2035,9 @@ export function createAssistantService({
     }
     const route = typeof body.route === 'string' ? body.route.trim() : '';
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const effectiveRoutes = getEffectiveRoutes(bucket);
       if (!isKnownAssistantRoute(route, effectiveRoutes)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${route || '(空)'}`);
@@ -1939,8 +2067,9 @@ export function createAssistantService({
     }
     const clearMessages = body.clearMessages === true;
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
 
       if (clearMessages) {
@@ -1954,6 +2083,10 @@ export function createAssistantService({
           session.messages = [];
           session.compactSummary = '';
           session.compactCursor = 0;
+          session.compactSnapshotMsgId = null;
+          session.pendingBase = null;
+          session.pendingContextSync = [];
+          session.lastDreamedMessageId = null;
           session.cliSessions = {};
           return {};
         });
@@ -1988,29 +2121,53 @@ export function createAssistantService({
     sendJson(res, 200, result);
   }
 
-  async function handlePutBoard(req, res) {
+  async function handleGetBoard(req, res, history) {
+    const sessionToken = requireSessionToken(req);
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req);
+      return withBoardLock(auth, async store => {
+        const board = await loadBoard(auth, store);
+        if (!history) return { ok: true, board };
+        const ledger = await boardLedger(store, board, { readOnly: true });
+        return { ok: true, version: board.version, ledger };
+      });
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handlePutBoard(req, res, restore = false) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 128 * 1024);
-    if (!isPlainObject(body) || typeof body.content !== 'string') {
-      throw new HttpError(400, 'bad-board-content', 'content 必须是字符串。');
+    if (!isPlainObject(body)) throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    const text = 'text' in body ? body.text : body.content;
+    if (restore) {
+      if (!Number.isSafeInteger(body.version) || body.version < 1) throw new HttpError(400, 'bad-version', 'version 必须为正整数。');
+    } else if (typeof text !== 'string') {
+      throw new HttpError(400, 'bad-board-content', 'text 或 content 必须是字符串。');
+    } else if (text.length > MAX_ASSISTANT_SHAREBOARD_CHARS) {
+      throw new HttpError(400, 'board-too-large', `态势板内容不能超过 ${MAX_ASSISTANT_SHAREBOARD_CHARS} 字符。`);
     }
-    if (body.content.length > MAX_ASSISTANT_BOARD_CHARS) {
-      throw new HttpError(400, 'board-too-large', `态势板内容不能超过 ${MAX_ASSISTANT_BOARD_CHARS} 字符。`);
+    if ('ifVersion' in body && (!Number.isSafeInteger(body.ifVersion) || body.ifVersion < 0)) {
+      throw new HttpError(400, 'bad-version', 'ifVersion 必须为非负整数。');
     }
-
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
-      const updated = await updateBoardWithRetry(auth, body.content);
-      broadcastSse(bucket, 'board_updated', { board: updated.board });
-      return { ok: true, board: updated.board };
+    if ('summary' in body && typeof body.summary !== 'string') throw new HttpError(400, 'bad-summary', 'summary 必须是字符串。');
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const board = await updateBoardWithRetry(auth, {
+        text, ifVersion: body.ifVersion, restoreVersion: restore ? body.version : undefined,
+        summary: body.summary || (restore ? `恢复态势板 v${body.version}` : ''),
+        writer: { kind: 'user', name: 'AI Desk Web', ...(auth.loginId ? { loginId: auth.loginId } : {}) },
+      });
+      broadcastSse(getBucket(auth), 'board_updated', { board });
+      return { ok: true, board };
     });
-
     sendJson(res, 200, result);
   }
 
   async function handleListSchedules(req, res) {
     const sessionToken = requireSessionToken(req);
-    const result = await withVaultAuth(sessionToken, async (auth) => {
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req);
       const snap = await readSchedulesSafe(auth);
       return {
         ok: true,
@@ -2046,8 +2203,9 @@ export function createAssistantService({
       ? body.route
       : null;
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const effectiveRoutes = getEffectiveRoutes(bucket);
       if (requestedRoute !== null && !isKnownAssistantRoute(requestedRoute, effectiveRoutes)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${String(requestedRoute)}`);
@@ -2117,8 +2275,9 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
     }
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const effectiveRoutes = getEffectiveRoutes(bucket);
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
@@ -2221,10 +2380,12 @@ export function createAssistantService({
 
   async function handleDeleteSchedule(req, res, rawId) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const body = await readOptionalJsonBody(req, 64 * 1024);
     const id = decodeScheduleIdParam(rawId);
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       const outcome = await updateSchedulesWithRetry(auth, (doc) => {
         const idx = doc.items.findIndex((it) => it.id === id);
         if (idx < 0) {
@@ -2250,10 +2411,12 @@ export function createAssistantService({
 
   async function handleRunScheduleNow(req, res, rawId) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: false });
+    const body = await readOptionalJsonBody(req, 64 * 1024);
     const id = decodeScheduleIdParam(rawId);
 
-    const result = await withVaultAuth(sessionToken, async (auth) => {
-      const bucket = getBucket(auth.account.id);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
       const effectiveRoutes = getEffectiveRoutes(bucket);
       const nowMs = now();
@@ -2449,12 +2612,17 @@ export function createAssistantService({
       await handleCompact(req, res);
       return true;
     }
-    if (pathname === '/api/ai-desk/assistant/board') {
-      if (req.method !== 'PUT') {
-        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 PUT。' }, { allow: 'PUT' });
-        return true;
+    const boardPath = '/api/ai-desk/assistant/board';
+    if (pathname === boardPath || pathname === `${boardPath}/history` || pathname === `${boardPath}/restore`) {
+      const restore = pathname === `${boardPath}/restore`;
+      if (req.method === 'GET' && !restore) {
+        await handleGetBoard(req, res, pathname !== boardPath);
+      } else if ((req.method === 'PUT' && pathname === boardPath) || (req.method === 'POST' && restore)) {
+        await handlePutBoard(req, res, restore);
+      } else {
+        const allow = restore ? 'POST' : pathname === boardPath ? 'GET, PUT' : 'GET';
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: `仅支持 ${allow}。` }, { allow });
       }
-      await handlePutBoard(req, res);
       return true;
     }
 

@@ -940,7 +940,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await boardTextarea.fill('当前主题：相对论与量子力学整理');
     await page.getByRole('button', { name: '保存态势板' }).click();
     await boardTextarea.waitFor({ state: 'hidden' });
-    assert.equal(world.vault.readDecrypted('assistant_board.json').content, '当前主题：相对论与量子力学整理');
+    assert.equal(world.vault.readDecrypted('assistant_shareboard_cloud-main.json').text, '当前主题：相对论与量子力学整理');
 
     // 第二轮提问 + 中途点击「停止生成」-> Runner 收到 cancelRequested: true
     await msgInput.fill('展开推导广义相对论');

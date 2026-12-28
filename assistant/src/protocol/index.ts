@@ -8,6 +8,27 @@ export const FILES_MANIFEST_KEY = 'files.json';
 export const MEMORY_MANIFEST_KEY = 'memory.json';
 export const ASSISTANT_SESSION_KEY = 'assistant_session.json';
 export const ASSISTANT_BOARD_KEY = 'assistant_board.json';
+export const DEFAULT_ASSISTANT_AGENT_ID = 'cloud-main';
+export const ASSISTANT_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+export const ASSISTANT_AGENTS_KEY = 'assistant_agents.json';
+export const ASSISTANT_GLOBAL_BOARD_KEY = 'assistant_global_board.json';
+export const MAX_ASSISTANT_SHAREBOARD_CHARS = 4_000;
+export const MAX_ASSISTANT_SYSCTX_CHARS = 8_000;
+export const MAX_ASSISTANT_GLOBAL_BOARD_CHARS = 8_000;
+
+export function normalizeAssistantAgentId(raw?: unknown): string {
+  if (raw == null || raw === '') return DEFAULT_ASSISTANT_AGENT_ID;
+  if (typeof raw !== 'string' || !ASSISTANT_AGENT_ID_RE.test(raw)) {
+    throw new TypeError('agentId 必须为 2–48 位小写字母、数字、下划线或短横线，以字母或数字开头。');
+  }
+  return raw;
+}
+
+export const assistantSessionKey = (agentId?: string) => `assistant_session_${normalizeAssistantAgentId(agentId)}.json`;
+export const assistantShareboardKey = (agentId?: string) => `assistant_shareboard_${normalizeAssistantAgentId(agentId)}.json`;
+export const assistantSysctxKey = (agentId?: string) => `assistant_sysctx_${normalizeAssistantAgentId(agentId)}.json`;
+export const assistantMailboxKey = (agentId?: string) => `assistant_mailbox_${normalizeAssistantAgentId(agentId)}.json`;
+
 export const ASSISTANT_SCHEDULES_KEY = 'assistant_schedules.json';
 export const MAX_ASSISTANT_SCHEDULES = 100;
 export const SCHEDULE_ID_RE = /^sched_[a-z0-9_-]{4,64}$/;
@@ -215,6 +236,89 @@ export interface AssistantAttachment {
   group?: string;
 }
 
+export interface AssistantAgentMeta {
+  agentId: string;
+  title: string;
+  hostKind: 'cloud' | 'windows' | 'custom';
+  deviceSlug?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastSeenAt?: string | null;
+}
+
+export interface AssistantAgentsRegistryDoc {
+  version: number;
+  defaultAgentId: string;
+  updatedAt: string;
+  agents: AssistantAgentMeta[];
+}
+
+export interface AssistantBoardSourceRef {
+  agentId: string;
+  runId?: string | null;
+  messageId?: string | null;
+}
+
+export interface TrackedBoardDoc {
+  text: string;
+  updatedAt: string;
+  updatedBy?: { kind: string; agentId?: string; loginId?: string; name?: string } | null;
+  lastSummary?: string;
+  sourceRef?: AssistantBoardSourceRef | null;
+  synthesizedAt?: string | null;
+  sourceBoardVersions?: Record<string, number> | null;
+}
+
+export type AssistantMailKind = 'task' | 'report' | 'fyi';
+export interface AssistantMailItem {
+  id: string;
+  threadId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  kind: AssistantMailKind;
+  subject: string;
+  content: string;
+  wake: boolean;
+  hopCount: number;
+  createdAt: string;
+  readAt?: string | null;
+}
+
+export interface AssistantMailboxDoc {
+  version: number;
+  agentId: string;
+  updatedAt: string;
+  items: AssistantMailItem[];
+}
+
+export interface AssistantBackgroundState {
+  bgId: string;
+  kind: 'worker' | 'demoted' | 'compact';
+  runId?: string;
+  route?: string;
+  snapshotMsgId?: string | null;
+  createdAt?: string;
+}
+
+export interface AssistantHandoffEnvelope {
+  fromBgId: string;
+  summary: string;
+  createdAt?: string;
+}
+
+export interface AssistantFileSummary {
+  fileId: string;
+  summary: string;
+}
+
+export interface AssistantToolCallSummary {
+  id?: string;
+  name: string;
+  status?: 'ok' | 'error';
+  durationMs?: number;
+  summary?: string;
+}
+
 export interface AssistantMessage {
   id: string;
   runId: string;
@@ -229,7 +333,15 @@ export interface AssistantMessage {
   createdAt: string;
   completedAt?: string | null;
   claimedAt?: string | null;
-  triggerSource?: 'user' | 'schedule';
+  triggerSource?: 'user' | 'schedule' | 'handoff' | 'mailbox';
+  handoffFromBgId?: string | null;
+  mailId?: string | null;
+  fromAgentId?: string | null;
+  secret?: boolean;
+  redactedContent?: string;
+  desensitizeStatus?: 'pending' | 'done' | 'error';
+  fileSummaries?: AssistantFileSummary[];
+  toolCalls?: AssistantToolCallSummary[];
   scheduleId?: string | null;
   scheduleTitle?: string | null;
   attachments?: AssistantAttachment[];
@@ -270,6 +382,15 @@ export interface AssistantScheduleDoc {
 }
 
 export interface AssistantSessionDoc {
+  agentId: string;
+  interactEpoch: number;
+  compactSnapshotMsgId: string | null;
+  pendingBase?: { summary: string; snapshotMsgId: string; createdAt: string } | null;
+  activeBackgrounds?: AssistantBackgroundState[];
+  handoffInbox?: AssistantHandoffEnvelope[];
+  pendingContextSync?: string[];
+  lastSeenBoardVersion: number;
+  lastDreamedMessageId: string | null;
   version: number;
   updatedAt: string;
   selectedRoute: string;
@@ -618,9 +739,156 @@ export function isKnownAssistantRoute(
   return false;
 }
 
-/** 生成空的 `assistant_session.json` 文档（404 首次读取兜底）。 */
-export function createEmptyAssistantSession(nowIso = new Date().toISOString()): AssistantSessionDoc {
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function validAgentId(value: unknown): value is string {
+  return typeof value === 'string' && ASSISTANT_AGENT_ID_RE.test(value);
+}
+
+function counter(value: unknown, minimum = 0): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum ? value : minimum;
+}
+
+export function normalizeTrackedBoardDoc(raw: unknown, nowIso = new Date().toISOString()): TrackedBoardDoc {
+  const doc = isPlainObject(raw) ? raw : {};
+  // Never truncate an existing (possibly 8k legacy) board on read/migration.
+  const board: TrackedBoardDoc = {
+    text: stringOrNull(doc.text) ?? stringOrNull(doc.content) ?? '',
+    updatedAt: stringOrNull(doc.updatedAt) || nowIso,
+  };
+  const by = doc.updatedBy;
+  if (isPlainObject(by) && typeof by.kind === 'string' && by.kind) {
+    board.updatedBy = { kind: by.kind };
+    if (validAgentId(by.agentId)) board.updatedBy.agentId = by.agentId;
+    if (typeof by.loginId === 'string') board.updatedBy.loginId = by.loginId;
+    if (typeof by.name === 'string') board.updatedBy.name = by.name;
+  } else if (by === null) board.updatedBy = null;
+  if (typeof doc.lastSummary === 'string') board.lastSummary = doc.lastSummary;
+  const ref = doc.sourceRef;
+  if (isPlainObject(ref) && validAgentId(ref.agentId)) {
+    board.sourceRef = { agentId: ref.agentId };
+    if ('runId' in ref) board.sourceRef.runId = stringOrNull(ref.runId);
+    if ('messageId' in ref) board.sourceRef.messageId = stringOrNull(ref.messageId);
+  } else if (ref === null) board.sourceRef = null;
+  if ('synthesizedAt' in doc) board.synthesizedAt = stringOrNull(doc.synthesizedAt);
+  if (isPlainObject(doc.sourceBoardVersions)) {
+    board.sourceBoardVersions = Object.fromEntries(Object.entries(doc.sourceBoardVersions)
+      .filter(([id, v]) => validAgentId(id) && counter(v) === v).map(([id, v]) => [id, counter(v)]));
+  } else if (doc.sourceBoardVersions === null) board.sourceBoardVersions = null;
+  return board;
+}
+
+export function normalizeAssistantMessage(
+  m: unknown, selectedRoute = DEFAULT_ASSISTANT_ROUTE, nowIso = new Date().toISOString(),
+): AssistantMessage | null {
+  if (!isPlainObject(m) || (m.role !== 'user' && m.role !== 'assistant')) return null;
+  const id = stringOrNull(m.id)?.trim();
+  const runId = stringOrNull(m.runId)?.trim();
+  if (!id || !runId) return null;
+  const route = stringOrNull(m.route)?.trim() || selectedRoute;
+  const msg: AssistantMessage = {
+    id, runId, role: m.role, route, content: stringOrNull(m.content) ?? '', createdAt: stringOrNull(m.createdAt) ?? nowIso,
+  };
+  if (m.role === 'assistant') {
+    msg.routeLabel = stringOrNull(m.routeLabel)?.trim() || getAssistantRouteLabel(route);
+    const status = m.status;
+    msg.status = status === 'pending' || status === 'running' || status === 'error' || status === 'canceled' ? status : 'done';
+    msg.statusDetail = stringOrNull(m.statusDetail) ?? '';
+    msg.error = m.error == null ? null : String(m.error);
+    msg.usage = isPlainObject(m.usage) ? m.usage : null;
+    msg.completedAt = stringOrNull(m.completedAt);
+    if (typeof m.claimedAt === 'string') msg.claimedAt = m.claimedAt;
+  }
+  const attachments = normalizeAssistantAttachments(m.attachments);
+  if (attachments.length) msg.attachments = attachments;
+  const trigger = m.triggerSource;
+  if (trigger === 'user' || trigger === 'schedule' || trigger === 'mailbox' || trigger === 'handoff') msg.triggerSource = trigger;
+  for (const field of ['scheduleId', 'scheduleTitle', 'handoffFromBgId', 'mailId'] as const) {
+    if (field in m) msg[field] = stringOrNull(m[field])?.trim() || null;
+  }
+  if (m.fromAgentId === null || validAgentId(m.fromAgentId)) msg.fromAgentId = m.fromAgentId;
+  if (typeof m.secret === 'boolean') msg.secret = m.secret;
+  if (typeof m.redactedContent === 'string') msg.redactedContent = m.redactedContent;
+  const state = m.desensitizeStatus;
+  if (state === 'pending' || state === 'done' || state === 'error') msg.desensitizeStatus = state;
+  if (Array.isArray(m.fileSummaries)) {
+    msg.fileSummaries = m.fileSummaries.filter(isPlainObject).flatMap(f =>
+      typeof f.fileId === 'string' && f.fileId && typeof f.summary === 'string'
+        ? [{ fileId: f.fileId, summary: f.summary.slice(0, 1000) }] : []);
+  }
+  if (Array.isArray(m.toolCalls)) {
+    msg.toolCalls = [];
+    for (const t of m.toolCalls) {
+      if (!isPlainObject(t) || typeof t.name !== 'string' || !t.name.trim()) continue;
+      const tool: AssistantToolCallSummary = { name: t.name };
+      if (typeof t.id === 'string') tool.id = t.id;
+      if (t.status === 'ok' || t.status === 'error') tool.status = t.status;
+      if (typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs >= 0) tool.durationMs = t.durationMs;
+      if (typeof t.summary === 'string') tool.summary = t.summary.slice(0, 300);
+      msg.toolCalls.push(tool);
+      if (msg.toolCalls.length === 30) break;
+    }
+  }
+  return msg;
+}
+
+export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().toISOString()): AssistantSessionDoc {
+  const doc = isPlainObject(raw) ? raw : {};
+  const session = createEmptyAssistantSession(nowIso, normalizeAssistantAgentId(doc.agentId));
+  session.updatedAt = stringOrNull(doc.updatedAt) || nowIso;
+  session.selectedRoute = stringOrNull(doc.selectedRoute)?.trim() || DEFAULT_ASSISTANT_ROUTE;
+  session.compactSummary = stringOrNull(doc.compactSummary) ?? '';
+  session.compactCursor = counter(Math.floor(Number(doc.compactCursor)));
+  session.interactEpoch = counter(doc.interactEpoch, 1);
+  session.compactSnapshotMsgId = stringOrNull(doc.compactSnapshotMsgId);
+  session.lastSeenBoardVersion = counter(doc.lastSeenBoardVersion);
+  session.lastDreamedMessageId = stringOrNull(doc.lastDreamedMessageId);
+  const base = doc.pendingBase;
+  if (isPlainObject(base) && typeof base.summary === 'string' && typeof base.snapshotMsgId === 'string'
+    && typeof base.createdAt === 'string') {
+    session.pendingBase = { summary: base.summary, snapshotMsgId: base.snapshotMsgId, createdAt: base.createdAt };
+  }
+  if (Array.isArray(doc.activeBackgrounds)) {
+    session.activeBackgrounds = doc.activeBackgrounds.filter(b => isPlainObject(b) && typeof b.bgId === 'string'
+      && (b.kind === 'worker' || b.kind === 'demoted' || b.kind === 'compact'));
+  }
+  if (Array.isArray(doc.handoffInbox)) {
+    session.handoffInbox = doc.handoffInbox.filter(h => isPlainObject(h) && typeof h.fromBgId === 'string' && typeof h.summary === 'string');
+  }
+  if (Array.isArray(doc.pendingContextSync)) {
+    session.pendingContextSync = doc.pendingContextSync.filter(x => typeof x === 'string');
+  }
+  if (isPlainObject(doc.cliSessions)) {
+    for (const [key, value] of Object.entries(doc.cliSessions)) {
+      if (!key.trim() || key === '__proto__' || !isPlainObject(value)) continue;
+      session.cliSessions[key] = {
+        ...value, sessionId: stringOrNull(value.sessionId) ?? '', lastActiveAt: stringOrNull(value.lastActiveAt) ?? '',
+        turnCount: counter(value.turnCount), lastSeenMessageId: stringOrNull(value.lastSeenMessageId) ?? '',
+      };
+    }
+  }
+  if (Array.isArray(doc.messages)) {
+    for (const m of doc.messages) {
+      const msg = normalizeAssistantMessage(m, session.selectedRoute, nowIso);
+      if (msg) session.messages.push(msg);
+    }
+  }
+  return session;
+}
+
+export function createEmptyAssistantSession(nowIso = new Date().toISOString(), agentId?: string): AssistantSessionDoc {
   return {
+    agentId: normalizeAssistantAgentId(agentId),
+    interactEpoch: 1,
+    compactSnapshotMsgId: null,
+    pendingBase: null,
+    activeBackgrounds: [],
+    handoffInbox: [],
+    pendingContextSync: [],
+    lastSeenBoardVersion: 0,
+    lastDreamedMessageId: null,
     version: 1,
     updatedAt: nowIso,
     selectedRoute: DEFAULT_ASSISTANT_ROUTE,

@@ -23,6 +23,7 @@ import {
   summarizeNewPayloadLocation,
   unseal,
 } from '../index.mjs';
+import { mergeLedgers, normalizeLedger } from '../history.mjs';
 import { startWorld, seedSample } from './fakes.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -386,6 +387,8 @@ test('Node ↔ Python 跨端 hist_<id> 加密增量账本双向互解互写（�
       version: v,
       updatedAt: 1_764_550_000_000 + v * 1000,
       writer: { kind: 'mcp', name: 'NodeMCP' },
+      ...(v > 1 ? { writer: { kind: 'assistant', agentId: 'cloud-main' },
+        sourceRef: { agentId: 'cloud-main', runId: `run_${v}`, messageId: `msg_${v}` } } : {}),
       summary: `Node 第 ${v} 版`,
       payload: { text },
     });
@@ -436,6 +439,9 @@ dk = base64.urlsafe_b64decode(req["dataKey"] + "==")
 # 校验 Node -> Python 文档账本
 doc_ledger = vh_crypto.unseal(req["sealedDocHist"], data_key=dk, key_id=req["keyId"], account_id=req["accountId"], item_key="hist_doc_interop")
 for v in (1, 12, 21, 25):
+    assert vh_history.normalize_ledger(doc_ledger, "doc_interop", "doc") == doc_ledger
+    if v > 1:
+        assert doc_ledger["commits"][v-1]["sourceRef"]["runId"] == f"run_{v}"
     rec = vh_history.reconstruct_version(doc_ledger, v)
     assert rec is not None, f"doc v{v} missing"
     assert rec[1]["text"] == req["expectedDocs"][str(v)], f"doc v{v} mismatch"
@@ -455,7 +461,8 @@ for v in range(1, 26):
     py_doc_expected[str(v)] = txt
     py_doc = vh_history.append_commit_to_ledger(
         py_doc, version=v, payload={"text": txt}, updated_at=1764550000000 + v * 1000,
-        writer={"kind": "notebook", "name": "Desktop"}, summary=f"Py 第 {v} 版"
+        writer={"kind": "dreamer", "agentId": "win-desktop"}, summary=f"Py 第 {v} 版",
+        source_ref={"agentId": "win-desktop", "runId": f"run_{v}"}
     )
 
 py_tbl = vh_history.create_empty_ledger("tbl_from_py", "table")
@@ -497,6 +504,9 @@ print(json.dumps(out, ensure_ascii=False))
     accountId,
     itemKey: historyKey('doc_from_py'),
   });
+  assert.deepEqual(normalizeLedger(decodedPyDoc, 'doc_from_py', 'doc'), decodedPyDoc);
+  assert.deepEqual(decodedPyDoc.commits[20].writer, { kind: 'dreamer', agentId: 'win-desktop' });
+  assert.deepEqual(decodedPyDoc.commits[20].sourceRef, { agentId: 'win-desktop', runId: 'run_21' });
   const decodedPyTbl = unseal(pyRes.sealedPyTbl, {
     dataKey,
     keyId,
@@ -877,4 +887,24 @@ test('visuhive_notebook_recent_changes：旧版 Vault 404 自动回退、>100 ke
   } finally {
     await tw.close();
   }
+});
+
+test('board source metadata survives delta, checkpoint and CAS merge; invalid identifiers are omitted', () => {
+  const key = 'assistant_shareboard_cloud-main';
+  let ledger = createEmptyLedger(key, 'doc');
+  const prefix = 'same\n'.repeat(200);
+  for (let version = 1; version <= 22; version++) {
+    const agentId = version === 1 ? '../bad' : 'cloud-main';
+    ledger = appendCommitToLedger(ledger, {
+      version, payload: { text: prefix + version }, writer: { kind: 'assistant', agentId },
+      sourceRef: { agentId, runId: 'run_1', messageId: 'bad\n', extra: 'drop' },
+    });
+  }
+  ledger = mergeLedgers(ledger, normalizeLedger(ledger, key, 'doc'));
+  assert.deepEqual(ledger.commits[0].writer, { kind: 'assistant' });
+  assert.ok(!('sourceRef' in ledger.commits[0]));
+  assert.equal(ledger.commits[20].mode, 'checkpoint');
+  assert.equal(ledger.commits[21].mode, 'delta');
+  assert.deepEqual(ledger.commits[21].sourceRef, { agentId: 'cloud-main', runId: 'run_1' });
+  assert.match(computeDocDiff(...[21, 22].map(v => reconstructVersion(ledger, v).payload.text)).unified, /\+22/);
 });
