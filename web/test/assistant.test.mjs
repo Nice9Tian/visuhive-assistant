@@ -1656,7 +1656,7 @@ test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先
   safe(await api('state'));
   safe(await api('messages'));
   assert.match(JSON.stringify(await api('state?includeSecret=1')), /PII-live/);
-  await api('runner/complete', { runId, status: 'done', content: 'PII-answer', error: 'PII-error',
+  await api('runner/complete', { runId, runGrant: job.runGrant, status: 'done', content: 'PII-answer', error: 'PII-error',
     cliSessionUpdate: { route: job.route, sessionId: 'PII-cli' }, secretBoardUpdate: 'PII-board',
     fileSummaries: [{ fileId: file.id, summary: 'PII-summary' }], toolCalls: [{ name: 'PII-tool' }] });
   await normal.waitForEvent(e => e.event === 'complete');
@@ -2398,9 +2398,59 @@ test('私密模式双态势板与解密上下文：403门阀、独立版本/历�
   assert.equal(secJobMsgs.find(m => m.id === 'hist_a').content, 'previous-secret-answer');
   assert.equal(secJobMsgs.find(m => m.id === 'hist_a').fileSummaries[0].summary, 'previous-secret-file-summary');
 
-  // 7. 私密轮同时更新 secretBoard 与清理普通 board（普通 board history 的 sourceRef 不泄露私密 runId/messageId）
+  // 7. 安全门阀：external MCP Key 与缺失/错误 runGrant 均不得完结私密轮或篡改双板
+  const extKey = 'mcpk_external_attacker_key_0001';
+  world.mcpSecrets.set(extKey, {
+    ...world.mcpSecrets.get(world.mcpKey),
+    keyId: 'key_ext_attacker',
+    keyName: 'external-test',
+    keyTier: 'external',
+  });
+  const extCompleteRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+    method: 'POST',
+    headers: { ...runnerHeaders(extKey), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      runId: secJob.runId,
+      runGrant: secJob.runGrant,
+      status: 'done',
+      content: 'tampered',
+      secretBoardUpdate: 'tampered-secret',
+      boardUpdate: 'tampered-public',
+    }),
+  });
+  assert.equal(extCompleteRes.status, 403);
+  assert.equal(extCompleteRes.json.code, 'forbidden-tier');
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 缺失 runGrant 同样必须被拒绝
+  const missingGrantRes = await api('runner/complete', {
+    runId: secJob.runId,
+    status: 'done',
+    content: 'no-grant',
+    secretBoardUpdate: 'no-grant-secret',
+    boardUpdate: 'no-grant-public',
+  }, 403);
+  assert.equal(missingGrantRes.code, 'forbidden-run-grant');
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 错误 runGrant 必须返回 200 忽略（原有 fencing）且不得篡改双板
   await api('runner/complete', {
     runId: secJob.runId,
+    runGrant: 'grant_wrong',
+    status: 'done',
+    content: 'wrong-grant',
+    secretBoardUpdate: 'wrong-grant-secret',
+    boardUpdate: 'wrong-grant-public',
+  });
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 7b. 私密轮同时更新 secretBoard 与清理普通 board（普通 board history 的 sourceRef 不泄露私密 runId/messageId）
+  await api('runner/complete', {
+    runId: secJob.runId,
+    runGrant: secJob.runGrant,
     status: 'done',
     content: 'cleaned-and-saved',
     secretBoardUpdate: 'private-memo-v2',

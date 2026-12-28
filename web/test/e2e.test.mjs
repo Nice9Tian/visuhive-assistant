@@ -2810,7 +2810,7 @@ for (const status of ['running', 'done']) {
       await runner('event', { runId, type: 'delta', text: 'private delta' });
       const reply = page.locator(`[data-msg-id="${job.assistantMessageId}"]`);
       await reply.getByText('private delta', { exact: true }).waitFor();
-      const complete = () => runner('complete', { runId, status: 'done', content: 'private reply' });
+      const complete = () => runner('complete', { runId, runGrant: job.runGrant, status: 'done', content: 'private reply' });
       if (status === 'done') {
         await complete();
         await reply.getByText('private reply', { exact: true }).waitFor();

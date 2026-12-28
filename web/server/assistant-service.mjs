@@ -1407,11 +1407,13 @@ export function createAssistantService({
         if (body.kind === 'desensitize' || runId.startsWith('desens_')) {
           return completeDesensitize(auth, bucket, runId, status, body);
         }
-        bucket.runnerState.lastSeenAt = nowMs;
 
         const live = bucket.liveRuns.get(runId);
         if (live && body.runGrant && live.grant !== body.runGrant) return { ok: true };
-        if (live?.bgId) return completeBackground(auth, bucket, live, body);
+        if (live?.bgId) {
+          bucket.runnerState.lastSeenAt = nowMs;
+          return completeBackground(auth, bucket, live, body);
+        }
         const kind = body.kind === 'compact' || body.kind === 'turn'
           ? body.kind
           : (live?.kind || 'turn');
@@ -1433,6 +1435,13 @@ export function createAssistantService({
           if (!running || kind !== 'turn') return { ok: true };
           sensitive = session.messages.some(m => m.runId === runId && m.secret);
         }
+        if (sensitive && auth.keyTier !== 'internal') {
+          throw new HttpError(403, 'forbidden-tier', '私密任务须由内部 Runner 处理。');
+        }
+        if (sensitive && live && (!live.grant || body.runGrant !== live.grant)) {
+          throw new HttpError(403, 'forbidden-run-grant', '私密任务 runGrant 校验失败。');
+        }
+        bucket.runnerState.lastSeenAt = nowMs;
         let updatedBoard = null;
         let boardSkipped = null;
         let updatedSecretBoard = null;
