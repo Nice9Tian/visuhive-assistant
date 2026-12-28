@@ -4,12 +4,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  assistantSessionKey, assistantShareboardKey, ASSISTANT_AGENTS_KEY,
   ASSISTANT_BOARD_KEY,
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
 } from '../../assistant/src/protocol/index.ts';
+import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
 
 async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
@@ -173,6 +175,7 @@ test('Assistant 鉴权与 CSRF 防护：未登录 401、无效 Bearer 401、缺 
       ['POST', '/api/ai-desk/assistant/route', { route: DEFAULT_ASSISTANT_ROUTE }],
       ['POST', '/api/ai-desk/assistant/compact', { clearMessages: true }],
       ['PUT', '/api/ai-desk/assistant/board', { content: 'board' }],
+      ['POST', '/api/ai-desk/assistant/board/restore', { version: 1 }],
     ]) {
       const badCsrf = await apiJson(world.bffOrigin, ep, {
         method,
@@ -344,8 +347,8 @@ test('Assistant 全链路：空态 404 兜底、长轮询秒级唤醒、SSE 增�
     assert.equal(completeEvt.data.board.content, `## 当前态势\n- ${boardSecret}`);
 
     // 7. Vault 零明文加密校验：Vault 中落盘密文绝不含任何聊天或态势板明文
-    const rawSessionCipher = JSON.stringify(world.vault.getMeta(ASSISTANT_SESSION_KEY).data);
-    const rawBoardCipher = JSON.stringify(world.vault.getMeta(ASSISTANT_BOARD_KEY).data);
+    const rawSessionCipher = JSON.stringify(world.vault.getMeta(assistantSessionKey()).data);
+    const rawBoardCipher = JSON.stringify(world.vault.getMeta(assistantShareboardKey()).data);
     assert.ok(!rawSessionCipher.includes(secretPhrase), 'assistant_session.json 密文不得泄露用户明文');
     assert.ok(!rawSessionCipher.includes('分析结论'), 'assistant_session.json 密文不得泄露助手回复明文');
     assert.ok(!rawBoardCipher.includes(boardSecret), 'assistant_board.json 密文不得泄露态势板明文');
@@ -493,11 +496,11 @@ test('Assistant 取消生成（运行中毫秒级通知、pending 原地取消�
     assert.equal(boardSave.status, 200);
     assert.equal(boardSave.json.board.content, '长期目标：完成多 CLI 桥接');
 
-    // 超过 8000 字符拒绝
+    // 超过 4000 字符拒绝
     const boardTooBig = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/board', {
       method: 'PUT',
       headers: writeHdrs,
-      body: JSON.stringify({ content: 'a'.repeat(8001) }),
+      body: JSON.stringify({ content: 'a'.repeat(4001) }),
     });
     assert.equal(boardTooBig.status, 400);
 
@@ -1266,7 +1269,7 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
     assert.deepEqual(poll.json.job.userMessage.attachments, sent.json.userMessage.attachments);
 
     // 5. 会话文档内只有文件引用（不含二进制/base64），/state 与 /messages 完整返回 attachments
-    const stored = world.vault.readDecrypted(ASSISTANT_SESSION_KEY);
+    const stored = world.vault.readDecrypted(assistantSessionKey());
     const storedUser = stored.messages.find((m) => m.role === 'user');
     assert.deepEqual(storedUser.attachments, sent.json.userMessage.attachments);
     assert.equal(JSON.stringify(stored).includes(Buffer.from('fake-png-bytes').toString('base64')), false);
@@ -1328,4 +1331,168 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
   } finally {
     await world.close();
   }
+});
+
+async function agentFixture(t) {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  t.after(() => world.close());
+  const { bffOrigin, sessionToken, mcpKey } = world;
+  const headers = { cookie: `vh_session=${sessionToken}` };
+  const boot = await apiJson(bffOrigin, '/api/ai-desk/bootstrap', { headers });
+  const browser = browserWriteHeaders(bffOrigin, sessionToken, boot.json.csrfToken);
+  async function api(path, data, expected = 200) {
+    const result = await apiJson(bffOrigin, `/api/ai-desk/assistant/${path}`, {
+      method: !data ? 'GET' : path.split('?')[0] === 'board' ? 'PUT' : 'POST',
+      headers: path.startsWith('runner/') ? runnerHeaders(mcpKey) : data ? browser : headers,
+      body: JSON.stringify(data),
+    });
+    assert.equal(result.status, expected, `${path}: ${result.text.slice(0, 200)}`);
+    return result.json;
+  }
+  async function turn(agentId) {
+    const { runId } = await api('messages', { agentId, content: 'hello' }, 201);
+    const { job } = await api('runner/poll', { agentId, timeoutMs: 0 });
+    assert.equal(job.runId, runId);
+    assert.equal(job.agentId, agentId ?? 'cloud-main');
+    return job;
+  }
+  return { vault: world.vault, api, turn, world };
+}
+
+test('多助手：迁移仅 cloud-main，旧密文不动、超长旧板不截断、初始 checkpoint 无误报', async t => {
+  const { vault, api, turn } = await agentFixture(t);
+  const content = '旧数据\n'.repeat(1800);
+  const updatedAt = '2026-12-25T17:00:00Z';
+  vault.seed(ASSISTANT_SESSION_KEY, {
+    version: 1, updatedAt, compactSummary: 'summary', selectedRoute: 'claude:opus',
+    messages: [{ id: 'm1', role: 'user', content: '保留旧消息', runId: 'r1', createdAt: updatedAt }],
+  });
+  vault.seed(ASSISTANT_BOARD_KEY, { version: 1, content, updatedAt });
+  const backups = () => [ASSISTANT_SESSION_KEY, ASSISTANT_BOARD_KEY].map(key => vault.getMeta(key).data);
+  const originals = structuredClone(backups());
+  const isolated = await api('state?agentId=win-desktop');
+  assert.equal(isolated.board.text, '');
+  assert.equal(isolated.session.messages.length, 0);
+  assert.equal(vault.getMeta(assistantSessionKey()), null);
+  const states = await Promise.all([api('state'), api('state?agentId=cloud-main')]);
+  for (const { session, board } of states) {
+    assert.equal(session.messages[0].content, '保留旧消息');
+    assert.equal(session.selectedRoute, 'claude:opus');
+    assert.equal(session.agentId, 'cloud-main');
+    assert.equal(session.lastSeenBoardVersion, 1);
+    assert.equal(board.version, 1);
+    assert.equal(board.updatedAt, updatedAt);
+    assert.equal(board.text, content);
+    assert.equal(board.content, content);
+  }
+  assert.equal(vault.readDecrypted(ASSISTANT_AGENTS_KEY).agents[0].agentId, 'cloud-main');
+  const ledger = vault.readDecrypted('hist_assistant_shareboard_cloud-main');
+  assert.equal(ledger.commits.length, 1);
+  assert.equal(ledger.commits[0].mode, 'checkpoint');
+  assert.equal(ledger.commits[0].snapshot.text, content);
+  assert.equal((await turn()).boardExternalChanges, undefined);
+  await api('board', { text: '新板', ifVersion: 1 });
+  assert.deepEqual(backups(), originals);
+  assert.equal((await api('state')).board.content, '新板');
+});
+
+test('多助手：非法 id、隔离、CAS/历史恢复、poll→complete 知情水位与并发 Web 修改', async t => {
+  const { vault, api, turn } = await agentFixture(t);
+  const agentId = 'win-desktop';
+  const q = `?agentId=${agentId}`;
+  await api('state?agentId=../foo', undefined, 400);
+  await api('runner/poll', { agentId: 5, timeoutMs: 0 }, 400);
+  await api('messages', { content: 'x', agentId: 'ab.json' }, 400);
+  await api(`board${q}`, { text: 'x', agentId: 'cloud-main' }, 400);
+  await api(`board${q}`, { text: 'first', summary: '开工', ifVersion: 0 });
+  await api('board', { content: 'bad', agentId, ifVersion: 0 }, 409);
+  await api('board', { content: 'second', agentId, ifVersion: 1, summary: '二改' });
+  const job = await turn(agentId);
+  await api('runner/complete', { runId: job.runId, status: 'done', boardUpdate: 'wrong agent',
+    cliSessionUpdate: { route: 'claude:opus', sessionId: 'wrong-agent' } });
+  assert.deepEqual((await api('state')).session.cliSessions, {});
+  const finish = (job, fields) => api('runner/complete', { agentId, runId: job.runId, status: 'done', content: 'ok', ...fields });
+  const changes = job.boardExternalChanges;
+  assert.deepEqual(changes.commits.map(c => c.summary), ['开工', '二改']);
+  assert.equal(changes.fromVersion, 0);
+  assert.equal(changes.toVersion, 2);
+  assert.equal(changes.latestText, 'second');
+  assert.match(changes.commits[1].diff, /-first\n\+second/);
+  await finish(job, { status: 'error' });
+  const retry = await turn(agentId);
+  assert.deepEqual(retry.boardExternalChanges, changes);
+  await api(`runner/event${q}`, { runId: retry.runId, type: 'delta', text: 'aa' });
+  await finish(retry, { boardUpdate: 'third', boardSummary: '助手更新' });
+  const state = await api(`state${q}`);
+  assert.equal(state.session.lastSeenBoardVersion, 3);
+  assert.equal(state.board.lastSummary, '助手更新');
+  const history = await api(`board/history${q}`);
+  const commit = history.ledger.commits.at(-1);
+  assert.deepEqual(commit.writer, { kind: 'assistant', agentId });
+  assert.deepEqual(commit.sourceRef, { agentId, runId: retry.runId, messageId: retry.assistantMessageId });
+  const next = await turn(agentId);
+  assert.equal(next.boardExternalChanges, undefined);
+  await api(`board/restore${q}`, { version: 1, ifVersion: 2 }, 409);
+  const restored = await api(`board/restore${q}`, { version: 1, ifVersion: 3 });
+  assert.equal(restored.board.version, 4);
+  assert.equal(restored.board.text, 'first');
+  assert.equal((await finish(next, { boardUpdate: 'stale' })).boardSkipped, 'board-conflict');
+  assert.equal((await api(`board${q}`)).board.text, 'first');
+  const after = await turn(agentId);
+  assert.equal(after.boardExternalChanges.fromVersion, 3);
+  assert.equal(after.boardExternalChanges.toVersion, 4);
+  await finish(after);
+  assert.equal(vault.readDecrypted(assistantSessionKey(agentId)).lastSeenBoardVersion, 4);
+  assert.equal((await api('state')).session.messages.length, 0);
+  assert.equal((await api('board')).board.text, '');
+  assert.equal((await api('runner/poll', { timeoutMs: 0 })).job, null);
+});
+
+test('按账号限制临时助手桶，保留默认助手、过期回收空闲桶但不丢待执行压缩', async t => {
+  const { api, world } = await agentFixture(t);
+  const compact = await api('compact', { agentId: 'keep' });
+  for (let i = 0; i < MAX_ASSISTANT_AGENT_BUCKETS - 2; i++) {
+    await api(`messages?agentId=temp-${i}`);
+  }
+  assert.equal((await api('messages?agentId=overflow', undefined, 429)).code, 'too-many-agents');
+  assert.equal((await api('state')).session.agentId, 'cloud-main');
+  const bob = world.addAccount({ id: 'acc_bucket_b', name: 'Bob' });
+  const other = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages?agentId=overflow', {
+    headers: { cookie: `vh_session=${bob.sessionToken}` },
+  });
+  assert.equal(other.status, 200);
+  world.setClock(() => Date.now() + 11 * 60_000);
+  await api('messages?agentId=overflow');
+  const { job } = await api('runner/poll', { agentId: 'keep', timeoutMs: 0 });
+  assert.equal(job.runId, compact.runId);
+});
+
+test('板读取失败不发布虚假 running：普通回合、压缩及定时触发可立即重试', async t => {
+  const { api, vault } = await agentFixture(t);
+  const failBoard = () => vault.seed(assistantShareboardKey(), { text: 42 });
+  const repair = async () => {
+    vault.seed(assistantShareboardKey(), { text: 'ok' });
+    const state = await api('state');
+    assert.equal(state.runner.activeRunId, null);
+    assert.ok(!state.session.messages.some(m => m.status === 'running'));
+  };
+  for (const kind of ['turn', 'compact']) {
+    const { runId } = kind === 'turn' ? await api('messages', { content: 'hello' }, 201) : await api('compact', {});
+    failBoard();
+    await api('runner/poll', { timeoutMs: 0 }, 422);
+    await repair();
+    const { job } = await api('runner/poll', { timeoutMs: 0 });
+    assert.equal(job.runId, runId);
+    assert.equal(job.kind, kind);
+    await api('runner/complete', { runId, kind, status: 'done' });
+  }
+  const { schedule } = await api('schedules', {
+    title: 'single', prompt: 'run once', triggerType: 'once', tz: 'UTC', at: '2020-01-01 00:00',
+  }, 201);
+  failBoard();
+  await api('runner/schedule/trigger', { scheduleId: schedule.id }, 422);
+  await repair();
+  const retry = await api('runner/schedule/trigger', { scheduleId: schedule.id });
+  assert.equal(retry.job.scheduleId, schedule.id);
+  assert.equal(retry.schedule.runCount, 1);
 });

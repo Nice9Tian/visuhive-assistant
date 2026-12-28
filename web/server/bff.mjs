@@ -5097,6 +5097,7 @@ export function createAiDeskServer(options = {}) {
   }
 
   const assistantService = createAssistantService({
+    makeBffHistoryStore,
     vault,
     cryptCtx,
     withVaultAuth,

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { ASSISTANT_BOARD_KEY, ASSISTANT_SESSION_KEY } from '../../assistant/src/protocol/index.ts';
+import { assistantShareboardKey, assistantSessionKey } from '../../assistant/src/protocol/index.ts';
 import { startAiDeskWorld } from '../../web/test/helpers.mjs';
 
 const bin = fileURLToPath(new URL('../assistant/bin/assistant-runner', import.meta.url));
@@ -21,6 +21,10 @@ if 'scheduled-demo' in prompt:
     emit('scheduled reply')
 elif 'cancel-demo' in prompt:
     pathlib.Path('pid').write_text(str(os.getpid()))
+    assert '-s' in sys.argv and 'ses_demo' in sys.argv
+    assert '<shareboard_external_changes>' in prompt and 'user' in prompt and 'Web edit' in prompt
+    assert '-new board' in prompt and '+edited board' in prompt
+    assert prompt.index('</shareboard_external_changes>') < prompt.index('cancel-demo')
     emit('partial reply')
     time.sleep(30)
 else:
@@ -30,7 +34,7 @@ else:
     for i in range(500):
         if pathlib.Path('continue').exists(): break
         time.sleep(.02)
-    emit('last delta\n<board_update>new board</board_update>')
+    emit('last delta\n<board_update summary="first edit">new board</board_update>')
 `;
 
 test('real runner: stream + Board, cancel process group, trigger due schedule', async (t) => {
@@ -61,9 +65,9 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   });
   const cookie = `vh_session=${sessionToken}`;
   const { csrfToken } = await (await fetch(`${origin}/api/ai-desk/bootstrap`, { headers: { cookie } })).json();
-  async function api(path, data) {
+  async function api(path, data, method = 'POST') {
     const res = await fetch(`${origin}/api/ai-desk/assistant/${path}`, data ? {
-      method: 'POST', body: JSON.stringify(data),
+      method, body: JSON.stringify(data),
       headers: { cookie, 'content-type': 'application/json', origin, 'sec-fetch-site': 'same-origin',
         'x-csrf-token': csrfToken },
     } : { headers: { cookie } });
@@ -86,10 +90,15 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   await until((s) => firstReply(s)?.status === 'running' && firstReply(s).content === 'first delta');
   await writeFile(join(work, 'continue'), '');
   await until((s) => firstReply(s)?.status === 'done' && s.board.content === 'new board');
-  const persisted = world.vault.readDecrypted(ASSISTANT_SESSION_KEY);
+  const persisted = world.vault.readDecrypted(assistantSessionKey());
   assert.equal(firstReply({ session: persisted }).content, 'first delta\n\nlast delta');
-  assert.equal(world.vault.readDecrypted(ASSISTANT_BOARD_KEY).content, 'new board');
+  assert.equal(world.vault.readDecrypted(assistantShareboardKey()).text, 'new board');
 
+  const history = await api('board/history');
+  assert.equal(history.ledger.commits[0].summary, 'first edit');
+  assert.equal(history.ledger.commits[0].sourceRef.runId, first.runId);
+  assert.equal(persisted.lastSeenBoardVersion, 1);
+  await api('board', { text: 'edited board', summary: 'Web edit', ifVersion: 1 }, 'PUT');
   const second = await api('messages', { content: 'cancel-demo' });
   const secondReply = reply(second.runId);
   await until((s) => secondReply(s)?.content === 'partial reply');

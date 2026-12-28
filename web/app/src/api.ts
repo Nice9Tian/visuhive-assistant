@@ -565,6 +565,7 @@ export function compactAssistantSession(params: {
 }
 
 export function saveAssistantBoard(params: {
+  ifVersion?: number;
   content: string;
   csrfToken: string;
 }): Promise<PutAssistantBoardResponse> {
@@ -574,7 +575,7 @@ export function saveAssistantBoard(params: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify({ content: params.content }),
+    body: JSON.stringify({ content: params.content, ifVersion: params.ifVersion }),
   });
 }
 

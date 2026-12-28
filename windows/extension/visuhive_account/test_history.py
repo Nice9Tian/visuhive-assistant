@@ -20,6 +20,27 @@ KEY_BYTES = os.urandom(32)
 KEY = base64.urlsafe_b64encode(KEY_BYTES).rstrip(b"=").decode()
 
 
+class BoardHistoryTests(unittest.TestCase):
+    def test_source_metadata_across_checkpoint_delta_merge(self):
+        key = "assistant_shareboard_cloud-main"
+        ledger = history.create_empty_ledger(key, "doc")
+        prefix = "same\n" * 200
+        for v in range(1, 23):
+            agent = "../bad" if v == 1 else "cloud-main"
+            ledger = history.append_commit_to_ledger(
+                ledger, version=v, payload={"text": prefix + str(v)},
+                writer={"kind": "dreamer", "agentId": agent},
+                source_ref={"agentId": agent, "runId": "run_1", "messageId": "bad\n", "extra": "drop"})
+        ledger = history.merge_ledgers(ledger, history.normalize_ledger(ledger, key, "doc"))
+        commits = ledger["commits"]
+        self.assertEqual(commits[0]["writer"], {"kind": "dreamer"})
+        self.assertNotIn("sourceRef", commits[0])
+        self.assertEqual(commits[20]["mode"], "checkpoint")
+        self.assertEqual(commits[21]["mode"], "delta")
+        self.assertEqual(commits[21]["sourceRef"], {"agentId": "cloud-main", "runId": "run_1"})
+        self.assertEqual(history.reconstruct_version(ledger, 22)[1]["text"], prefix + "22")
+
+
 class FakeSession:
     """VaultRemote 只用到这几样。"""
 

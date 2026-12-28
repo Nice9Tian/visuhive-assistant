@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assistantMailboxKey, assistantSessionKey, assistantShareboardKey, assistantSysctxKey,
+  normalizeAssistantAgentId, normalizeAssistantSessionDoc, normalizeTrackedBoardDoc,
   ASSISTANT_BOARD_KEY,
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
@@ -544,6 +546,8 @@ test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析',
 
   const emptySession = createEmptyAssistantSession('2026-12-26T00:00:00.000Z');
   assert.deepEqual(emptySession, {
+    agentId: 'cloud-main', interactEpoch: 1, compactSnapshotMsgId: null, pendingBase: null,
+    activeBackgrounds: [], handoffInbox: [], pendingContextSync: [], lastSeenBoardVersion: 0, lastDreamedMessageId: null,
     version: 1,
     updatedAt: '2026-12-26T00:00:00.000Z',
     selectedRoute: DEFAULT_ASSISTANT_ROUTE,
@@ -1131,4 +1135,38 @@ test('files.json v1/v2 归一化兼容：neco-linux 允许 blobId=null、非法 
     cachedAt: null,
     lastAccessedAt: null,
   });
+});
+
+test('长期助手分片、旧文档与消息扩展字段归一化', () => {
+  for (const raw of [undefined, null, '']) assert.equal(normalizeAssistantAgentId(raw), 'cloud-main');
+  for (const raw of ['/', 'ab.json', '../abc', '_aa', 'a', 'a'.repeat(49), 'AB', ' test', 'a b', 5, {}]) {
+    assert.throws(() => normalizeAssistantAgentId(raw), /agentId/);
+  }
+  assert.equal(assistantSessionKey(), 'assistant_session_cloud-main.json');
+  assert.equal(assistantShareboardKey('win-desktop'), 'assistant_shareboard_win-desktop.json');
+  assert.equal(assistantSysctxKey('a_b'), 'assistant_sysctx_a_b.json');
+  assert.equal(assistantMailboxKey('12'), 'assistant_mailbox_12.json');
+  assert.throws(() => assistantMailboxKey('../../'), /agentId/);
+  const text = '旧'.repeat(8000);
+  assert.deepEqual(normalizeTrackedBoardDoc({ content: text }, 'now'), { text, updatedAt: 'now' });
+  assert.equal(normalizeTrackedBoardDoc({ text: '', content: text }).text, '');
+  const session = normalizeAssistantSessionDoc({
+    interactEpoch: 0, lastSeenBoardVersion: -1, pendingBase: {}, pendingContextSync: ['sync', null],
+    messages: [{
+      id: 'msg', runId: 'run', role: 'user', triggerSource: 'mailbox', mailId: 'mail', fromAgentId: 'win-desktop',
+      secret: true, desensitizeStatus: 'done', redactedContent: '***',
+      toolCalls: Array(40).fill({ name: 'test', summary: text }), fileSummaries: [{ fileId: 'file_test', summary: text }],
+    }],
+  });
+  assert.equal(session.interactEpoch, 1);
+  assert.equal(session.lastSeenBoardVersion, 0);
+  assert.equal(session.pendingBase, null);
+  assert.deepEqual(session.pendingContextSync, ['sync']);
+  const m = session.messages[0]!;
+  assert.equal(m.triggerSource, 'mailbox');
+  assert.equal(m.secret, true);
+  assert.equal(m.toolCalls?.length, 30);
+  assert.equal(m.toolCalls?.[0]?.summary?.length, 300);
+  assert.equal(m.fileSummaries?.[0]?.summary.length, 1000);
+  assert.deepEqual(normalizeAssistantSessionDoc(session), session);
 });

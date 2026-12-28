@@ -166,6 +166,17 @@ class ContextAndCacheTests(unittest.TestCase):
             "ses_ds_1",
         )
 
+        hot = build_prompt_plan(route=ds, user_text="用户新问题", run_id="r", session_doc=sdoc,
+                                board_doc={}, now_epoch=t_10m, board_external_changes={
+                                    "fromVersion": 1, "toVersion": 2, "latestText": "新" * 7900 + "末尾",
+                                    "commits": [{"version": 2, "summary": "调整", "writer": {"kind": "dreamer"},
+                                                 "diff": "-before\n+after"}],
+                                })
+        self.assertEqual(hot.resume_session_id, "ses_ds_1")
+        for part in ("<shareboard_external_changes>", "dreamer", "调整", "-before\n+after", "末尾"):
+            self.assertIn(part, hot.prompt)
+        self.assertLess(hot.prompt.index("</shareboard_external_changes>"), hot.prompt.index("用户新问题"))
+
         # After 2 hours (7200s): agy (>3600s) expires -> new session; DeepSeek (<12h) still warm resumes!
         t_2h = base_epoch + 7200
         self.assertIsNone(
@@ -204,7 +215,12 @@ class ContextAndCacheTests(unittest.TestCase):
         self.assertIn("Neon建议采用三层缓存。", plan.prompt)
 
     def test_board_and_compact_extraction(self):
-        txt, board = extract_board_update("这是正常回复。\n<board_update>\n- 新目标：上线 3A\n</board_update>")
+        txt, board, summary = extract_board_update("这是正常回复。\n<board_update>\n- 新目标：上线 3A\n</board_update>")
+        self.assertIsNone(summary)
+        quoted = '示例 `<board_update summary="foo">X</board_update>`'
+        self.assertEqual(extract_board_update(quoted), (quoted, None, None))
+        self.assertEqual(extract_board_update(quoted + '\n<board_update summary="实际更新">Y</board_update>'),
+                         (quoted, "Y", "实际更新"))
         self.assertEqual(txt, "这是正常回复。")
         self.assertEqual(board, "- 新目标：上线 3A")
         cs = extract_compact_summary("<compact_summary>浓缩摘要123</compact_summary>\n<board_update>B</board_update>")
@@ -217,7 +233,7 @@ class ContextAndCacheTests(unittest.TestCase):
             "- 第二段正文必须完整保留。\n\n"
             "<board_update>\n# 全局态势板\n- 干净内容\n</board_update>\n"
         )
-        txt, board = extract_board_update(reply)
+        txt, board, summary = extract_board_update(reply)
         self.assertEqual(
             txt,
             "- 禁用后台 `<board_update>` 直写、以及并行调度。\n- 第二段正文必须完整保留。",
@@ -226,7 +242,7 @@ class ContextAndCacheTests(unittest.TestCase):
 
         # Fenced example without trailing real block must not be extracted
         fenced = "用法示例：\n```xml\n<board_update>\n示例\n</board_update>\n```\n以上。"
-        txt2, board2 = extract_board_update(fenced)
+        txt2, board2, _ = extract_board_update(fenced)
         self.assertEqual(txt2, fenced)
         self.assertIsNone(board2)
 

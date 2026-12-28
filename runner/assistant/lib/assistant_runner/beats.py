@@ -31,6 +31,7 @@ import urllib.request
 from .adapters import CliBinaries, QuotaChecker, run_cli_turn
 from .context import (
     IMAGE_ATTACHMENT_MIMES,
+    board_changes_block,
     build_compact_prompt,
     build_prompt_plan,
     extract_board_update,
@@ -432,7 +433,7 @@ class BeatsDaemon:
             while not cancel.is_set():
                 await asyncio.sleep(0.5)
                 try:
-                    resp = await self.bff.post("event", {"runId": run_id, "type": "ping"}, timeout=8.0)
+                    resp = await self.bff.post("event", {"agentId": job.get("agentId"), "runId": run_id, "type": "ping"}, timeout=8.0)
                     if resp.get("cancelRequested") or self._stop:
                         cancel.set()
                 except Exception:
@@ -446,7 +447,7 @@ class BeatsDaemon:
                 await self._execute_turn_job(job, run_id, cancel)
         except (OSError, ValueError) as exc:
             self._log("execution_error", runId=run_id, error=type(exc).__name__)
-            await self.bff.post("complete", {"runId": run_id, "kind": kind, "status": "error",
+            await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "kind": kind, "status": "error",
                                              "error": f"本地执行失败：{type(exc).__name__}"})
         finally:
             task.cancel()
@@ -465,7 +466,7 @@ class BeatsDaemon:
                 effective_route = next((r for r in sorted(ROUTE_SPECS, key=lambda r: not r.default)
                                         if r.cli != "agy" and self.bins.is_available(r.cli)), None)
                 if effective_route is None:
-                    await self.bff.post("complete", {"runId": run_id, "status": "error", "error": reason})
+                    await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "status": "error", "error": reason})
                     return
                 fallback_notice = f"> [安全额度保护：{reason}，本轮已自动切换至 {effective_route.label} 执行]\n\n"
 
@@ -473,7 +474,7 @@ class BeatsDaemon:
             await self.bff.post(
                 "complete",
                 {
-                    "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id,
                     "status": "error",
                     "content": "",
                     "error": f"本机未安装或无权限执行 CLI：{effective_route.cli}",
@@ -500,7 +501,7 @@ class BeatsDaemon:
                 r_pre = await self.bff.post(
                     "event",
                     {
-                        "runId": run_id,
+                        "agentId": job.get("agentId"), "runId": run_id,
                         "type": "status",
                         "detail": "正在同步附件至工作区…",
                         "routeUsed": effective_route.id,
@@ -526,6 +527,7 @@ class BeatsDaemon:
             run_id=run_id,
             session_doc=session_doc,
             board_doc=board_doc,
+            board_external_changes=job.get("boardExternalChanges"),
             force_new_session=bool(job.get("forceNewSession")),
             staged_attachments=staged_attachments,
         )
@@ -553,7 +555,7 @@ class BeatsDaemon:
                 resp = await self.bff.post(
                     "event",
                     {
-                        "runId": run_id,
+                        "agentId": job.get("agentId"), "runId": run_id,
                         "type": "status",
                         "detail": f"正在通过 {effective_route.label} 思考…",
                         "routeUsed": effective_route.id,
@@ -579,7 +581,7 @@ class BeatsDaemon:
                 try:
                     r = await self.bff.post(
                         "event",
-                        {"runId": run_id, "type": "status", "detail": st_text},
+                        {"agentId": job.get("agentId"), "runId": run_id, "type": "status", "detail": st_text},
                         timeout=10.0,
                     )
                     if r.get("cancelRequested"):
@@ -592,7 +594,7 @@ class BeatsDaemon:
                 try:
                     r = await self.bff.post(
                         "event",
-                        {"runId": run_id, "type": "delta", "text": joined},
+                        {"agentId": job.get("agentId"), "runId": run_id, "type": "delta", "text": joined},
                         timeout=10.0,
                     )
                     if r.get("cancelRequested"):
@@ -618,6 +620,7 @@ class BeatsDaemon:
                 plan = build_prompt_plan(
                     **self.prompt_options, route=effective_route, user_text=user_text, run_id=run_id,
                     session_doc=session_doc, board_doc=board_doc, force_new_session=True,
+                    board_external_changes=job.get("boardExternalChanges"),
                     staged_attachments=staged_attachments,
                 )
                 res = await run_plan(plan)
@@ -627,7 +630,7 @@ class BeatsDaemon:
 
         if cancel.is_set():
             res.status = "canceled"
-        clean_content, board_update = extract_board_update(res.content)
+        clean_content, board_update, board_summary = extract_board_update(res.content)
         if fallback_notice and clean_content and not clean_content.startswith("> [安全额度保护"):
             clean_content = fallback_notice + clean_content
 
@@ -649,7 +652,7 @@ class BeatsDaemon:
         await self.bff.post(
             "complete",
             {
-                "runId": run_id,
+                "agentId": job.get("agentId"), "runId": run_id,
                 "status": res.status,
                 "content": clean_content,
                 "error": res.error,
@@ -657,6 +660,7 @@ class BeatsDaemon:
                 "routeLabel": effective_route.label,
                 "cliSessionUpdate": cli_session_update,
                 "boardUpdate": board_update if res.status == "done" else None,
+                "boardSummary": board_summary if res.status == "done" else None,
                 "usage": res.usage,
             },
             timeout=25.0,
@@ -683,7 +687,7 @@ class BeatsDaemon:
             await self.bff.post(
                 "complete",
                 {
-                    "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id,
                     "kind": "compact",
                     "status": "done",
                     "content": str(session_doc.get("compactSummary") or ""),
@@ -700,12 +704,15 @@ class BeatsDaemon:
             **self.prompt_options,
             turns_to_compact=new_turns,
             existing_summary=str(session_doc.get("compactSummary") or ""),
-            board_text=str(board_doc.get("content") or ""),
+            board_text=str(board_doc.get("text", board_doc.get("content")) or ""),
         )
+        changes = board_changes_block(job.get("boardExternalChanges"))
+        if changes:
+            prompt += "\n\n" + changes
         if compact_route.cli == "agy":
             allowed, reason = self.quota.check_agy_allowed(await self.quota.get_snapshot())
             if not allowed:
-                await self.bff.post("complete", {"kind": "compact", "runId": run_id, "status": "error", "error": reason})
+                await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "status": "error", "error": reason})
                 return
         res = await run_cli_turn(
             route=compact_route,
@@ -717,25 +724,25 @@ class BeatsDaemon:
             should_cancel=lambda: cancel.is_set() or self._stop,
         )
         if cancel.is_set() or res.status == "canceled":
-            await self.bff.post("complete", {"kind": "compact", "runId": run_id, "status": "canceled"})
+            await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "status": "canceled"})
             return
         if res.status != "done" or not extract_compact_summary(res.content):
             await self.bff.post(
                 "complete",
                 {
-                    "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id,
                     "kind": "compact",
                     "status": "error",
                     "error": res.error or "上下文压缩失败",
                 },
             )
             return
-        _, board_update = extract_board_update(res.content)
+        _, board_update, board_summary = extract_board_update(res.content)
         summary = extract_compact_summary(res.content) or str(session_doc.get("compactSummary") or "")
         await self.bff.post(
             "complete",
             {
-                "runId": run_id,
+                "agentId": job.get("agentId"), "runId": run_id,
                 "kind": "compact",
                 "status": "done",
                 "content": summary,
@@ -747,6 +754,7 @@ class BeatsDaemon:
                     "resetCliSessions": True,
                 },
                 "boardUpdate": board_update if res.status == "done" else None,
+                "boardSummary": board_summary if res.status == "done" else None,
                 "usage": res.usage,
             },
         )
