@@ -813,6 +813,45 @@ test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）
   }
 });
 
+test('Assistant 态势板在初始加载和失败时禁止编辑，重试后使用真实版本与正文', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page } = await createMobileContext(world);
+  const key = 'assistant_shareboard_cloud-main.json';
+  world.vault.seed(key, { text: '第一版' });
+  world.vault.seed(key, { text: '第二版' });
+  const gate = Promise.withResolvers();
+  try {
+    // Keep SSE from supplying a valid snapshot while the initial GET is stalled.
+    await page.addInitScript(() => { window.EventSource = undefined; });
+    await page.route('**/api/ai-desk/assistant/state*', async route => {
+      await gate.promise;
+      await route.fulfill({ status: 503, json: { ok: false, message: '加载失败' } });
+    }, { times: 1 });
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
+    const open = page.getByRole('button', { name: '态势板 (Board)' });
+    await open.waitFor({ state: 'visible' });
+    assert.ok(await open.isDisabled());
+    gate.resolve();
+    const retry = page.getByRole('button', { name: '重试', exact: true });
+    await retry.waitFor({ state: 'visible' });
+    assert.ok(await open.isDisabled());
+    await retry.click();
+    await open.click();
+    const input = page.locator('#assistant-board-input');
+    assert.equal(await input.inputValue(), '第二版');
+    await input.fill('第三版');
+    const put = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/assistant/board'));
+    await page.getByRole('button', { name: '保存态势板' }).click();
+    assert.equal((await put).postDataJSON().ifVersion, 2);
+    await input.waitFor({ state: 'hidden' });
+    assert.equal(world.vault.readDecrypted(key).text, '第三版');
+  } finally {
+    gate.resolve();
+    await context.close();
+    await world.close();
+  }
+});
+
 test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输出 + KaTeX、IME 防误触、中途停止、态势板编辑与 /ai-desk/assistant 刷新直达', async () => {
   const world = await startAiDeskWorld({ staticDir: DIST_DIR });
 

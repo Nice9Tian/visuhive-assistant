@@ -429,7 +429,7 @@ export function AssistantView({
   const [compactSummary, setCompactSummary] = useState<string>('');
   const [compactCursor, setCompactCursor] = useState<number>(0);
   const [board, setBoard] = useState<AssistantBoardDoc>({
-    version: 1,
+    version: 0,
     updatedAt: '',
     content: '',
   });
@@ -525,7 +525,7 @@ export function AssistantView({
       setSelectedRoute(snap.session?.selectedRoute || DEFAULT_ASSISTANT_ROUTE);
       setCompactSummary(snap.session?.compactSummary || '');
       setCompactCursor(Number(snap.session?.compactCursor) || 0);
-      setBoard(snap.board || { version: 1, updatedAt: '', content: '' });
+      setBoard(snap.board || { version: 0, updatedAt: '', content: '' });
       if (Array.isArray(snap.schedules)) {
         setSchedules(snap.schedules);
       }
@@ -1126,12 +1126,14 @@ export function AssistantView({
     }
   }, [clearing, csrfToken, onFlashStatus]);
 
+  const boardUnavailable = loading || Boolean(loadError);
   const handleOpenBoard = useCallback(() => {
+    if (boardUnavailable) return;
     setBoardBaseVersion(board.version);
     setBoardDraft(board.content);
     setBoardError(null);
     setBoardOpen(true);
-  }, [board.content, board.version]);
+  }, [board.content, board.version, boardUnavailable]);
 
   const handleSaveBoard = useCallback(async () => {
     if (boardSaving) return;
@@ -1261,6 +1263,7 @@ export function AssistantView({
             <button
               type="button"
               className="btn btn--secondary btn--xs"
+              disabled={boardUnavailable}
               onClick={handleOpenBoard}
             >
               态势板 (Board)
@@ -1364,6 +1367,7 @@ export function AssistantView({
                 <button
                   type="button"
                   className="btn btn--secondary btn--compact"
+                  disabled={boardUnavailable}
                   onClick={handleOpenBoard}
                 >
                   查看当前态势板
