@@ -11,6 +11,7 @@ import {
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
   MAX_ASSISTANT_MESSAGES,
+  ASSISTANT_TOPICS, normalizeAssistantSessionDoc, projectSessionForRunner,
 } from '../../assistant/src/protocol/index.ts';
 import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
@@ -1816,4 +1817,38 @@ test('P4 达到消息上限自动淘汰保密轮也不会遗留文件锁', async
   const restored = vault.readDecrypted('files.json').files[0];
   assert.equal(restored.assistantLocks, undefined);
   assert.equal(restored.access, 'secret');
+});
+
+test('P4 独立 MCP 历史投影与 Runner 协议一致：主题白名单、路由、附件与混合保密轮', async t => {
+  const { vault, api } = await agentFixture(t);
+  const ref = { fileId: 'file_abcd', fileName: 'public.pdf', size: 7, mimeType: 'application/pdf',
+    title: 'public title', group: 'temp', unknown: 'hidden-extra' };
+  const summary = { fileId: ref.fileId, summary: 'public\nreport', unknown: 'hidden-extra' };
+  const messages = [
+    ...ASSISTANT_TOPICS.map((topic, i) => ({
+      role: i % 2 ? 'assistant' : 'user', secret: true, content: 'hidden-body',
+      redactedContent: i % 2 ? `[保密回复：${topic}]` : topic, routeLabel: 'hidden-label',
+      attachments: [ref], fileSummaries: [summary], toolCalls: [{ name: 'hidden-tool' }],
+    })),
+    ...DEFAULT_ASSISTANT_ROUTES.map(({ id }) => ({ role: 'assistant', route: id, content: 'ok' })),
+    { role: 'assistant', attachments: [null, ref, ref], fileSummaries: [summary, summary] },
+    { role: 'user', runId: 'mixed', content: 'shown', attachments: [{ ...ref, fileName: 'hidden-file' }] },
+    { role: 'assistant', runId: 'mixed', secret: true, redactedContent: '[保密回复：张三住址]' },
+  ].map((m, i) => ({ id: `m${i}`, runId: `r${i}`, createdAt: new Date(i * 1000).toISOString(), ...m }));
+  const doc = { messages, compactCursor: '8', compactSummary: 'hidden-summary' };
+  vault.seed(assistantSessionKey(), doc);
+  const expected = projectSessionForRunner(normalizeAssistantSessionDoc(doc));
+  const result = await api('history', { limit: 50, includeSecret: true });
+  assert.equal(result.compactCursor, expected.compactCursor);
+  assert.deepEqual(result.messages, expected.messages.map((m, i) => {
+    const { id, runId, role, createdAt, route, content } = m;
+    const row = { sequence: i + 1, id, runId, role, createdAt, route, content };
+    for (const key of ['secret', 'routeLabel', 'attachments', 'fileSummaries']) {
+      if (m[key] !== undefined) row[key] = m[key];
+    }
+    return row;
+  }));
+  assert.doesNotMatch(JSON.stringify(result), /hidden|张三住址/);
+  assert.equal((await api('history', { query: 'hidden', before: messages.at(-1).id })).total, 0);
+  assert.equal((await api('history', { query: 'PUBLIC.PDF' })).total, 1);
 });

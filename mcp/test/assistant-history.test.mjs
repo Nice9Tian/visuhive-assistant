@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { readAssistantHistory } from '../assistant-history.mjs';
 import { createLocalBridge } from '../local-bridge.mjs';
 import { startWorld } from './fakes.mjs';
 
@@ -51,4 +55,53 @@ test('history: 跨助手限定账号、普通/内部 key 先投影再匹配，�
   const call = await bridge.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call',
     params: { name, arguments: { query: '盲搜词' } } });
   assert.match(call.result.content[0].text, /匹配 0 条/);
+});
+
+test('sparse checkout: 仅 mcp/ 和公共 SDK 可加载网关插件并调用脱敏回查', async t => {
+  // A fresh checkout root without assistant/ or web/. Only the installed SDK is
+  // resolved through the usual parent node_modules lookup (no symlinks needed).
+  const root = await mkdtemp(join(import.meta.dirname, '.sparse-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(import.meta.dirname, '..');
+  const pluginDir = join(root, 'mcp');
+  await mkdir(pluginDir);
+  for (const file of await readdir(source)) {
+    if (file.endsWith('.mjs') || file === 'package.json') {
+      await copyFile(join(source, file), join(pluginDir, file));
+    }
+  }
+  const { createAssistantPlugin } = await import(pathToFileURL(join(pluginDir, 'index.mjs')).href);
+  const plugin = createAssistantPlugin();
+  assert.equal(plugin.namespace, 'assistant');
+  const history = plugin.tools.find(tool => tool.name === name);
+  assert.equal(history.annotations.readOnlyHint, true);
+  const reads = [];
+  const vault = { async read(key) {
+    reads.push(key);
+    if (key !== 'assistant_session.json') return { exists: false, version: 0 };
+    return { exists: true, payload: { messages: [
+      { id: 'u', runId: 'r', role: 'user', content: 'private', secret: true, redactedContent: '上海张三' },
+      { id: 'a', runId: 'r', role: 'assistant', content: 'ok', fileSummaries: [{ fileId: 'file_abcd', summary: 'private' }] },
+    ] } };
+  } };
+  const output = await history.handler({}, { vault });
+  assert.deepEqual(reads, ['assistant_session_cloud-main.json', 'assistant_session.json']);
+  assert.match(output, /\[保密提问\]/);
+  assert.doesNotMatch(output, /private|上海张三|file_abcd/);
+  assert.match(await history.handler({ query: 'private' }, { vault }), /匹配 0 条/);
+});
+
+test('history: 非法 agentId 不读 Vault，兄弟助手缺档或默认助手已删除均不得回读旧会话', async () => {
+  const reads = [];
+  const vault = { async read(key) {
+    reads.push(key);
+    return { exists: false, version: key === 'assistant_session_cloud-main.json' ? 3 : 0 };
+  } };
+  for (const agentId of ['.', 'A0', 'a', 'aa/b', 'a'.repeat(49), ['win-pc']]) {
+    await assert.rejects(readAssistantHistory(vault, { agentId }), TypeError);
+  }
+  assert.deepEqual(reads, []);
+  assert.equal((await readAssistantHistory(vault, { agentId: 'win-pc' })).total, 0);
+  assert.equal((await readAssistantHistory(vault)).total, 0);
+  assert.deepEqual(reads, ['assistant_session_win-pc.json', 'assistant_session_cloud-main.json']);
 });
