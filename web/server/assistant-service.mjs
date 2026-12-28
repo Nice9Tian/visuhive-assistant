@@ -2126,12 +2126,16 @@ export function createAssistantService({
           if (!targets.length || ids.length && targets.length !== ids.length) {
             throw new HttpError(404, 'message-not-found', '未找到指定消息。');
           }
-          if (session.messages.some(m => m.status === 'running' || m.status === 'pending' && targets.some(t => t.runId === m.runId))) {
+          // Only mutate the targets and their locks. Both views need whole turns so a
+          // private sibling also suppresses stale attachments, summaries and tool calls.
+          const affectedRuns = new Set(targets.map(m => m.runId));
+          const affected = session.messages.filter(m => affectedRuns.has(m.runId));
+          if (session.messages.some(m => m.status === 'running' || (m.status === 'pending' && affectedRuns.has(m.runId)))) {
             throw new HttpError(409, 'run-in-progress', '请先停止进行中的回复。');
           }
           const changed = targets.filter(m => body.secret
             ? !m.secret || body.regenerate === true || m.desensitizeStatus === 'error' : m.secret);
-          if (!changed.length) return { skipWrite: true, targets };
+          if (!changed.length) return { skipWrite: true, targets, affected };
           if (body.secret) await updateTempAttachmentLocks(auth, tempAttachmentRefs(changed), 'lock');
           for (const msg of changed) {
             if (body.secret) markSecret(msg);
@@ -2143,16 +2147,16 @@ export function createAssistantService({
             }
           }
           invalidateSnapshots(session, bucket);
-          return { targets };
+          return { targets, affected };
         });
         if (!result.skipWrite) {
           for (const live of bucket.liveRuns.values()) {
             if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
           }
-          secretChanged(bucket, result.session, result.targets);
+          secretChanged(bucket, result.session, result.affected);
         }
         if (!body.secret) await updateTempAttachmentLocks(auth, tempAttachmentRefs(result.targets), 'unlock');
-        return { ok: true, messages: projectAssistantMessages(result.targets, reveal) };
+        return { ok: true, messages: projectAssistantMessages(result.affected, reveal) };
       });
     });
     sendJson(res, 200, result);

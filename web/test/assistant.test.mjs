@@ -1694,6 +1694,69 @@ test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先
   assert.equal(vault.readDecrypted('files.json').files[0].access, 'normal');
 });
 
+test('P4 单条解除保密：HTTP 与双 SSE 按整轮投影，不泄露关联摘要或解开兄弟附件锁', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  vault.seed(assistantSessionKey(), { messages: [
+    { id: 'u', runId: 'r', role: 'user', content: 'private-question',
+      attachments: [{ fileId: file.id, fileName: file.fileName, group: 'temp', size: file.size }] },
+    { id: 'a', runId: 'r', role: 'assistant', content: 'released reply',
+      fileSummaries: [{ fileId: file.id, summary: 'private-summary' }], toolCalls: [{ name: 'private-tool' }] },
+    { id: 'other', runId: 'other', role: 'user', content: 'unrelated' },
+  ] });
+  await api('messages/secret', { runId: 'r', secret: true });
+  const streams = await Promise.all(['', '?includeSecret=1'].map(q => openSseStream(world.bffOrigin, world.sessionToken, q)));
+  t.after(() => Promise.all(streams.map(s => s.close())));
+  const unlocked = await api('messages/secret', { messageIds: ['a'], secret: false, includeSecret: true });
+  const [normal, revealed] = await Promise.all(streams.map(s => s.waitForEvent(e => e.event === 'messages_secret_changed')));
+  assert.doesNotMatch(JSON.stringify(normal.data), /private|attachments|fileSummaries|toolCalls|unrelated/);
+  assert.deepEqual(normal.data.messages, (await api('messages')).messages.slice(0, 2));
+  assert.equal(normal.data.messages[0].content, '[保密提问]');
+  assert.equal(normal.data.messages[1].content, 'released reply');
+  assert.deepEqual(unlocked.messages, revealed.data.messages);
+  assert.deepEqual(unlocked.messages, (await api('messages?includeSecret=1')).messages.slice(0, 2));
+  assert.equal(unlocked.messages[0].attachments[0].fileName, 'private.txt');
+  assert.equal(unlocked.messages[1].fileSummaries[0].summary, 'private-summary');
+  assert.equal(unlocked.messages[1].toolCalls[0].name, 'private-tool');
+  assert.deepEqual(vault.readDecrypted('files.json').files[0].assistantLocks, ['cloud-main:u']);
+  // No-op updates still need the sibling for a consistent response, without another write.
+  const version = vault.getMeta(assistantSessionKey()).version;
+  const retry = await api('messages/secret', { messageIds: ['u'], secret: true });
+  assert.deepEqual(retry.messages, normal.data.messages);
+  assert.equal(vault.getMeta(assistantSessionKey()).version, version);
+
+  // Once the final restriction is removed the public sibling's details must be restored too.
+  await api('messages/secret', { messageIds: ['u'], secret: false, includeSecret: true });
+  const restored = await streams[0].waitForEvent(e => e.event === 'messages_secret_changed' && !e.data.messages[0].secret);
+  assert.deepEqual(restored.data.messages, (await api('messages')).messages.slice(0, 2));
+  assert.equal(restored.data.messages[1].fileSummaries[0].summary, 'private-summary');
+  assert.equal(vault.readDecrypted('files.json').files[0].assistantLocks, undefined);
+});
+
+test('P4 仅保密此条：跨轮选择只修改目标，普通 HTTP 与 SSE 替换完整受影响轮次', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  vault.seed(assistantSessionKey(), { messages: [
+    { id: 'u1', runId: 'r1', role: 'user', content: 'private-question' },
+    { id: 'a1', runId: 'r1', role: 'assistant', content: 'answer', toolCalls: [{ name: 'private-tool' }] },
+    { id: 'other', runId: 'other', role: 'user', content: 'unrelated' },
+    { id: 'u2', runId: 'r2', role: 'user', content: 'question',
+      attachments: [{ fileId: 'file_abcd', fileName: 'private.txt', size: 7 }] },
+    { id: 'a2', runId: 'r2', role: 'assistant', content: 'private-answer' },
+  ] });
+  const stream = await openSseStream(world.bffOrigin, world.sessionToken);
+  t.after(() => stream.close());
+  const locked = await api('messages/secret', { messageIds: ['a2', 'u1'], secret: true });
+  const event = await stream.waitForEvent(e => e.event === 'messages_secret_changed');
+  assert.deepEqual(locked.messages.map(m => m.id), ['u1', 'a1', 'u2', 'a2']);
+  assert.deepEqual(locked.messages.map(m => m.content), ['[保密提问]', 'answer', 'question', '[保密回复]']);
+  assert.deepEqual(event.data.messages, locked.messages);
+  assert.doesNotMatch(JSON.stringify(locked), /private|unrelated|attachments|toolCalls/);
+  const stored = vault.readDecrypted(assistantSessionKey()).messages;
+  assert.deepEqual(stored.filter(m => m.secret).map(m => m.id), ['u1', 'a2']);
+  assert.equal(stored[1].toolCalls[0].name, 'private-tool');
+  assert.equal(stored[3].attachments[0].fileName, 'private.txt');
+});
+
 test('P4 旧轮上锁：孤儿认领、解锁与迟到回写、清空热缓存与压缩底座', async t => {
   const { api, world, turn, vault } = await agentFixture(t);
   world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
