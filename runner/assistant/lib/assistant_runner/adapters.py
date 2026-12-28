@@ -213,7 +213,9 @@ def build_cli_invocation(
         env["TMPDIR"] = oc_tmp
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
-        argv = [bins.opencode, "run", "-m", route.model, "--format", "json", "--archived", "--auto"]
+        argv = [bins.opencode, "run", "--format", "json", "--archived", "--auto"]
+        if route.model:
+            argv.extend(["-m", route.model])
         if resume_session_id:
             argv.extend(["-s", resume_session_id])
         for item in valid_files:
@@ -471,8 +473,10 @@ class StreamParser:
             if isinstance(ev.get("usage"), dict):
                 self.usage = ev["usage"]
         elif etype in ("error", "turn.failed"):
-            err = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("error")
-            self.error = str(err or "codex 执行失败")
+            detail = ev.get("error")
+            if isinstance(detail, dict):
+                detail = detail.get("message")
+            self.error = str(ev.get("message") or detail or "codex 执行失败")
 
     def build_result(self, returncode: int, stderr_text: str) -> TurnResult:
         assembled = "".join(self.chunks).strip()

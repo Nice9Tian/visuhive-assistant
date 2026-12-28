@@ -39,6 +39,18 @@ class ConfigurationTests(unittest.TestCase):
             os.environ["ASSISTANT_TZ"] = "Not/AZone"
             self.assertEqual(format_wall_time(0), "1970-01-01 00:00 UTC")
 
+    def test_opencode_optional_model(self):
+        from dataclasses import replace
+        from assistant_runner.adapters import build_cli_invocation
+        with tempfile.TemporaryDirectory() as tmp:
+            for model in ("", "demo"):
+                route = replace(resolve_route(None), model=model)
+                argv, *_ = build_cli_invocation(route, "hello", None, CliBinaries(), {"XDG_RUNTIME_DIR": tmp})
+                self.assertNotIn("", argv)
+                self.assertEqual("-m" in argv, bool(model))
+                if model:
+                    self.assertEqual(argv[argv.index("-m") + 1], model)
+
     def test_binary_override_and_path(self):
         from assistant_runner.adapters import build_cli_invocation, BASE_SAFE_PATH
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
@@ -256,6 +268,19 @@ class ParsersAndQuotaTests(unittest.TestCase):
         ok2, why2 = qc.check_agy_allowed(low_5h)
         self.assertFalse(ok2)
         self.assertIn("20%", why2)
+
+    def test_codex_error_messages(self):
+        for payload, expected in [
+            ({"type": "error", "message": "thread not found"}, "thread not found"),
+            ({"type": "turn.failed", "error": {"message": "nested"}}, "nested"),
+            ({"type": "error", "error": "other"}, "other"),
+        ]:
+            with self.subTest(payload=payload):
+                parser = StreamParser("codex")
+                parser.feed_line(json.dumps(payload))
+                result = parser.build_result(1, "")
+                self.assertEqual(result.status, "error")
+                self.assertEqual(result.error, expected)
 
     def test_all_four_cli_ndjson_parsers(self):
         # 1. OpenCode
@@ -572,6 +597,16 @@ class ScheduleMigrationAndHarnessTests(unittest.TestCase):
             conn.close()
             self.assertEqual(st, "paused")
             self.assertIn("Migrated", out)
+
+    def test_schedule_cooldown_prunes_expired_and_removed_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = BeatsDaemon(bff=BffClient("https://example.org", TEST_KEY), workdir=tmp)
+            daemon._update_schedules([{"id": "due", "status": "active", "nextRunAt": "1970-01-01T00:00:05Z"}])
+            daemon._triggered_cooldown = {"due": 30.0, "removed": 60.0}
+            self.assertIsNone(daemon._find_due_schedule(29.0))
+            self.assertEqual(daemon._triggered_cooldown, {"due": 30.0})
+            self.assertEqual(daemon._find_due_schedule(30.0)["id"], "due")
+            self.assertEqual(daemon._triggered_cooldown, {})
 
     def test_beats_daemon_triggers_due_schedule_and_executes_job(self):
         with tempfile.TemporaryDirectory() as tmp:

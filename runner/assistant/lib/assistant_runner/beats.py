@@ -758,6 +758,11 @@ class BeatsDaemon:
 
     def _find_due_schedule(self, now_epoch: float | None = None) -> dict | None:
         now_ts = now_epoch if now_epoch is not None else time.time()
+        active_ids = {s["id"] for s in self._schedules if s.get("status") == "active"}
+        self._triggered_cooldown = {
+            sid: until for sid, until in self._triggered_cooldown.items()
+            if until > now_ts and sid in active_ids
+        }
         due: list[tuple[float, dict]] = []
         for s in self._schedules:
             if s.get("status") != "active":
