@@ -2007,3 +2007,288 @@ test('P4 独立 MCP 历史投影与 Runner 协议一致：主题白名单、路�
   assert.equal((await api('history', { query: 'hidden', before: messages.at(-1).id })).total, 0);
   assert.equal((await api('history', { query: 'PUBLIC.PDF' })).total, 1);
 });
+
+// P5: exercise the public routes and the encrypted session (not just the pure
+// transitions). Concurrent pollers must never consume the same work twice.
+async function poolFixture(t, options) {
+  const { vault, api, world } = await agentFixture(t, options);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const session = () => vault.readDecrypted(assistantSessionKey());
+  const post = content => api('messages', { content }, 201);
+  const poll = async () => (await api('runner/poll', { timeoutMs: 0,
+    runnerInfo: { concurrent: true, cacheLedger: true } })).job;
+  const claim = async text => {
+    const { runId } = await post(text);
+    const job = await poll();
+    assert.equal(job.runId, runId);
+    return job;
+  };
+  const identity = ({ runId, runGrant }) => ({ runId, runGrant });
+  const event = (job, type = 'ping', text) => api('runner/event', { ...identity(job), type, text,
+    ...(type === 'tool' ? { toolCall: { id: 't1', name: 'lookup' } } : {}) });
+  const complete = (job, content, extra) => api('runner/complete', { ...identity(job), kind: job.kind,
+    status: 'done', content, ...extra });
+  const steer = (bgId, message, mode = 'followup') => api('bg_steer', { bgId, message, mode });
+  const compact = async () => {
+    const { runId } = await api('compact', {});
+    const job = await poll();
+    assert.equal(job.kind, 'compact');
+    assert.equal(job.runId, runId);
+    return job;
+  };
+  return { world, api, session, vault, post, poll, claim, event, complete, steer, compact, identity };
+}
+
+test('P5 M0..M5: merge pending + unproductive claim, fence stale deltas/completion, overflow queues once', async t => {
+  const { api, session, post, poll, event, complete } = await poolFixture(t, { assistantBackgroundLimit: 1 });
+  const { runId } = await post('M0');
+  for (const text of ['M1', 'M2']) assert.equal((await post(text)).runId, runId);
+  const first = await poll();
+  assert.equal(first.userMessage.content, 'M0\n\nM1\n\nM2');
+  await event(first, 'status', 'starting');
+  await post('M3');
+  await post('M4');
+  await post('M5');
+  assert.ok((await event(first, 'delta', 'obsolete')).cancelRequested);
+  await complete(first, 'obsolete', { boardUpdate: 'bad' });
+  const jobs = (await Promise.all([poll(), poll(), poll()])).filter(Boolean);
+  assert.equal(jobs.length, 1);
+  const [job] = jobs;
+  assert.equal(job.assistantMessageId, first.assistantMessageId);
+  assert.notEqual(job.runId, runId);
+  assert.equal(job.userMessage.content, ['M0','M1','M2','M3','M4','M5'].join('\n\n'));
+  assert.equal(session().activeBackgrounds.length, 0);
+  assert.equal(session().messages.length, 7);
+  assert.equal((await api('board')).board.content, '');
+  await event(job, 'tool');
+  const { bgId } = await api('bg_spawn', { instruction: 'busy' });
+  await api('bg_spawn', { instruction: 'overflow' }, 409);
+  const next = await post('queued1');
+  assert.equal((await post('queued2')).runId, next.runId);
+  assert.equal((await poll()).bgId, bgId);
+  assert.equal(await poll(), null);
+  await complete(job, 'first');
+  assert.equal((await poll()).userMessage.content, 'queued1\n\nqueued2');
+  assert.equal(session().interactEpoch, 1);
+});
+
+test('P5 tool-only demotion, followup FIFO, interrupt + resume, busy Inbox, already_completed before delivery', async t => {
+  const { api, world, session, claim, poll, complete, event, steer, identity } = await poolFixture(t);
+  const stream = await openSseStream(world.bffOrigin, world.sessionToken);
+  t.after(() => stream.close());
+  const old = await claim('research');
+  await event(old, 'tool');
+  const current = await claim('also check X');
+  const [bg] = current.session.activeBackgrounds;
+  assert.equal(bg.kind, 'demoted');
+  assert.equal(bg.toolSteps, 1);
+  assert.equal(current.interactEpoch, 2);
+  assert.ok(!session().messages.some(m => m.id === old.assistantMessageId));
+  await api('runner/bg_list', identity(old), 403);
+  await api('runner/bg_list', { ...identity(current), runGrant: 'wrong' }, 403);
+  await api('runner/bg_steer', { ...identity(current), bgId: bg.bgId, message: 'one', mode: 'followup' });
+  await steer(bg.bgId, 'two');
+  assert.equal((await event(old)).cancelRequested, false);
+  const cliSessionUpdate = { route: old.route, sessionId: 'work' };
+  await complete(old, 'draft', { boardUpdate: 'wrong', cliSessionUpdate });
+  await complete(old, 'duplicate', { boardUpdate: 'also wrong' });
+  const step = await poll();
+  assert.equal(step.userMessage.content, 'one\n\ntwo');
+  assert.equal(step.session.cliSessions[old.route].sessionId, 'work');
+  assert.equal(step.session.messages.length, 0);
+  await steer(bg.bgId, 'change direction', 'interrupt');
+  assert.ok((await event(step)).cancelRequested);
+  await complete(step, 'unfinished', { status: 'canceled', cliSessionUpdate });
+  const redo = await poll();
+  assert.equal(redo.userMessage.content, 'change direction');
+  assert.equal(redo.session.cliSessions[old.route].sessionId, 'work');
+  await event(current, 'delta', 'speaking');
+  await complete(redo, 'final\n<board_update>bad</board_update>', { boardUpdate: 'bad', cliSessionUpdate });
+  assert.equal(session().handoffInbox[0].message.content, 'final');
+  assert.equal(session().messages.at(-1).runId, current.runId);
+  assert.equal(session().messages.at(-1).status, 'running');
+  assert.equal(await poll(), null);
+  const late = await steer(bg.bgId, 'late');
+  assert.equal(late.status, 'already_completed');
+  assert.equal(late.finalOutput, 'final');
+  assert.equal((await api('board')).board.content, '');
+  await complete(current, 'forwarded', { boardUpdate: 'allowed' });
+  const final = session().messages.at(-1);
+  assert.equal(final.id, late.messageId);
+  assert.equal(final.content, 'final');
+  assert.equal(final.triggerSource, 'handoff');
+  assert.equal(final.handoffFromBgId, bg.bgId);
+  assert.equal(session().messages.length, 4);
+  assert.deepEqual(session().cliSessions, {});
+  assert.deepEqual(session().handoffInbox, []);
+  assert.deepEqual(session().pendingContextSync, [final.id]);
+  await stream.waitForEvent(e => e.event === 'complete' && e.data.message?.id === final.id);
+  assert.equal(await poll(), null);
+  assert.equal((await api('board')).board.content, 'allowed');
+  const next = await claim('next');
+  assert.deepEqual(next.session.pendingContextSync, [final.id]);
+  await complete(next, 'yes');
+  assert.deepEqual(session().pendingContextSync, []);
+});
+
+test('P5 streaming demotion finishes in place unless steered, late sync survives running Interact', async t => {
+  const { api, claim, poll, event, complete, session, steer } = await poolFixture(t);
+  const first = await claim('one');
+  await event(first, 'delta', 'start');
+  const second = await claim('two');
+  await event(first, 'delta', 'end');
+  assert.equal((await api('state')).session.messages[1].content, 'startend');
+  await complete(first, 'startend', { boardUpdate: 'forbidden', cliSessionUpdate: { route: first.route, sessionId: 'stale' } });
+  assert.equal(session().messages[1].status, 'done');
+  assert.equal(session().messages.length, 4);
+  assert.deepEqual(session().pendingContextSync, [first.assistantMessageId]);
+  await event(second, 'delta', 'partial');
+  const third = await claim('three');
+  const { bgId } = third.session.activeBackgrounds[0];
+  await steer(bgId, 'extra');
+  assert.equal(session().messages[3].status, 'canceled');
+  await complete(second, 'hidden');
+  await complete(third, 'third');
+  assert.deepEqual(session().pendingContextSync, []);
+  const last = await poll();
+  assert.equal(last.bgId, bgId);
+  await complete(last, 'finished');
+  const state = (await api('state')).session;
+  assert.deepEqual(state.messages.map(m => m.content), ['one','startend','two','partial','three','third','finished']);
+  assert.deepEqual(state.pendingContextSync, [state.messages.at(-1).id]);
+  assert.equal((await steer(bgId, 'late')).messageId, state.messages.at(-1).id);
+});
+
+test('P5 worker control: run-scoped tab leases across agents, cancel fencing, decision-only non-preemptive wake', async t => {
+  const { api, claim, poll, session, identity, complete, event } = await poolFixture(t);
+  const main = await claim('turn');
+  const { bgId } = await api('runner/bg_spawn', { ...identity(main), instruction: 'go', subdir: 'docs' });
+  await api('bg_spawn', { instruction: 'bad', subdir: '..' }, 400);
+  const job = await poll();
+  assert.equal(job.kind, 'worker');
+  assert.equal(job.subdir, 'docs');
+  await api('runner/bg_spawn', { ...identity(job), instruction: 'recurse' }, 403);
+  const tab = (caller, action, status = 200) => api('runner/tab', { ...identity(caller), pageId: '42', action,
+    agentId: caller.agentId }, status);
+  await tab(job, 'acquire');
+  assert.equal((await api('bg_list', {})).active[0].pageId, '42');
+  await tab(main, 'release', 403);
+  await tab(main, 'acquire', 409);
+  await api('messages', { content: 'other', agentId: 'beta' }, 201);
+  const other = (await api('runner/poll', { agentId: 'beta', timeoutMs: 0 })).job;
+  await tab(other, 'acquire', 409);
+  await api('bg_cancel', { bgId });
+  assert.ok((await event(job)).cancelRequested);
+  await complete(job, 'late', { boardUpdate: 'late' });
+  await tab(other, 'acquire');
+  await api('bg_spawn', { instruction: 'decide' });
+  const decision = await poll();
+  await complete(decision, 'question', { needInput: true });
+  assert.equal(session().messages.length, 2);
+  assert.equal(await poll(), null);
+  await complete(main, 'done');
+  const wake = await poll();
+  assert.equal(wake.triggerSource, 'handoff');
+  assert.equal(wake.userMessage.content, 'question');
+  assert.equal(session().messages.length, 3);
+  assert.equal(session().messages.at(-1).role, 'assistant');
+  await complete(wake, 'answer');
+  assert.equal(await poll(), null);
+});
+
+for (const mode of ['idle', 'yield', 'preempt']) test(`P5 snapshotMsgId: ${mode}, preserve delta and fence stale completion`, async t => {
+  const { claim, session, compact, complete, event, api } = await poolFixture(t);
+  const first = await claim('M0');
+  const update = sessionId => ({ cliSessionUpdate: { route: first.route, sessionId } });
+  await complete(first, 'A0', update('old'));
+  const snapshot = await compact();
+  const snapshotMsgId = first.assistantMessageId;
+  assert.equal(snapshot.snapshotMsgId, snapshotMsgId);
+  assert.equal(snapshot.session.messages.at(-1).id, snapshotMsgId);
+  assert.deepEqual(snapshot.session.cliSessions, {});
+  const active = await claim('M1');
+  await event(active, 'delta', 'A1');
+  if (mode === 'idle') await complete(active, 'A1', update('intervening'));
+  const finish = () => complete(snapshot, '', { compactUpdate: { compactSummary: 'base', snapshotMsgId,
+    compactCursor: 999, resetCliSessions: true }, ...update('compact-cli'), boardUpdate: 'bad' });
+  await finish();
+  if (mode !== 'idle') {
+    assert.equal(session().pendingBase.snapshotMsgId, snapshotMsgId);
+    assert.equal(session().cliSessions[first.route].sessionId, 'old');
+    assert.equal(session().interactEpoch, 1);
+    if (mode === 'yield') await complete(active, 'A1', update('intervening'));
+  }
+  const next = await claim('M2');
+  assert.equal(next.interactEpoch, 2);
+  assert.equal(next.session.compactSnapshotMsgId, snapshotMsgId);
+  assert.equal(next.session.compactCursor, 2);
+  assert.equal(next.session.compactSummary, 'base');
+  assert.deepEqual(next.session.cliSessions, {});
+  assert.equal(session().pendingBase, null);
+  assert.equal(next.session.messages[2].content, 'M1');
+  assert.equal(next.session.messages[3].content, 'A1');
+  await complete(next, 'A2', update('new'));
+  if (mode === 'preempt') await complete(active, 'A1 done', update('demoted'));
+  await finish();
+  assert.equal(session().cliSessions[first.route].sessionId, 'new');
+  assert.equal(session().interactEpoch, 2);
+  assert.equal((await api('board')).board.content, '');
+});
+
+test('P5 auto Compact singleton: snapshot survives sliding history, secret invalidates and requeues projected job', async t => {
+  const { vault, api, poll, session, complete, claim } = await poolFixture(t);
+  const messages = Array.from({ length: MAX_ASSISTANT_MESSAGES }, (_, i) => ({ id: `m${i}`, runId: `r${i >> 1}`,
+    role: i % 2 ? 'assistant' : 'user', content: `text-${i}`, ...(i % 2 ? { status: 'done' } : {}) }));
+  vault.seed(assistantSessionKey(), { messages });
+  const first = await poll();
+  assert.equal(first.kind, 'compact');
+  assert.equal(await poll(), null);
+  const next = await claim('new');
+  await complete(next, 'latest');
+  await complete(first, '', { compactUpdate: { compactSummary: 'short', snapshotMsgId: first.snapshotMsgId } });
+  assert.equal(session().compactCursor, MAX_ASSISTANT_MESSAGES - 2);
+  assert.deepEqual(session().messages.slice(-2).map(m => m.content), ['new','latest']);
+  await api('compact', {});
+  const stale = await poll();
+  await api('messages/secret', { messageId: first.snapshotMsgId, secret: true });
+  await complete(stale, '', { compactUpdate: { compactSummary: 'unsafe', snapshotMsgId: stale.snapshotMsgId } });
+  const redact = await poll();
+  assert.equal(redact.kind, 'desensitize');
+  await complete(redact, '', { targetRunId: redact.targetRunId });
+  const replacement = await poll();
+  assert.equal(replacement.kind, 'compact');
+  assert.notEqual(replacement.runId, stale.runId);
+  assert.doesNotMatch(JSON.stringify(replacement), /text-199|unsafe|short/);
+  assert.equal(session().pendingBase, null);
+});
+
+
+test('P5 pending and claimed Compact cancellation fence late successful updates', async t => {
+  const { api, claim, poll, complete, compact, session } = await poolFixture(t);
+  const front = await claim('first');
+  await complete(front, 'result', { cliSessionUpdate: { route: front.route, sessionId: 'keep' } });
+  const pending = await api('compact', {});
+  assert.equal((await api('cancel', { runId: pending.runId })).status, 'canceled');
+  assert.equal(await poll(), null);
+  const running = await compact();
+  await api('cancel', { runId: running.runId });
+  await complete(running, '', { compactUpdate: { compactSummary: 'stale', snapshotMsgId: running.snapshotMsgId } });
+  assert.equal(session().compactSummary, '');
+  assert.equal(session().cliSessions[front.route].sessionId, 'keep');
+  assert.deepEqual(session().activeBackgrounds, []);
+});
+
+test('P5 persisted mailbox wake is claimed once without a fake user message', async t => {
+  const { vault, session, poll, complete } = await poolFixture(t);
+  vault.seed(assistantSessionKey(), { handoffInbox: [{ triggerSource: 'mailbox', fromBgId: 'mail-1',
+    mailId: 'mail-1', fromAgentId: 'beta', summary: 'check task' }] });
+  const jobs = (await Promise.all([poll(), poll()])).filter(Boolean);
+  assert.equal(jobs.length, 1);
+  const [job] = jobs;
+  assert.equal(job.triggerSource, 'mailbox');
+  assert.equal(job.userMessage.content, 'check task');
+  assert.deepEqual(session().messages.map(m => m.role), ['assistant']);
+  await complete(job, 'ok');
+  assert.equal(await poll(), null);
+  assert.deepEqual(session().handoffInbox, []);
+});

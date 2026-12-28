@@ -10,6 +10,8 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
+from functools import wraps
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,159}")
@@ -121,13 +123,25 @@ def _erase(home: Path, kind: str, sid: str) -> None:
         _filter_index(base / 'history.jsonl', sid)
 
 
+def _locked(fn):
+    # Multiple streaming parsers record sessions on the event loop while
+    # reconcile/drain and SQLite cleanup run in the thread pool.
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with self._mutex:
+            return fn(self, *args, **kwargs)
+    return call
+
+
 class CacheLedger:
     def __init__(self, workdir: str, home: Path | None = None):
+        self._mutex = threading.RLock()
         self.home = (home or Path.home()).resolve()
         self.workdir = str(Path(workdir).resolve())
         scope = hashlib.sha256(os.fsencode(self.workdir)).hexdigest()[:24]
         self.path = self.home / '.local/state/assistant-runner' / f'cache-{scope}.json'
         self.entries = []
+        self._held = {}
         if self.path.exists() and _safe(self.path):
             entries = json.loads(self.path.read_text())
             self.entries = [e for e in entries if isinstance(e, dict) and e.get('workdir') == self.workdir
@@ -137,26 +151,44 @@ class CacheLedger:
     def _save(self):
         _write(self.path, json.dumps(self.entries).encode())
 
-    def record(self, agent: str, route, sid: str | None, disposable: bool = False):
+    @_locked
+    def record(self, agent: str, route, sid: str | None, disposable: bool = False, *, owner=None):
         if route.cli not in _KINDS or not isinstance(sid, str) or not _ID.fullmatch(sid):
             return
-        if any(e['sessionId'] == sid and e['cliKind'] == route.cli for e in self.entries):
-            return
+        if owner is not None:
+            self._held.setdefault(owner, set()).add((route.cli, sid))
+        for entry in self.entries:
+            if entry['sessionId'] == sid and entry['cliKind'] == route.cli:
+                if disposable and not entry['pending']:
+                    entry['pending'] = True
+                    self._save()
+                return
         self.entries.append(dict(agentId=agent, route=route.id, cliKind=route.cli, sessionId=sid,
                                  workdir=self.workdir, pending=disposable))
         self._save()
 
+    @_locked
+    def release(self, owner):
+        self._held.pop(owner, None)
+        self.drain()
+
+    def _busy(self, entry):
+        key = (entry['cliKind'], entry['sessionId'])
+        return any(key in handles for handles in self._held.values())
+
+    @_locked
     def reconcile(self, sync):
         if not isinstance(sync, dict) or not isinstance(sync.get('active'), list) or not sync.get('agentId'):
             return
         active = {(s.get('route'), s.get('sessionId')) for s in sync['active'] if isinstance(s, dict)}
         for e in self.entries:
-            if e.get('agentId') == sync['agentId'] and (e['route'], e['sessionId']) not in active:
+            if e.get('agentId') == sync['agentId'] and not self._busy(e) and (e['route'], e['sessionId']) not in active:
                 e['pending'] = True
         self.drain()
 
+    @_locked
     def drain(self):
-        pending = [e for e in self.entries if e.get('pending')]
+        pending = [e for e in self.entries if e.get('pending') and not self._busy(e)]
         if not pending:
             return
         self._save()  # survive SIGKILL / busy SQLite; idempotent on restart

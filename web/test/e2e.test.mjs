@@ -2747,6 +2747,8 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 1);
     await turn.click();
     await turn.getByText('取消保密', { exact: true }).waitFor();
+    // The mode toggles before the private state fetch replaces its placeholder.
+    await turn.getByText(/secret-value/).waitFor();
     assert.match(await turn.innerText(), /secret-value/);
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'true');
     await page.evaluate(() => {
@@ -2800,7 +2802,8 @@ for (const status of ['running', 'done']) {
       });
       await page.locator('#assistant-message-input').fill('private question');
       await page.getByRole('button', { name: '发送', exact: true }).click();
-      await page.getByText('private question', { exact: true }).waitFor();
+      // The deliberately stalled POST can leave the same string in the composer.
+      await page.locator('.assistant-msg--user').getByText('private question', { exact: true }).waitFor();
       const { job } = await runner('poll', { timeoutMs: 0 });
       assert.equal(job.secret, true);
       const runId = job.runId;

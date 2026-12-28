@@ -752,6 +752,7 @@ async def run_cli_turn(
     should_cancel: Callable[[], bool] | None = None,
     timeout_sec: float = 600.0,
     base_env: dict[str, str] | None = None,
+    run_env: dict[str, str] | None = None,
     attached_files: list[dict] | None = None,
 ) -> TurnResult:
     if should_cancel and should_cancel():
@@ -764,6 +765,8 @@ async def run_cli_turn(
         base_env=base_env,
         attached_files=attached_files,
     )
+    if run_env:
+        env.update(run_env)  # per child, never mutate the daemon's shared environment
     parser = StreamParser(route.cli, initial_session_id=pre_sid)
     if pre_sid and not resume_session_id and on_session:
         on_session(pre_sid)

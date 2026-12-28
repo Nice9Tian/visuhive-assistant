@@ -360,6 +360,25 @@ export interface AssistantMailboxDoc {
 export interface AssistantBackgroundState {
   bgId: string;
   kind: 'worker' | 'demoted' | 'compact';
+  status?: AssistantMessageStatus;
+  sourceRunId?: string;
+  messageId?: string;
+  summary?: string;
+  instruction?: string;
+  subdir?: string;
+  step?: string;
+  previousOutput?: string;
+  cliSession?: AssistantCliSessionState;
+  followups?: string[];
+  steered?: boolean;
+  interrupt?: boolean;
+  inPlace?: boolean;
+  toolSteps?: number;
+  pageIds?: string[];
+  pageId?: string | null;
+  queued?: number;
+  claimedAt?: string;
+  completedAt?: string;
   runId?: string;
   route?: string;
   snapshotMsgId?: string | null;
@@ -367,6 +386,10 @@ export interface AssistantBackgroundState {
 }
 
 export interface AssistantHandoffEnvelope {
+  triggerSource?: 'handoff' | 'mailbox';
+  message?: AssistantMessage; // direct delivery; absent for decision/mailbox wakes
+  mailId?: string;
+  fromAgentId?: string;
   fromBgId: string;
   summary: string;
   createdAt?: string;
@@ -455,7 +478,10 @@ export interface AssistantSessionDoc {
   compactSnapshotMsgId: string | null;
   pendingBase?: { summary: string; snapshotMsgId: string; createdAt: string } | null;
   activeBackgrounds?: AssistantBackgroundState[];
+  recentBackgrounds?: AssistantBackgroundState[];
   handoffInbox?: AssistantHandoffEnvelope[];
+  wakeInput?: { runId: string; content: string };
+  compactFailedAtMsgId?: string;
   pendingContextSync?: string[];
   lastSeenBoardVersion: number;
   lastDreamedMessageId: string | null;
@@ -479,6 +505,7 @@ export interface AssistantRunnerStatus {
   lastSeenAt: number | null;
   quotas: Record<string, unknown> | null;
   activeRunId: string | null;
+  activeRuns?: { runId: string; kind: 'turn' | AssistantBackgroundState['kind']; bgId?: string }[];
 }
 
 export type AiDeskRoute =
@@ -912,6 +939,15 @@ export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().t
   if (isPlainObject(base) && typeof base.summary === 'string' && typeof base.snapshotMsgId === 'string'
     && typeof base.createdAt === 'string') {
     session.pendingBase = { summary: base.summary, snapshotMsgId: base.snapshotMsgId, createdAt: base.createdAt };
+  }
+  if (typeof doc.compactFailedAtMsgId === 'string') session.compactFailedAtMsgId = doc.compactFailedAtMsgId;
+  const wake = doc.wakeInput;
+  if (isPlainObject(wake) && typeof wake.runId === 'string' && typeof wake.content === 'string') {
+    session.wakeInput = { runId: wake.runId, content: wake.content };
+  }
+  if (Array.isArray(doc.recentBackgrounds)) {
+    session.recentBackgrounds = doc.recentBackgrounds.filter(b => isPlainObject(b) && typeof b.bgId === 'string'
+      && (b.kind === 'worker' || b.kind === 'demoted')).slice(-20);
   }
   if (Array.isArray(doc.activeBackgrounds)) {
     session.activeBackgrounds = doc.activeBackgrounds.filter(b => isPlainObject(b) && typeof b.bgId === 'string'
@@ -1975,6 +2011,7 @@ export function projectAssistantMessages(messages: AssistantMessage[], reveal = 
 
 /** Single projection for cold prompts, incremental sync, compaction and history tools. */
 export function projectSessionForRunner(session: AssistantSessionDoc): AssistantSessionDoc {
-  return { ...session, messages: projectAssistantMessages(session.messages),
+  const { recentBackgrounds, wakeInput, ...safe } = session;
+  return { ...safe, messages: projectAssistantMessages(session.messages),
     pendingBase: null, pendingContextSync: [], handoffInbox: [], activeBackgrounds: [] };
 }

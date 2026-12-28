@@ -33,7 +33,7 @@ from .adapters import CliBinaries, QuotaChecker, normalize_tool_calls, run_cli_t
 from .cache import CacheLedger
 from .context import (
     IMAGE_ATTACHMENT_MIMES,
-    board_changes_block,
+    background_plan, board_changes_block,
     build_compact_prompt,
     build_prompt_plan,
     extract_board_update,
@@ -291,6 +291,10 @@ class BeatsDaemon:
         self._schedules: list[dict] = []
         self._triggered_cooldown: dict[str, float] = {}
         self._stop = False
+        self.agent_id = os.environ.get('ASSISTANT_AGENT_ID') or 'cloud-main'
+        self._jobs = {}
+        self._handles = {}
+        self._limit = max(1, min(12, int(os.environ.get('ASSISTANT_BACKGROUND_LIMIT') or 3))) + 2
 
     def stop(self) -> None:
         self._stop = True
@@ -310,7 +314,7 @@ class BeatsDaemon:
             for r in ROUTE_SPECS
         ]
         return {
-            "cacheLedger": True,
+            "cacheLedger": True, "concurrent": True,
             "routes": routes,
             "defaultRoute": DEFAULT_ROUTE_ID,
             "quotas": quota_snap.to_dict() if quota_snap else {},
@@ -435,6 +439,47 @@ class BeatsDaemon:
                 )
         return results
 
+    def _sandbox(self, job):
+        if not job.get('bgId'):
+            return self.workdir
+        root = os.path.realpath(self.workdir)
+        path = root
+        for part in ('temp', 'bg', job['bgId'], job.get('subdir') or 'work'):
+            if not isinstance(part, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', part):
+                raise ValueError('invalid background directory')
+            path = os.path.join(path, part)
+            if os.path.realpath(path) != path:
+                raise ValueError('symlink in background directory')
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+
+    def _record(self, job, route, sid):
+        self._handles.setdefault(job['runId'], set()).add((route.id, sid))
+        self.cache.record(job.get('agentId') or self.agent_id, route, sid,
+                          disposable=bool(job.get('secret')) or job['kind'] == 'compact', owner=job['runId'])
+
+    def _dispatch(self, job):
+        run_id = job['runId']
+        if run_id in self._jobs:
+            return
+
+        # A resumed CLI may never emit a new session ID. Guard its existing
+        # handle from stale poll replies, but never register remote IDs for erasure.
+        sessions = (job.get('session') or {}).get('cliSessions') or {}
+        self._handles[run_id] = {(route, state.get('sessionId')) for route, state in sessions.items()
+                                 if isinstance(state, dict) and state.get('sessionId')}
+
+        async def run():
+            try:
+                await self.execute_job(job)
+            except Exception as exc:
+                self._log('job_error', runId=run_id, error=type(exc).__name__)
+            finally:
+                self._jobs.pop(run_id, None)
+                self._handles.pop(run_id, None)
+
+        self._jobs[run_id] = asyncio.create_task(run())
+
     async def execute_job(self, job: dict) -> None:
         kind = str(job.get("kind") or "turn")
         run_id = str(job.get("runId") or "").strip()
@@ -446,7 +491,9 @@ class BeatsDaemon:
             while not cancel.is_set():
                 await asyncio.sleep(0.5)
                 try:
-                    resp = await self.bff.post("event", {"agentId": job.get("agentId"), "runId": run_id, "type": "ping"}, timeout=8.0)
+                    resp = await self.bff.post("event", {"agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "type": "ping"}, timeout=8.0)
+                    if resp.get('bgId'):
+                        job['demoted'] = True
                     if resp.get("cancelRequested") or self._stop:
                         cancel.set()
                 except Exception:
@@ -454,6 +501,8 @@ class BeatsDaemon:
 
         task = asyncio.create_task(heartbeat())
         try:
+            job['kind'] = kind
+            job['cwd'] = self._sandbox(job)
             if kind == 'desensitize':
                 await self._desensitize(job, run_id, cancel)
             elif kind == "compact":
@@ -462,12 +511,12 @@ class BeatsDaemon:
                 await self._execute_turn_job(job, run_id, cancel)
         except (OSError, ValueError) as exc:
             self._log("execution_error", runId=run_id, error=type(exc).__name__)
-            await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "kind": kind, "status": "error",
+            await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "kind": kind, "status": "error",
                                              "error": f"本地执行失败：{type(exc).__name__}"})
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            await asyncio.to_thread(self.cache.drain)
+            await asyncio.to_thread(self.cache.release, run_id)
             if job.get('secret') and re.fullmatch(r'run_[a-zA-Z0-9_-]{1,60}', run_id):
                 inbox = os.path.join(self._inbox_root(), run_id)
                 if os.path.realpath(inbox) == os.path.abspath(inbox) and os.path.isdir(inbox):
@@ -519,7 +568,7 @@ class BeatsDaemon:
                 effective_route = next((r for r in sorted(ROUTE_SPECS, key=lambda r: not r.default)
                                         if r.cli != "agy" and self.bins.is_available(r.cli)), None)
                 if effective_route is None:
-                    await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "status": "error", "error": reason})
+                    await self.bff.post("complete", {"agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "status": "error", "error": reason})
                     return
                 fallback_notice = f"> [安全额度保护：{reason}，本轮已自动切换至 {effective_route.label} 执行]\n\n"
 
@@ -527,7 +576,7 @@ class BeatsDaemon:
             await self.bff.post(
                 "complete",
                 {
-                    "agentId": job.get("agentId"), "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                     "status": "error",
                     "content": "",
                     "error": f"本机未安装或无权限执行 CLI：{effective_route.cli}",
@@ -555,7 +604,7 @@ class BeatsDaemon:
                 r_pre = await self.bff.post(
                     "event",
                     {
-                        "agentId": job.get("agentId"), "runId": run_id,
+                        "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                         "type": "status",
                         "detail": "正在同步附件至工作区…",
                         "routeUsed": effective_route.id,
@@ -575,7 +624,8 @@ class BeatsDaemon:
                     should_cancel=lambda: cancel.is_set(),
                 )
 
-        plan = build_prompt_plan(
+        background = job.get('kind') in ('worker', 'demoted')
+        plan = background_plan(job, effective_route, job['cwd']) if background else build_prompt_plan(
             **self.prompt_options,
             route=effective_route,
             user_text=user_text,
@@ -618,7 +668,7 @@ class BeatsDaemon:
                 resp = await self.bff.post(
                     "event",
                     {
-                        "agentId": job.get("agentId"), "runId": run_id,
+                        "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                         "type": "status",
                         "detail": f"正在通过 {effective_route.label} 思考…",
                         "routeUsed": effective_route.id,
@@ -646,7 +696,7 @@ class BeatsDaemon:
                         r = await self.bff.post(
                             "event",
                             {
-                                "agentId": job.get("agentId"), "runId": run_id,
+                                "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                                 "type": "tool",
                                 "detail": f"调用工具：{batch_tools[-1]['name']}",
                                 "toolCalls": batch_tools,
@@ -663,7 +713,7 @@ class BeatsDaemon:
                 try:
                     r = await self.bff.post(
                         "event",
-                        {"agentId": job.get("agentId"), "runId": run_id, "type": "status", "detail": st_text},
+                        {"agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "type": "status", "detail": st_text},
                         timeout=10.0,
                     )
                     if r.get("cancelRequested"):
@@ -676,7 +726,7 @@ class BeatsDaemon:
                 try:
                     r = await self.bff.post(
                         "event",
-                        {"agentId": job.get("agentId"), "runId": run_id, "type": "delta", "text": joined},
+                        {"agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "type": "delta", "text": joined},
                         timeout=10.0,
                     )
                     if r.get("cancelRequested"):
@@ -686,13 +736,21 @@ class BeatsDaemon:
 
         flusher_task = asyncio.create_task(_flusher())
 
+        # The local bridge receives a scoped capability, not a key in argv or
+        # a model-visible prompt. The BFF checks its live role on every call.
+        child_env = {
+            'VH_ASSISTANT_BG_CWD': job['cwd'] if background else '',
+            'VH_ASSISTANT_RUN_ID': run_id, 'VH_ASSISTANT_RUN_GRANT': job.get('runGrant') or '',
+            'VH_ASSISTANT_AGENT_ID': job.get('agentId') or 'cloud-main',
+            'VH_ASSISTANT_ROLE': 'worker' if background else ('private' if job.get('secret') else 'interact'),
+        }
+
         async def run_plan(current):
             return await run_cli_turn(
                 route=effective_route, prompt=current.prompt, resume_session_id=current.resume_session_id,
-                workdir=self.workdir, bins=self.bins, on_delta=on_delta, on_status=on_status,
+                workdir=job['cwd'], run_env=child_env, bins=self.bins, on_delta=on_delta, on_status=on_status,
                 on_tool=on_tool,
-                on_session=lambda sid: self.cache.record(job.get('agentId') or 'cloud-main', effective_route,
-                                                         sid, bool(job.get('secret'))),
+                on_session=lambda sid: self._record(job, effective_route, sid),
                 should_cancel=lambda: cancel.is_set() or self._stop,
                 timeout_sec=self.turn_timeout_sec, attached_files=staged_attachments,
             )
@@ -702,7 +760,7 @@ class BeatsDaemon:
             if (res.status == "error" and plan.resume_session_id and not cancel.is_set()
                     and not res.content and re.search(r"session|conversation|thread", res.error or "", re.I)):
                 self._log("turn_retry_fresh", runId=run_id, route=effective_route.id)
-                plan = build_prompt_plan(
+                plan = background_plan(job, effective_route, job['cwd'], fresh=True) if background else build_prompt_plan(
                     **self.prompt_options, route=effective_route, user_text=user_text, run_id=run_id,
                     session_doc=session_doc, board_doc=board_doc, force_new_session=True,
                     board_external_changes=job.get("boardExternalChanges"),
@@ -729,7 +787,7 @@ class BeatsDaemon:
         prev_turns = int(prev_state.get("turnCount") or 0) if plan.resume_session_id else 0
 
         cli_session_update = None
-        if res.status == "done" and res.session_id and not job.get('secret'):
+        if res.status in ('done', 'canceled') and res.session_id and not job.get('secret'):
             cli_session_update = {
                 "route": effective_route.id,
                 "sessionId": res.session_id,
@@ -739,10 +797,13 @@ class BeatsDaemon:
             }
 
         tool_calls = normalize_tool_calls(res.tool_calls)
+        decision = re.fullmatch(r'<need_input>(.*?)</need_input>', clean_content.strip(), re.S)
+        if decision and (background or job.get('demoted')):
+            clean_content = decision[1].strip()
         await self.bff.post(
             "complete",
             {
-                "agentId": job.get("agentId"), "runId": run_id,
+                "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                 "status": res.status,
                 "content": clean_content,
                 **({"fileSummaries": summaries} if summaries and res.status == "done" else {}),
@@ -751,7 +812,8 @@ class BeatsDaemon:
                 "routeUsed": effective_route.id,
                 "routeLabel": effective_route.label,
                 "cliSessionUpdate": cli_session_update,
-                "boardUpdate": board_update if res.status == "done" and not job.get("secret") else None,
+                "needInput": bool(decision),
+                "boardUpdate": board_update if res.status == "done" and not (job.get("secret") or background or job.get("demoted")) else None,
                 "boardSummary": board_summary if res.status == "done" else None,
                 "usage": res.usage,
             },
@@ -762,7 +824,7 @@ class BeatsDaemon:
             await self.quota.get_snapshot(force=True)
 
     async def _execute_compact_job(self, job: dict, run_id: str, cancel: asyncio.Event) -> None:
-        """Execute Context Compact and Board distillation using the default route."""
+        """Read the projected, closed prefix once; never resume or write Board."""
         compact_route = resolve_route(DEFAULT_ROUTE_ID)
         session_doc = job.get("session") if isinstance(job.get("session"), dict) else {}
         board_doc = job.get("board") if isinstance(job.get("board"), dict) else {}
@@ -780,14 +842,14 @@ class BeatsDaemon:
             await self.bff.post(
                 "complete",
                 {
-                    "agentId": job.get("agentId"), "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                     "kind": "compact",
                     "status": "done",
                     "content": str(session_doc.get("compactSummary") or ""),
                     "compactUpdate": {
                         "compactSummary": str(session_doc.get("compactSummary") or ""),
                         "compactCursor": len(all_msgs),
-                        "resetCliSessions": True,
+                        "snapshotMsgId": job.get("snapshotMsgId"),
                     },
                 },
             )
@@ -805,38 +867,37 @@ class BeatsDaemon:
         if compact_route.cli == "agy":
             allowed, reason = self.quota.check_agy_allowed(await self.quota.get_snapshot())
             if not allowed:
-                await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "status": "error", "error": reason})
+                await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "status": "error", "error": reason})
                 return
         res = await run_cli_turn(
             route=compact_route,
             prompt=prompt,
             resume_session_id=None,
-            workdir=self.workdir,
+            workdir=job['cwd'],
             bins=self.bins,
-            on_session=lambda sid: self.cache.record(job.get('agentId') or 'cloud-main', compact_route, sid, True),
+            on_session=lambda sid: self._record(job, compact_route, sid),
             timeout_sec=180.0,
             should_cancel=lambda: cancel.is_set() or self._stop,
         )
         if cancel.is_set() or res.status == "canceled":
-            await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "status": "canceled"})
+            await self.bff.post("complete", {"kind": "compact", "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"), "status": "canceled"})
             return
         if res.status != "done" or not extract_compact_summary(res.content):
             await self.bff.post(
                 "complete",
                 {
-                    "agentId": job.get("agentId"), "runId": run_id,
+                    "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                     "kind": "compact",
                     "status": "error",
                     "error": res.error or "上下文压缩失败",
                 },
             )
             return
-        _, board_update, board_summary = extract_board_update(res.content)
         summary = extract_compact_summary(res.content) or str(session_doc.get("compactSummary") or "")
         await self.bff.post(
             "complete",
             {
-                "agentId": job.get("agentId"), "runId": run_id,
+                "agentId": job.get("agentId"), "runId": run_id, "runGrant": job.get("runGrant"),
                 "kind": "compact",
                 "status": "done",
                 "content": summary,
@@ -844,15 +905,12 @@ class BeatsDaemon:
                 "routeLabel": compact_route.label,
                 "compactUpdate": {
                     "compactSummary": summary,
-                    "compactCursor": max(0, len(all_msgs) - 4),
-                    "resetCliSessions": True,
+                    "snapshotMsgId": job.get("snapshotMsgId"),
                 },
-                "boardUpdate": board_update if res.status == "done" and not job.get("secret") else None,
-                "boardSummary": board_summary if res.status == "done" else None,
                 "usage": res.usage,
             },
         )
-        self._log("compact_complete", runId=run_id, summaryChars=len(summary), boardUpdated=bool(board_update))
+        self._log("compact_complete", runId=run_id, summaryChars=len(summary))
 
     def _update_schedules(self, raw_schedules) -> None:
         if isinstance(raw_schedules, list):
@@ -909,7 +967,7 @@ class BeatsDaemon:
             return
         try:
             await migrate_external_automations(
-                self.bff,
+                self.bff, agent_id=self.agent_id,
                 opencode_db_path=self.opencode_db_path,
                 agy_sidecars_dir=self.agy_sidecars_dir,
                 log_fn=self._log,
@@ -927,7 +985,7 @@ class BeatsDaemon:
             resp = await self.bff.post(
                 "schedule/trigger",
                 {
-                    "scheduleId": sid,
+                    "scheduleId": sid, "agentId": self.agent_id,
                     "firedAt": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 },
                 timeout=20.0,
@@ -960,7 +1018,7 @@ class BeatsDaemon:
                 scheduleId=sid,
                 runId=job.get("runId"),
             )
-            await self.execute_job(job)
+            self._dispatch(job)
             return True
         return False
 
@@ -971,27 +1029,37 @@ class BeatsDaemon:
         await self._run_migration_sweep()
         while not self._stop:
             try:
+                if len(self._jobs) >= self._limit:
+                    await asyncio.wait(tuple(self._jobs.values()), timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                    continue
                 if await self._trigger_due_schedule_if_any():
                     await self._run_migration_sweep()
                     continue
                 quota_snap = await self.quota.get_snapshot()
                 effective_timeout_ms = self._compute_poll_timeout_ms()
+                # Never retire a handle while its CLI is running. Also protect
+                # jobs that finish during this poll against stale responses.
+                polling = list(self._handles.values())
                 resp = await self.bff.post(
                     "poll",
                     {
-                        "timeoutMs": effective_timeout_ms,
+                        "timeoutMs": effective_timeout_ms, "agentId": self.agent_id,
                         "runnerInfo": self.build_runner_info(quota_snap),
                     },
                     timeout=(effective_timeout_ms / 1000.0) + 15.0,
                 )
                 backoff = 1.0
                 if isinstance(resp, dict):
-                    await asyncio.to_thread(self.cache.reconcile, resp.get('cacheSync'))
+                    sync = resp.get('cacheSync')
+                    if isinstance(sync, dict) and isinstance(sync.get('active'), list):
+                        sync['active'].extend({'route': r, 'sessionId': sid} for handles in
+                                              [*polling, *self._handles.values()] for r, sid in handles)
+                        await asyncio.to_thread(self.cache.reconcile, sync)
                     if 'schedules' in resp:
                         self._update_schedules(resp.get("schedules"))
                 job = resp.get("job") if isinstance(resp, dict) else None
                 if isinstance(job, dict) and job.get("runId"):
-                    await self.execute_job(job)
+                    self._dispatch(job)
                     await self._run_migration_sweep()
                 else:
                     if await self._trigger_due_schedule_if_any():
@@ -1002,3 +1070,6 @@ class BeatsDaemon:
                 self._log("poll_error", error=str(exc), retryInSec=round(backoff, 1))
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
+        self._stop = True
+        if self._jobs:
+            await asyncio.gather(*tuple(self._jobs.values()), return_exceptions=True)

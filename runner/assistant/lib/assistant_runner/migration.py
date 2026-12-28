@@ -256,6 +256,7 @@ def deactivate_agy_schedule_sidecars(sidecars_dir: str, sidecar_names: list[str]
 async def migrate_external_automations(
     bff: Any,
     *,
+    agent_id: str = 'cloud-main',
     opencode_db_path: str | None = None,
     agy_sidecars_dir: str | None = None,
     log_fn: Callable[..., None] | None = None,
@@ -274,7 +275,7 @@ async def migrate_external_automations(
         {k: v for k, v in item.items() if not k.startswith("_")}
         for item in all_items
     ]
-    resp = await bff.post("schedules/import", {"items": payload_items}, timeout=20.0)
+    resp = await bff.post("schedules/import", {"agentId": agent_id, "items": payload_items}, timeout=20.0)
     if not isinstance(resp, dict) or not resp.get("ok"):
         return {"scanned": len(all_items), "imported": 0, "skipped": 0, "deactivated": 0}
 
