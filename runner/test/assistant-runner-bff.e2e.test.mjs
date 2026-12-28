@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +53,7 @@ else:
     emit('last delta\n<board_update summary="first edit">new board</board_update>')
 `;
 
-test('real runner: stream + Board, cancel process group, trigger due schedule', async (t) => {
+async function fixture(t, script) {
   const dir = await mkdtemp(join(tmpdir(), 'runner-test-'));
   const world = await startAiDeskWorld({ seedDefault: false });
   const { bffOrigin: origin, mcpKey, sessionToken } = world;
@@ -60,10 +61,12 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   const creds = join(dir, 'credentials.json');
   const cli = join(dir, 'opencode');
   const work = join(dir, 'work');
-  await writeFile(creds, JSON.stringify({ mcpKey }), { mode: 0o600 });
-  await writeFile(cli, fake, { mode: 0o700 });
+  await writeFile(creds, JSON.stringify({ mcpKey, workspaceRoot: work, aideskOrigin: origin }), { mode: 0o600 });
+  await writeFile(cli, script, { mode: 0o700 });
   const runner = spawn(bin, [], { env: {
     PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: '1', HOME: dir, XDG_RUNTIME_DIR: dir,
+    VISUHIVE_MCP_CREDENTIALS: creds, NODE: process.execPath,
+    BRIDGE: fileURLToPath(new URL('../../mcp/local-bridge.mjs', import.meta.url)),
     ASSISTANT_WORKDIR: work, ASSISTANT_CREDENTIALS_FILE: creds, AIDESK_ORIGIN: origin,
     ASSISTANT_OPENCODE_BIN: cli, ASSISTANT_AGY_BIN: join(dir, 'missing'),
   } });
@@ -100,6 +103,12 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   }
   const reply = (id) => (state) => state.session.messages.find((m) => m.runId === id && m.role === 'assistant');
   await until((s) => s.runner.online);
+  return { dir, work, api, reply, until, world, get logs() { return logs; } };
+}
+
+test('real runner: stream + Board, cancel process group, trigger due schedule', async t => {
+  const f = await fixture(t, fake);
+  const { dir, work, api, reply, until, world } = f;
   const first = await api('messages', { content: 'start-demo' });
   const firstReply = reply(first.runId);
   await until((s) => firstReply(s)?.status === 'running' && firstReply(s).content === 'first delta');
@@ -128,11 +137,11 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   await until((s) => s.session.messages.some((m) => m.scheduleId === schedule.id && m.role === 'assistant'
     && m.status === 'done' && m.content === 'scheduled reply'));
   // The schedule result is a separate Vault write after the message commit.
-  await until(() => logs.includes('schedule_triggered') && (logs.match(/turn_complete/g) ?? []).length >= 3);
+  await until(() => f.logs.includes('schedule_triggered') && (f.logs.match(/turn_complete/g) ?? []).length >= 3);
   const done = (await api('schedules')).schedules.find((s) => s.id === schedule.id);
   assert.equal(done.runCount, 1);
   assert.equal(done.lastStatus, 'done');
-  assert.match(logs, /schedule_triggered/);
+  assert.match(f.logs, /schedule_triggered/);
 
   const file = world.vault.seedFile({ group: 'temp', fileName: 'private.png', mimeType: 'image/png', content: 'private-file' });
   const locked = await api('messages', { content: 'private-demo', secret: true, attachments: [{ fileId: file.id }] });
@@ -143,5 +152,117 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   assert.equal(privateReply(await api('state?includeSecret=1')).content, 'sensitive answer');
   await assert.rejects(readFile(join(dir, '.local/share/opencode/storage/session/demo/ses_demo.json')), { code: 'ENOENT' });
   await assert.rejects(readFile(join(work, 'temp/inbox', locked.runId, 'private.png')), { code: 'ENOENT' });
-  assert.doesNotMatch(logs, /private-demo|sensitive answer/);
+  assert.doesNotMatch(f.logs, /private-demo|sensitive answer/);
+});
+
+// Only the vendor binary is replaced. Subprocesses, the MCP stdio transport,
+// Runner, BFF, cache ledger and session CAS all use the production paths.
+const poolCli = String.raw`#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+prompt = sys.stdin.read()
+root = pathlib.Path.home()
+role = os.environ.get('VH_ASSISTANT_ROLE')
+sid = 'ses_front'
+def emit(text):
+    print(json.dumps({'type':'text', 'sessionID':sid, 'part':{'text':text}}), flush=True)
+def wait(name):
+    for _ in range(600):
+        if (root / name).exists(): return
+        time.sleep(.02)
+    raise RuntimeError(name)
+def tool(name, args):
+    rpc = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments=args))
+    result = subprocess.check_output([os.environ['NODE'], os.environ['BRIDGE']],
+        input=json.dumps(rpc)+'\n', text=True, timeout=4)
+    return json.loads(result)['result']
+def seed():
+    path = root / ('.local/share/opencode/storage/session/demo/'+sid+'.json')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(prompt)
+if '请执行一次静默上下文压缩' in prompt:
+    sid = 'ses_snapshot'
+    assert '-s' not in sys.argv and 'original-product' in prompt and 'after-snapshot' not in prompt
+    assert '/temp/bg/compact_' in os.getcwd()
+    seed()
+    (root / 'compacting').touch()
+    wait('promote')
+    emit('<compact_summary>clean-base</compact_summary>')
+elif role == 'worker':
+    assert '/temp/bg/bg_' in os.getcwd() and os.getcwd().endswith('/research')
+    assert 'active_backgrounds' not in prompt
+    sid = 'ses_worker'
+    if 'correct-direction' in prompt:
+        assert '-s' in sys.argv and sid in sys.argv
+        emit('original-product\n<board_update>must not land</board_update>')
+    else:
+        assert 'worker-input' in prompt and '-s' not in sys.argv
+        assert tool('bg_list', {})['isError']
+        (root / 'worker-pid').write_text(str(os.getpid()))
+        emit('throw-away')
+        time.sleep(20)
+elif prompt.endswith('launch-work'):
+    assert role == 'interact' and 'bg_spawn' in prompt
+    spawned = tool('bg_spawn', {'instruction':'worker-input','subdir':'research'})
+    assert not spawned['isError']
+    seed()
+    emit('front-start')
+    wait('end-front')
+    emit('front-end')
+elif prompt.endswith('read-product'):
+    assert '-s' in sys.argv and sid in sys.argv
+    assert '<background_sync>' in prompt and prompt.count('original-product') == 1
+    emit('synced')
+elif prompt.endswith('after-snapshot'):
+    assert '-s' in sys.argv and sid in sys.argv
+    emit('keep-going')
+    wait('finish-delta')
+    emit('no-loss')
+elif prompt.endswith('cold-turn'):
+    assert '-s' not in sys.argv and 'clean-base' in prompt and 'no-loss' in prompt
+    assert 'original-product' not in prompt
+    sid = 'ses_fresh'
+    emit('fresh-ok')
+else:
+    raise AssertionError('unexpected LLM relay')
+`;
+
+test('P5 live MCP → Python worker interrupt/resume → direct handoff → warm sync → concurrent Compact + physical retirement', async t => {
+  const { api, until, dir, world, reply } = await fixture(t, poolCli);
+  const state = () => world.vault.readDecrypted(assistantSessionKey());
+  const signal = name => writeFile(join(dir, name), '');
+  const cache = sid => join(dir, '.local/share/opencode/storage/session/demo', `${sid}.json`);
+  const { runId } = await api('messages', { content: 'launch-work' });
+  const front = reply(runId);
+  await until(s => front(s)?.content === 'front-start');
+  const { active: [{ bgId }] } = await api('bg_list', {});
+  await until(() => existsSync(join(dir, 'worker-pid')));
+  const pid = Number(await readFile(join(dir, 'worker-pid'), 'utf8'));
+  await api('bg_steer', { bgId, message: 'correct-direction', mode: 'interrupt' });
+  await until(s => s.session.handoffInbox.length === 1);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal(state().messages.length, 2);
+  assert.equal(state().handoffInbox[0].message.content, 'original-product');
+  await signal('end-front');
+  await until(s => s.session.pendingContextSync.length === 1);
+  assert.deepEqual(state().messages.map(m => m.content), ['launch-work','front-start\n\nfront-end','original-product']);
+  assert.equal((await api('state')).board.text, '');
+  const ask = async content => reply((await api('messages', { content })).runId);
+  const warm = await ask('read-product');
+  await until(s => warm(s)?.status === 'done');
+  assert.deepEqual(state().pendingContextSync, []);
+  const anchor = state().messages.at(-1).id;
+  await api('compact', {});
+  await until(() => existsSync(join(dir, 'compacting')));
+  const delta = await ask('after-snapshot');
+  await until(s => delta(s)?.content === 'keep-going');
+  await signal('promote');
+  await until(() => state().pendingBase?.snapshotMsgId === anchor);
+  assert.ok(existsSync(cache('ses_front')));
+  await signal('finish-delta');
+  await until(s => delta(s)?.status === 'done' && s.session.compactSnapshotMsgId === anchor);
+  assert.equal(state().compactCursor, 5);
+  assert.deepEqual(state().cliSessions, {});
+  const cold = await ask('cold-turn');
+  await until(s => cold(s)?.content === 'fresh-ok' && cold(s).status === 'done');
+  await until(() => !existsSync(cache('ses_front')) && !existsSync(cache('ses_snapshot')));
 });

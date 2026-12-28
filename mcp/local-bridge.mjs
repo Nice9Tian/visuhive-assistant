@@ -534,6 +534,20 @@ export const LOCAL_TOOL_DEFINITIONS = Object.freeze([
   },
 ]);
 
+const bgString = { type: 'string', minLength: 1 };
+const backgroundTool = (name, description, properties = {}, required = []) => ({ name, description,
+  inputSchema: { type: 'object', properties, required, additionalProperties: false } });
+const BACKGROUND_TOOLS = [
+  backgroundTool('bg_spawn', '派发耗时任务，返回 bgId；已有任务的补充改用 bg_steer。', {
+    instruction: bgString, route: bgString, subdir: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
+  }, ['instruction']),
+  backgroundTool('bg_list', '查询后台任务、进度、占用的标签页与近期结果。'),
+  backgroundTool('bg_steer', 'followup 排队补充；interrupt 打断纠偏；若已完工则返回成品与引用。', {
+    bgId: bgString, message: bgString, mode: { type: 'string', enum: ['followup', 'interrupt'] },
+  }, ['bgId', 'message', 'mode']),
+  backgroundTool('bg_cancel', '终止指定后台任务。', { bgId: bgString, reason: bgString }, ['bgId']),
+];
+
 const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((t) => t.name));
 
 /**
@@ -541,6 +555,7 @@ const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOL_DEFINITIONS.map((t) => t.name));
  */
 export function createLocalBridge({
   credentials,
+  env = process.env,
   fetchImpl = fetch,
   retryBaseDelayMs = 200,
   timeoutMs = 120_000,
@@ -550,12 +565,33 @@ export function createLocalBridge({
     throw new Error('createLocalBridge 需要有效的 credentials（含 mcpKey 与 workspaceRoot）。');
   }
 
-  const { mcpKey, remoteMcpUrl, aideskOrigin, workspaceRoot } = credentials;
+  const { mcpKey, remoteMcpUrl, aideskOrigin } = credentials;
+  // A worker's relative uploads/downloads must follow its own cwd. The
+  // credential root is still the outer boundary, never trust a child override.
+  const workspaceRoot = env.VH_ASSISTANT_ROLE === 'worker' && env.VH_ASSISTANT_BG_CWD
+    ? resolveInWorkspace(credentials.workspaceRoot, env.VH_ASSISTANT_BG_CWD, { mustExist: true })
+    : credentials.workspaceRoot;
   const resolvedNecoDriveRoot =
     typeof necoDriveRoot === 'string' && necoDriveRoot.trim()
       ? necoDriveRoot.trim()
       : DEFAULT_NECO_DRIVE_ROOT;
   const authHeaders = () => ({ authorization: `Bearer ${mcpKey}` });
+  const canControl = env.VH_ASSISTANT_ROLE === 'interact' && env.VH_ASSISTANT_RUN_ID && env.VH_ASSISTANT_RUN_GRANT;
+
+  // Scoped at child launch, and revalidated server-side after demotion. Do not
+  // forward these tools or their arguments to the remote MCP, or retry writes.
+  async function control(name, args) {
+    if (!canControl) throw new ToolError('仅当前前台可用。');
+    const response = await fetchImpl(`${aideskOrigin}/api/ai-desk/assistant/runner/${name}`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+      headers: { ...authHeaders(), 'content-type': 'application/json' },
+      body: JSON.stringify({ ...args, agentId: env.VH_ASSISTANT_AGENT_ID || 'cloud-main',
+        runId: env.VH_ASSISTANT_RUN_ID, runGrant: env.VH_ASSISTANT_RUN_GRANT }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new ToolError(data.message || '后台工具调用失败。');
+    return JSON.stringify(data);
+  }
 
   async function fetchWithRetry(url, makeInit, { maxRetries = 3 } = {}) {
     let lastErr;
@@ -1002,6 +1038,7 @@ export function createLocalBridge({
 
     // 通知（无 id）直接透传给远端，不回包
     if (!hasId) {
+      if (method === 'tools/call') return null; // notifications must not invoke or forward tools
       await forwardRemote(message).catch(() => {});
       return null;
     }
@@ -1040,7 +1077,8 @@ export function createLocalBridge({
         const remoteTools = Array.isArray(remoteRes?.result?.tools) ? remoteRes.result.tools : [];
         const existingNames = new Set(remoteTools.map((t) => t?.name));
         const merged = [
-          ...remoteTools,
+          ...remoteTools.filter(t => !BACKGROUND_TOOLS.some(b => b.name === t?.name)),
+          ...(canControl ? BACKGROUND_TOOLS : []),
           ...LOCAL_TOOL_DEFINITIONS.filter((t) => !existingNames.has(t.name)),
         ];
         return {
@@ -1058,11 +1096,14 @@ export function createLocalBridge({
 
     if (method === 'tools/call') {
       const toolName = message?.params?.name;
-      if (LOCAL_TOOL_NAMES.has(toolName)) {
+      const background = BACKGROUND_TOOLS.some(t => t.name === toolName);
+      if (background || LOCAL_TOOL_NAMES.has(toolName)) {
         const toolArgs = message?.params?.arguments ?? {};
         try {
           let text;
-          if (toolName === 'visuhive_file_upload') {
+          if (background) {
+            text = await control(toolName, toolArgs);
+          } else if (toolName === 'visuhive_file_upload') {
             text = await handleFileUpload(toolArgs);
           } else if (toolName === 'visuhive_file_download') {
             text = await handleFileDownload(toolArgs);

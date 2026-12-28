@@ -5107,6 +5107,7 @@ export function createAiDeskServer(options = {}) {
   }
 
   const assistantService = createAssistantService({
+    backgroundLimit: options.assistantBackgroundLimit,
     makeBffHistoryStore,
     vault,
     cryptCtx,

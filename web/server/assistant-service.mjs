@@ -2,6 +2,11 @@
 // 负责 Vault 零明文加解密持久化（会话与 ShareBoard）、
 // Runner 长轮询/流式增量/取消/完结桥接，以及浏览器同域 SSE 实时推送。
 import { readAssistantHistory } from '../../mcp/assistant-history.mjs';
+import {
+  newId, trimHistory, foreground, unfinished, workers, compact, planCompact, promote, finishCompact,
+  userInput, interactContext, compactContext, backgroundView, settle, demote, completedOutput,
+  freezeDraft, finishBackground,
+} from './assistant-pool.mjs';
 import { randomBytes } from 'node:crypto';
 import {
   ASSISTANT_BOARD_KEY,
@@ -13,7 +18,6 @@ import {
   DEFAULT_SCHEDULE_TZ,
   MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_SHAREBOARD_CHARS,
-  MAX_ASSISTANT_MESSAGES,
   MAX_ASSISTANT_MESSAGE_CHARS,
   MAX_ASSISTANT_SCHEDULES,
   MAX_SCHEDULE_INTERVAL_MINUTES,
@@ -143,17 +147,6 @@ function sanitizeRunnerRoutes(rawRoutes) {
   return out.length > 0 ? out : null;
 }
 
-function trimSessionMessages(session) {
-  if (!Array.isArray(session.messages) || session.messages.length <= MAX_ASSISTANT_MESSAGES) {
-    return;
-  }
-  const excess = session.messages.length - MAX_ASSISTANT_MESSAGES;
-  session.messages = session.messages.slice(excess);
-  if (typeof session.compactCursor === 'number' && Number.isFinite(session.compactCursor)) {
-    session.compactCursor = Math.max(0, session.compactCursor - excess);
-  }
-}
-
 export function createAssistantService({
   vault,
   cryptCtx,
@@ -172,9 +165,11 @@ export function createAssistantService({
   orphanClaimTimeoutMs = ORPHAN_CLAIM_TIMEOUT_MS,
   runnerOnlineWindowMs = RUNNER_ONLINE_WINDOW_MS,
   sseKeepaliveMs = SSE_KEEPALIVE_MS,
+  backgroundLimit = Number(process.env.ASSISTANT_BACKGROUND_LIMIT || 3),
 }) {
   // Bounded per-account map. Pin the bucket across all awaits (including queued
   // locks and auth retries), then rely on explicit SSE/poll/job ownership.
+  const maxBackgrounds = Number.isInteger(backgroundLimit) && backgroundLimit >= 1 && backgroundLimit <= 12 ? backgroundLimit : 3;
   const accounts = new Map();
   const leases = new WeakMap();
   let closed = false;
@@ -203,7 +198,7 @@ export function createAssistantService({
   function reapIdle(agents, time) {
     for (const [id, bucket] of agents) {
       if (bucket.requests || bucket.sseClients.size || bucket.pollWaiters.size || bucket.liveRuns.size
-        || bucket.pendingCompactRunId || bucket.pendingForceNewSession.size) continue;
+        || bucket.pendingForceNewSession.size) continue;
       if (time - bucket.lastUsed >= BUCKET_IDLE_MS && time - bucket.runnerState.lastSeenAt > runnerOnlineWindowMs) {
         agents.delete(id);
       }
@@ -239,7 +234,6 @@ export function createAssistantService({
           routes: null,
           defaultRoute: null,
           quotas: null,
-          activeRunId: null,
           lastBroadcastKey: '',
         },
         pollWaiters: new Set(),
@@ -247,7 +241,6 @@ export function createAssistantService({
         liveRuns: new Map(),
         pendingForceNewSession: new Map(),
         pendingPostRollbacks: new Set(),
-        pendingCompactRunId: null,
         schedulesRevision: 0,
         cacheRevision: 0,
         boardLock: Promise.resolve(),
@@ -276,16 +269,13 @@ export function createAssistantService({
     const nowMs = now();
     const lastSeenAt = bucket.runnerState.lastSeenAt || 0;
     const online = lastSeenAt > 0 && (nowMs - lastSeenAt) < runnerOnlineWindowMs;
-    let activeRunId = bucket.runnerState.activeRunId ?? null;
-    if (!activeRunId && bucket.liveRuns.size > 0) {
-      const firstRun = bucket.liveRuns.values().next().value;
-      if (firstRun) activeRunId = firstRun.runId;
-    }
+    const activeRunId = [...bucket.liveRuns.values()].find(l => l.kind === 'turn' && !l.bgId)?.runId ?? null;
     return {
       online,
       lastSeenAt: lastSeenAt > 0 ? lastSeenAt : null,
       quotas: bucket.runnerState.quotas ?? null,
       activeRunId,
+      activeRuns: [...bucket.liveRuns.values()].map(({ runId, kind, bgId }) => ({ runId, kind, bgId })),
     };
   }
 
@@ -414,7 +404,7 @@ export function createAssistantService({
       if (outcome && outcome.skipWrite) {
         return { version: snap.version, session: working, ...outcome };
       }
-      trimSessionMessages(working);
+      trimHistory(working);
       working.version = 1;
       working.updatedAt = new Date(now()).toISOString();
       // Both explicit clear and the history cap remove messages. Commit only their
@@ -746,16 +736,7 @@ export function createAssistantService({
 
   async function finalizeCanceledLiveRun(auth, bucket, live) {
     if (!bucket.liveRuns.has(live.runId)) return;
-    if (live.kind === 'compact') {
-      clearLiveRun(bucket, live.runId);
-      broadcastSse(bucket, 'complete', {
-        runId: live.runId,
-        kind: 'compact',
-        status: 'canceled',
-        message: null,
-      });
-      return;
-    }
+    if (live.bgId) return completeBackground(auth, bucket, live, { status: 'canceled' });
     const updated = await updateSessionWithRetry(auth, (session) => {
       const msg = session.messages.find(
         (m) => m.role === 'assistant' && m.runId === live.runId,
@@ -771,13 +752,12 @@ export function createAssistantService({
       msg.status = 'canceled';
       msg.statusDetail = '';
       msg.completedAt = new Date(now()).toISOString();
-      return { updatedMessage: { ...msg } };
+      if (session.wakeInput?.runId === live.runId) delete session.wakeInput;
+      return { updatedMessage: { ...msg }, ...settle(session, msg.completedAt) };
     });
     clearLiveRun(bucket, live.runId);
-    if (bucket.runnerState.activeRunId === live.runId) {
-      bucket.runnerState.activeRunId = null;
-    }
     if (updated.updatedMessage) {
+      publishPool(bucket, updated);
       broadcastSse(bucket, 'complete', {
         runId: live.runId,
         kind: 'turn',
@@ -812,6 +792,9 @@ export function createAssistantService({
   function overlayLiveRunsOnSession(session, bucket, includeSecret) {
     const cloned = includeSecret ? { ...session, messages: projectAssistantMessages(session.messages, true) }
       : projectSessionForRunner(session);
+    cloned.activeBackgrounds = session.activeBackgrounds.map(b => backgroundView(b, bucket.liveRuns.get(b.runId)));
+    cloned.pendingContextSync = session.pendingContextSync;
+    cloned.handoffInbox = session.handoffInbox.map(h => ({ fromBgId: h.fromBgId, summary: '', createdAt: h.createdAt }));
     for (const msg of cloned.messages) {
       if (msg.role !== 'assistant') continue;
       const live = bucket.liveRuns.get(msg.runId);
@@ -838,7 +821,53 @@ export function createAssistantService({
     return cloned;
   }
 
-  async function tryClaimJob(auth, bucket) {
+  // Effects only after successful CAS; never send inbox payloads or CLI handles to SSE.
+  function publishPool(bucket, result) {
+    const { session, wake, delivered = [] } = result;
+    for (const message of delivered) {
+      broadcastSse(bucket, 'complete', { runId: message.runId, kind: 'turn', status: message.status,
+        message, compactSummary: session.compactSummary, compactCursor: session.compactCursor, board: null });
+    }
+    if (wake) broadcastSse(bucket, 'interact_wake', { assistantMessage: wake });
+    broadcastSse(bucket, 'backgrounds_changed', {
+      interactEpoch: session.interactEpoch,
+      activeBackgrounds: session.activeBackgrounds.map(b => backgroundView(b, bucket.liveRuns.get(b.runId))),
+      inboxCount: session.handoffInbox.length, compactSnapshotMsgId: session.compactSnapshotMsgId,
+    });
+    invalidateCache(bucket);
+  }
+
+  function canClaim(task, bucket, nowMs) {
+    if (!task) return false;
+    if (task.status === 'pending') return true;
+    const live = bucket.liveRuns.get(task.runId);
+    const last = live?.lastEventAt || Date.parse(task.claimedAt || task.createdAt);
+    return !live?.cancelRequested && nowMs - last > orphanClaimTimeoutMs;
+  }
+
+  function startBackground(bucket, outcome, nowMs) {
+    const { session, bg, fields, schedules } = outcome;
+    const { kind, bgId, runId, route, messageId: assistantMessageId } = bg;
+    clearLiveRun(bucket, runId);
+    const live = { kind, runId, bgId, assistantMessageId, route, pageIds: new Set(bg.pageIds),
+      claimedAt: nowMs, lastEventAt: nowMs, streamedText: '', toolCalls: [], inPlace: bg.inPlace,
+      interrupt: bg.interrupt, grant: newId('grant') };
+    bucket.liveRuns.set(runId, live);
+    if (kind === 'compact') {
+      broadcastSse(bucket, 'status', { runId, kind, status: 'running', statusDetail: '正在压缩上下文…' });
+      return { job: { kind, runId, bgId, runGrant: live.grant, snapshotMsgId: bg.snapshotMsgId,
+        session: compactContext(session, bg), ...fields }, schedules };
+    }
+    const doc = createEmptyAssistantSession(session.updatedAt, session.agentId);
+    if (bg.cliSession) doc.cliSessions[route] = bg.cliSession;
+    const job = { ...fields, kind, runId, route, bgId, assistantMessageId, subdir: bg.subdir,
+      session: doc, runGrant: live.grant, userMessage: { content: bg.step || bg.instruction },
+      originalTask: bg.instruction, previousOutput: bg.previousOutput, pageIds: bg.pageIds };
+    publishPool(bucket, outcome);
+    return { job, schedules };
+  }
+
+  async function tryClaimJob(auth, bucket, runnerInfo) {
     return withClaimLock(bucket, async () => {
       await finalizeTimedOutCancellations(auth, bucket);
       const nowMs = now();
@@ -866,26 +895,24 @@ export function createAssistantService({
             route: DEFAULT_ASSISTANT_ROUTE, topics: ASSISTANT_TOPICS, targetIds: targets.map(m => m.id),
             targetMessages: user ? [{ id: user.id, role: 'user', content: user.content }] : [] } };
         }
-        const candidate = session.messages.find((m) => {
-          if (m.role !== 'assistant') return false;
-          if (m.status === 'pending') return true;
-          if (m.status === 'running') {
-            const live = bucket.liveRuns.get(m.runId);
-            if (live) {
-              if (live.cancelRequested) return false;
-              const lastBeat = live.lastEventAt || live.claimedAt || 0;
-              return (nowMs - lastBeat) > orphanClaimTimeoutMs;
-            }
-            const refTime = Date.parse(m.claimedAt || m.createdAt || '');
-            return Number.isFinite(refTime) && (nowMs - refTime) > orphanClaimTimeoutMs;
-          }
-          return false;
-        });
-
-        if (!candidate) {
-          return { skipWrite: true };
+        // A mailbox producer may write while the BFF is offline. Claim its
+        // wake in the same CAS as the pending -> running transition.
+        const inbox = !foreground(session) && session.handoffInbox.length ? settle(session, nowIso) : null;
+        const candidate = foreground(session);
+        if (inbox && !candidate) return inbox;
+        if (!canClaim(candidate, bucket, nowMs)) {
+          // A serial pre-P5 runner must not be tied up by speculative work.
+          const serial = runnerInfo?.activeRunId !== undefined && !runnerInfo.concurrent;
+          const task = workers(session).find(b => canClaim(b, bucket, nowMs))
+            || (serial && !session.needsRecompact ? compact(session) : planCompact(session, nowIso));
+          if (!canClaim(task, bucket, nowMs)) return { skipWrite: true };
+          const fields = await jobBoard(auth, bucket, session);
+          const schedules = await readActiveSchedulesForRunner(auth);
+          task.claimedAt = nowIso;
+          task.status = 'running';
+          return { bg: task, fields, schedules };
         }
-
+        promote(session);
         // Prepare all fallible job inputs before persisting the claim. On CAS retry
         // recompute from the winning session (including any migration watermark).
         const fields = await jobBoard(auth, bucket, session);
@@ -912,20 +939,19 @@ export function createAssistantService({
           scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
           scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
           secret: Boolean(userMsg?.secret || candidate.secret),
-          userMessage: userMsg
-            ? {
-                id: userMsg.id,
-                content: userMsg.content,
-                ...(Array.isArray(userMsg.attachments) && userMsg.attachments.length > 0
-                  ? { attachments: userMsg.attachments }
-                  : {}),
-              }
-            : { id: '', content: '' },
+          userMessage: userInput(session, candidate.runId),
         };
-        return { claimedTurn, fields, schedules };
+        return { claimedTurn, fields, schedules, ...inbox };
       });
 
-      bucket.activeCliSessions = sessionOutcome.session.cliSessions;
+      bucket.activeCliSessions = Object.entries(sessionOutcome.session.cliSessions).map(
+        ([route, state]) => ({ route, sessionId: state.sessionId }),
+      );
+      for (const bg of workers(sessionOutcome.session)) {
+        if (bg.cliSession) bucket.activeCliSessions.push({ route: bg.route, sessionId: bg.cliSession.sessionId });
+      }
+      if (sessionOutcome.delivered) publishPool(bucket, sessionOutcome);
+      if (sessionOutcome.bg) return startBackground(bucket, sessionOutcome, nowMs);
       if (sessionOutcome.waiting) return null;
       if (sessionOutcome.desensitize) return { job: sessionOutcome.desensitize };
       const { claimedTurn } = sessionOutcome;
@@ -936,6 +962,10 @@ export function createAssistantService({
           boardVersion: sessionOutcome.fields.board.version,
           runId: claimedTurn.runId,
           kind: 'turn',
+          legacy: runnerInfo?.activeRunId !== undefined && !runnerInfo?.concurrent,
+          grant: newId('grant'),
+          synced: sessionOutcome.session.pendingContextSync,
+          pageIds: new Set(),
           assistantMessageId: claimedTurn.assistantMessageId,
           route: claimedTurn.route,
           routeLabel: claimedTurn.routeLabel,
@@ -956,7 +986,6 @@ export function createAssistantService({
           cancelAt: null,
           cancelFallbackTimer: null,
         });
-        bucket.runnerState.activeRunId = claimedTurn.runId;
 
         broadcastSse(bucket, 'status', {
           runId: claimedTurn.runId,
@@ -982,52 +1011,12 @@ export function createAssistantService({
           secret: claimedTurn.secret,
           ...(claimedTurn.secret ? { attachmentGrant: bucket.liveRuns.get(claimedTurn.runId).attachmentGrant } : {}),
           userMessage: claimedTurn.userMessage,
-          session: projectSessionForRunner(sessionOutcome.session),
+          session: interactContext(sessionOutcome.session, bucket),
+          interactEpoch: sessionOutcome.session.interactEpoch,
+          runGrant: bucket.liveRuns.get(claimedTurn.runId).grant,
           ...sessionOutcome.fields,
         };
         return { job, schedules: sessionOutcome.schedules };
-      }
-
-      // 2. 其次检查待执行的后台上下文压缩任务
-      if (sessionOutcome.session.needsRecompact && !bucket.pendingCompactRunId
-        && ![...bucket.liveRuns.values()].some(l => l.kind === 'compact')) {
-        bucket.pendingCompactRunId = `compact_${randomBytes(8).toString('hex')}`;
-      }
-      if (bucket.pendingCompactRunId) {
-        const compactRunId = bucket.pendingCompactRunId;
-        const session = sessionOutcome.session;
-        const fields = await jobBoard(auth, bucket, session);
-        const schedules = await readActiveSchedulesForRunner(auth);
-        // Cancel/replacement may have arrived while Vault was in flight.
-        if (bucket.pendingCompactRunId !== compactRunId) return null;
-        bucket.pendingCompactRunId = null;
-        bucket.liveRuns.set(compactRunId, {
-          boardVersion: fields.board.version,
-          runId: compactRunId,
-          kind: 'compact',
-          assistantMessageId: null,
-          route: DEFAULT_ASSISTANT_ROUTE,
-          routeLabel: getAssistantRouteLabel(DEFAULT_ASSISTANT_ROUTE, routes),
-          forceNewSession: false,
-          claimedAt: nowMs,
-          lastEventAt: nowMs,
-          streamedText: '',
-          statusDetail: '正在压缩上下文…',
-          cancelRequested: false,
-          cancelAt: null,
-          cancelFallbackTimer: null,
-        });
-        bucket.runnerState.activeRunId = compactRunId;
-        broadcastSse(bucket, 'status', {
-          runId: compactRunId,
-          kind: 'compact',
-          assistantMessageId: null,
-          type: 'status',
-          status: 'running',
-          statusDetail: '正在压缩上下文…',
-          detail: '正在压缩上下文…',
-        });
-        return { job: { kind: 'compact', runId: compactRunId, session: projectSessionForRunner(session), ...fields }, schedules };
       }
 
       return null;
@@ -1091,11 +1080,6 @@ export function createAssistantService({
           if (runnerInfo.quotas !== undefined) {
             bucket.runnerState.quotas = isPlainObject(runnerInfo.quotas) ? runnerInfo.quotas : null;
           }
-          if (runnerInfo.activeRunId !== undefined) {
-            bucket.runnerState.activeRunId = typeof runnerInfo.activeRunId === 'string' && runnerInfo.activeRunId.trim()
-              ? runnerInfo.activeRunId.trim()
-              : null;
-          }
         }
 
         const runnerPayload = buildRunnerPayload(bucket);
@@ -1103,7 +1087,7 @@ export function createAssistantService({
         const broadcastKey = JSON.stringify({
           online: runnerPayload.online,
           quotas: runnerPayload.quotas,
-          activeRunId: runnerPayload.activeRunId,
+          activeRuns: runnerPayload.activeRuns,
           routeIds: effectiveRoutes.map((r) => `${r.id}:${r.available ?? ''}`),
         });
         if (broadcastKey !== bucket.runnerState.lastBroadcastKey) {
@@ -1117,11 +1101,9 @@ export function createAssistantService({
         const initialSchedulesRev = bucket.schedulesRevision;
         const cacheRevision = bucket.cacheRevision;
         const cache = () => runnerInfo?.cacheLedger === true ? {
-          cacheSync: { agentId: auth.agentId, active: Object.entries(bucket.activeCliSessions || {}).map(
-            ([route, state]) => ({ route, sessionId: state.sessionId }),
-          ) },
+          cacheSync: { agentId: auth.agentId, active: bucket.activeCliSessions || [] },
         } : {};
-        const immediateJob = await tryClaimJob(auth, bucket);
+        const immediateJob = await tryClaimJob(auth, bucket, runnerInfo);
         if (immediateJob) return { ok: true, ...immediateJob, ...cache() };
 
         if (timeoutMs <= 0 || abortDisconnect || closed) {
@@ -1161,7 +1143,7 @@ export function createAssistantService({
           }
 
           bucket.runnerState.lastSeenAt = now();
-          const wokenJob = await tryClaimJob(auth, bucket);
+          const wokenJob = await tryClaimJob(auth, bucket, runnerInfo);
           if (wokenJob) return { ok: true, ...wokenJob, ...cache() };
           if (bucket.schedulesRevision !== initialSchedulesRev || cacheRevision !== bucket.cacheRevision) {
             const schedules = await readActiveSchedulesForRunner(auth);
@@ -1203,63 +1185,70 @@ export function createAssistantService({
       const nowMs = now();
       bucket.runnerState.lastSeenAt = nowMs;
 
-      const live = bucket.liveRuns.get(runId);
-      if (live) {
-        live.lastEventAt = nowMs;
-        if (typeof body.routeUsed === 'string' && body.routeUsed.trim()) {
-          live.route = body.routeUsed.trim();
-          live.routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
-            ? body.routeLabel.trim()
-            : getAssistantRouteLabel(live.route, bucket.runnerState.routes);
-        } else if (typeof body.routeLabel === 'string' && body.routeLabel.trim()) {
-          live.routeLabel = body.routeLabel.trim();
-        }
-
-        if (type === 'delta' && typeof body.text === 'string' && body.text.length > 0) {
-          if (live.streamedText.length < MAX_STREAMED_TEXT_CHARS) {
-            const room = MAX_STREAMED_TEXT_CHARS - live.streamedText.length;
-            live.streamedText += body.text.slice(0, room);
+      return withClaimLock(bucket, () => {
+        const live = bucket.liveRuns.get(runId);
+        if (live && body.runGrant && live.grant !== body.runGrant) return { ok: true, cancelRequested: true };
+        if (live) {
+          live.lastEventAt = nowMs;
+          if (typeof body.routeUsed === 'string' && body.routeUsed.trim()) {
+            live.route = body.routeUsed.trim();
+            live.routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
+              ? body.routeLabel.trim()
+              : getAssistantRouteLabel(live.route, bucket.runnerState.routes);
+          } else if (typeof body.routeLabel === 'string' && body.routeLabel.trim()) {
+            live.routeLabel = body.routeLabel.trim();
           }
-          broadcastSse(bucket, 'delta', {
-            runId,
-            assistantMessageId: live.assistantMessageId,
-            delta: body.text,
-            content: live.streamedText,
-            route: live.route,
-            routeLabel: live.routeLabel,
-          });
-        } else if (type === 'status' || type === 'tool') {
-          const detail = typeof body.detail === 'string'
-            ? body.detail
-            : (typeof body.text === 'string' ? body.text : '');
-          live.statusDetail = detail;
-          if (type === 'tool') {
-            const incomingTools = Array.isArray(body.toolCalls)
-              ? body.toolCalls
-              : (isPlainObject(body.toolCall) ? [body.toolCall] : null);
-            if (incomingTools) {
-              live.toolCalls = mergeLiveToolCalls(live.toolCalls, incomingTools);
+
+          if (type === 'delta' && typeof body.text === 'string' && body.text.length > 0) {
+            if (live.streamedText.length < MAX_STREAMED_TEXT_CHARS) {
+              const room = MAX_STREAMED_TEXT_CHARS - live.streamedText.length;
+              live.streamedText += body.text.slice(0, room);
             }
+            if (!live.bgId || live.inPlace) broadcastSse(bucket, 'delta', {
+              runId,
+              assistantMessageId: live.assistantMessageId,
+              delta: body.text,
+              content: live.streamedText,
+              route: live.route,
+              routeLabel: live.routeLabel,
+            });
+          } else if (type === 'status' || type === 'tool') {
+            const detail = typeof body.detail === 'string'
+              ? body.detail
+              : (typeof body.text === 'string' ? body.text : '');
+            live.statusDetail = detail;
+            if (type === 'tool') {
+              live.usedTool = true;
+              const incomingTools = Array.isArray(body.toolCalls)
+                ? body.toolCalls
+                : (isPlainObject(body.toolCall) ? [body.toolCall] : null);
+              if (incomingTools) {
+                live.toolCalls = mergeLiveToolCalls(live.toolCalls, incomingTools);
+              }
+            }
+            if (live.bgId) broadcastSse(bucket, 'background_progress', { bgId: live.bgId, runId,
+              toolSteps: live.toolCalls.length, detail });
+            if (!live.bgId || live.inPlace) broadcastSse(bucket, 'status', {
+              runId,
+              kind: live.kind,
+              assistantMessageId: live.assistantMessageId,
+              type,
+              status: 'running',
+              statusDetail: detail,
+              detail,
+              route: live.route,
+              routeLabel: live.routeLabel,
+              ...(Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
+            });
           }
-          broadcastSse(bucket, 'status', {
-            runId,
-            kind: live.kind,
-            assistantMessageId: live.assistantMessageId,
-            type,
-            status: 'running',
-            statusDetail: detail,
-            detail,
-            route: live.route,
-            routeLabel: live.routeLabel,
-            ...(Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
-          });
         }
-      }
 
-      return {
-        ok: true,
-        cancelRequested: Boolean(live?.cancelRequested),
-      };
+        return {
+          ok: true,
+          cancelRequested: live ? Boolean(live.cancelRequested || live.interrupt) : !runId.startsWith('desens_'),
+          ...(live?.bgId ? { bgId: live.bgId } : {}),
+        };
+      });
     });
 
     sendJson(res, 200, result);
@@ -1286,6 +1275,31 @@ export function createAssistantService({
     return { ok: true };
   }
 
+  async function completeBackground(auth, bucket, live, body) {
+    const nowIso = new Date(now()).toISOString();
+    const { runId, kind } = live;
+    const result = await updateSessionWithRetry(auth, s => {
+      const bg = s.activeBackgrounds.find(b => b.runId === runId && b.status === 'running');
+      if (!bg) return { skipWrite: true };
+      if (bg.kind === 'compact') {
+        finishCompact(s, bg, live.cancelRequested ? 'canceled' : body.status, body.compactUpdate, nowIso);
+        return {};
+      }
+      bg.pageIds = bg.followups?.length ? [...live.pageIds] : [];
+      return finishBackground(s, bg, live, body, nowIso);
+    });
+    clearLiveRun(bucket, runId);
+    if (!result.skipWrite) {
+      if (result.updatedMessage || kind === 'compact') broadcastSse(bucket, 'complete', {
+        runId, kind: kind === 'compact' ? kind : 'turn', status: live.cancelRequested ? 'canceled' : body.status,
+        message: result.updatedMessage || null, compactSummary: result.session.compactSummary,
+        compactCursor: result.session.compactCursor, board: null,
+      });
+      publishPool(bucket, result);
+    }
+    return { ok: true };
+  }
+
   async function handleRunnerComplete(req, res) {
     const body = await readJsonBodyWithLimit(req, 2 * 1024 * 1024);
     if (!isPlainObject(body)) {
@@ -1306,200 +1320,195 @@ export function createAssistantService({
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
       return withClaimLock(bucket, async () => {
-      if (body.kind === 'desensitize' || runId.startsWith('desens_')) {
-        return completeDesensitize(auth, bucket, runId, status, body);
-      }
-      bucket.runnerState.lastSeenAt = nowMs;
-      if (bucket.runnerState.activeRunId === runId) {
-        bucket.runnerState.activeRunId = null;
-      }
-
-      const live = bucket.liveRuns.get(runId);
-      const kind = body.kind === 'compact' || body.kind === 'turn'
-        ? body.kind
-        : (live?.kind || 'turn');
-
-      if (live && kind !== live.kind) return { ok: true };
-      let sensitive = Boolean(live?.secret);
-      const routeUsed = typeof body.routeUsed === 'string' && body.routeUsed.trim()
-        ? body.routeUsed.trim()
-        : null;
-      const routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
-        ? body.routeLabel.trim()
-        : null;
-
-      // Never let an unmatched completion write CLI or compact state into another namespace.
-      if (!live) {
-        const { session } = await readSessionSafe(auth);
-        const running = session.messages.some(m => m.role === 'assistant' && m.runId === runId && m.status === 'running');
-        if (!running || kind !== 'turn') return { ok: true };
-        sensitive = session.messages.some(m => m.runId === runId && m.secret);
-      }
-      let updatedBoard = null;
-      let boardSkipped = null;
-      // Only acknowledge what this job actually received, never a more recent Web edit.
-      const acknowledged = status === 'done' ? live?.boardVersion : undefined;
-      const hasUpdate = !sensitive && status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
-      if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
-      else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
-      else if (hasUpdate) {
-        const { agentId } = auth;
-        try {
-          updatedBoard = await updateBoardWithRetry(auth, {
-            text: body.boardUpdate, summary: body.boardSummary, ifVersion: acknowledged,
-            writer: { kind: 'assistant', agentId },
-            sourceRef: { agentId, runId, messageId: live.assistantMessageId },
-          });
-        } catch (err) {
-          // A concurrent edit wins. Still finish the turn; the next job will receive that diff.
-          if (err.code !== 'board-conflict') throw err;
-          boardSkipped = err.code;
+        if (body.kind === 'desensitize' || runId.startsWith('desens_')) {
+          return completeDesensitize(auth, bucket, runId, status, body);
         }
-      }
-      const sessionRes = await updateSessionWithRetry(auth, (session) => {
-        if (acknowledged !== undefined) {
-          session.lastSeenBoardVersion = Math.max(session.lastSeenBoardVersion, updatedBoard?.version ?? acknowledged);
+        bucket.runnerState.lastSeenAt = nowMs;
+
+        const live = bucket.liveRuns.get(runId);
+        if (live && body.runGrant && live.grant !== body.runGrant) return { ok: true };
+        if (live?.bgId) return completeBackground(auth, bucket, live, body);
+        const kind = body.kind === 'compact' || body.kind === 'turn'
+          ? body.kind
+          : (live?.kind || 'turn');
+
+        if (live && kind !== live.kind) return { ok: true };
+        let sensitive = Boolean(live?.secret);
+        const routeUsed = typeof body.routeUsed === 'string' && body.routeUsed.trim()
+          ? body.routeUsed.trim()
+          : null;
+        const routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
+          ? body.routeLabel.trim()
+          : null;
+
+        // Never let an unmatched completion write CLI or compact state into another namespace.
+        if (!live) {
+          const { session } = await readSessionSafe(auth);
+          const front = foreground(session);
+          const running = front?.runId === runId && front.status === 'running';
+          if (!running || kind !== 'turn') return { ok: true };
+          sensitive = session.messages.some(m => m.runId === runId && m.secret);
         }
-        let updatedMessage = null;
-
-        if (kind === 'turn') {
-          const msg = session.messages.find(
-            (m) => m.role === 'assistant' && (m.runId === runId || (live?.assistantMessageId && m.id === live.assistantMessageId)),
-          );
-          if (msg) {
-            const incomingContent = typeof body.content === 'string' ? body.content : '';
-            if (incomingContent.length > 0) {
-              msg.content = incomingContent;
-            } else if (status === 'canceled') {
-              if (live?.streamedText) {
-                msg.content = live.streamedText;
-              }
-            } else {
-              msg.content = incomingContent;
-            }
-            msg.status = status;
-            msg.statusDetail = '';
-            msg.error = body.error == null ? null : String(body.error);
-            if (routeUsed) {
-              msg.route = routeUsed;
-              msg.routeLabel = routeLabel || getAssistantRouteLabel(routeUsed, bucket.runnerState.routes);
-            } else if (routeLabel) {
-              msg.routeLabel = routeLabel;
-            } else if (!msg.routeLabel) {
-              msg.routeLabel = getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
-            }
-            if (body.usage !== undefined) {
-              msg.usage = isPlainObject(body.usage) ? body.usage : null;
-            }
-            const user = session.messages.find(m => m.role === 'user' && m.runId === runId);
-            sensitive ||= Boolean(user?.secret || msg.secret);
-            if (status === 'done' && user?.attachments?.length) {
-              const allowed = new Set(user.attachments.map(a => a.fileId));
-              const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
-              if (summaries.length) msg.fileSummaries = summaries;
-            }
-            const rawToolCalls = Array.isArray(body.toolCalls)
-              ? body.toolCalls
-              : (Array.isArray(live?.toolCalls) && live.toolCalls.length > 0 ? live.toolCalls : null);
-            if (rawToolCalls) {
-              const normalizedTools = normalizeAssistantToolCalls(rawToolCalls);
-              if (normalizedTools.length) msg.toolCalls = normalizedTools;
-            }
-            msg.completedAt = nowIso;
-            updatedMessage = { ...msg };
-
-          }
-        }
-
-        if (sensitive) session.cliSessions = {};
-        if (!sensitive && kind === 'turn' && isPlainObject(body.cliSessionUpdate)) {
-          const csRoute = typeof body.cliSessionUpdate.route === 'string'
-            ? body.cliSessionUpdate.route.trim()
-            : '';
-          if (csRoute) {
-            if (!isPlainObject(session.cliSessions)) session.cliSessions = {};
-            session.cliSessions[csRoute] = { ...body.cliSessionUpdate, route: csRoute };
-          }
-        }
-
-        if (kind === 'compact' && status === 'done' && isPlainObject(body.compactUpdate)) {
-          delete session.needsRecompact;
-          if (typeof body.compactUpdate.compactSummary === 'string') {
-            session.compactSummary = body.compactUpdate.compactSummary;
-          }
-          if (typeof body.compactUpdate.compactCursor === 'number' && Number.isFinite(body.compactUpdate.compactCursor)) {
-            session.compactCursor = Math.max(0, Math.floor(body.compactUpdate.compactCursor));
-          }
-          if (body.compactUpdate.resetCliSessions === true) {
-            session.cliSessions = {};
-          }
-        }
-
-        return { updatedMessage };
-      });
-
-      if (sensitive || body.compactUpdate?.resetCliSessions) invalidateCache(bucket);
-      const summaries = !sensitive && sessionRes.updatedMessage?.fileSummaries;
-      if (status === 'done' && summaries?.length) {
-        const byId = new Map(summaries.map(s => [s.fileId, s.summary]));
-        try {
-          await updateFilesManifestWithRetry(auth, (files, manifest) => {
-            // Re-check on every CAS attempt; preserve unrelated raw metadata.
-            const valid = new Set(files.map(f => f.id));
-            let changed = false;
-            const nextFiles = manifest.files.map(f => {
-              const summary = valid.has(f?.id) && byId.get(f.id);
-              if (!summary || (f.summary != null && String(f.summary).trim())) return f;
-              changed = true;
-              return { ...f, summary, updatedAt: nowIso };
+        let updatedBoard = null;
+        let boardSkipped = null;
+        // Only acknowledge what this job actually received, never a more recent Web edit.
+        const acknowledged = status === 'done' ? live?.boardVersion : undefined;
+        const hasUpdate = !sensitive && status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
+        if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
+        else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
+        else if (hasUpdate) {
+          const { agentId } = auth;
+          try {
+            updatedBoard = await updateBoardWithRetry(auth, {
+              text: body.boardUpdate, summary: body.boardSummary, ifVersion: acknowledged,
+              writer: { kind: 'assistant', agentId },
+              sourceRef: { agentId, runId, messageId: live.assistantMessageId },
             });
-            return { nextFiles, skipWrite: !changed };
-          });
-        } catch {
-          // Best effort only: the chat CAS already succeeded.
-        }
-      }
-
-      const linkedScheduleId =
-        sessionRes.updatedMessage?.scheduleId
-        || live?.scheduleId
-        || (isValidScheduleId(body.scheduleId) ? body.scheduleId : null);
-
-      if (!sensitive && linkedScheduleId) {
-        const lastStatus = status === 'done' ? 'done' : 'error';
-        const lastResult = buildScheduleLastResultSummary(status, body.content, live?.streamedText, body.error);
-        const schedRes = await updateSchedulesWithRetry(auth, (doc) => {
-          const item = doc.items.find((it) => it.id === linkedScheduleId);
-          if (!item) return { skipWrite: true };
-          item.lastStatus = lastStatus;
-          item.lastResult = lastResult;
-          if (item.triggerType === 'once' && status === 'error') {
-            item.status = 'failed';
-            item.nextRunAt = null;
+          } catch (err) {
+            // A concurrent edit wins. Still finish the turn; the next job will receive that diff.
+            if (err.code !== 'board-conflict') throw err;
+            boardSkipped = err.code;
           }
-          item.updatedAt = nowIso;
-          return { updatedSchedule: { ...item } };
-        });
-        if (!schedRes.skipWrite) {
-          notifySchedulesChanged(bucket, schedRes.doc, { wakeRunner: false });
         }
-      }
+        const sessionRes = await updateSessionWithRetry(auth, (session) => {
+          const front = foreground(session);
+          if (front?.runId !== runId || front.status !== 'running') return { skipWrite: true };
+          if (acknowledged !== undefined) {
+            session.lastSeenBoardVersion = Math.max(session.lastSeenBoardVersion, updatedBoard?.version ?? acknowledged);
+          }
+          let updatedMessage = null;
 
-      clearLiveRun(bucket, runId);
+          if (kind === 'turn') {
+            const msg = session.messages.find(
+              (m) => m.role === 'assistant' && (m.runId === runId || (live?.assistantMessageId && m.id === live.assistantMessageId)),
+            );
+            if (msg) {
+              const incomingContent = typeof body.content === 'string' ? body.content : '';
+              if (incomingContent.length > 0) {
+                msg.content = incomingContent;
+              } else if (status === 'canceled') {
+                if (live?.streamedText) {
+                  msg.content = live.streamedText;
+                }
+              } else {
+                msg.content = incomingContent;
+              }
+              msg.status = status;
+              msg.statusDetail = '';
+              msg.error = body.error == null ? null : String(body.error);
+              if (routeUsed) {
+                msg.route = routeUsed;
+                msg.routeLabel = routeLabel || getAssistantRouteLabel(routeUsed, bucket.runnerState.routes);
+              } else if (routeLabel) {
+                msg.routeLabel = routeLabel;
+              } else if (!msg.routeLabel) {
+                msg.routeLabel = getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
+              }
+              if (body.usage !== undefined) {
+                msg.usage = isPlainObject(body.usage) ? body.usage : null;
+              }
+              const user = userInput(session, runId);
+              sensitive ||= Boolean(user?.secret || msg.secret);
+              if (status === 'done' && user?.attachments?.length) {
+                const allowed = new Set(user.attachments.map(a => a.fileId));
+                const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
+                if (summaries.length) msg.fileSummaries = summaries;
+              }
+              const rawToolCalls = Array.isArray(body.toolCalls)
+                ? body.toolCalls
+                : (Array.isArray(live?.toolCalls) && live.toolCalls.length > 0 ? live.toolCalls : null);
+              if (rawToolCalls) {
+                const normalizedTools = normalizeAssistantToolCalls(rawToolCalls);
+                if (normalizedTools.length) msg.toolCalls = normalizedTools;
+              }
+              msg.completedAt = nowIso;
+              updatedMessage = { ...msg };
 
-      broadcastSse(bucket, 'complete', {
-        runId,
-        kind,
-        status,
-        message: sessionRes.updatedMessage ?? null,
-        compactSummary: sessionRes.session.compactSummary,
-        compactCursor: sessionRes.session.compactCursor,
-        board: updatedBoard,
-        ...(boardSkipped ? { boardSkipped } : {}),
-      });
+            }
+          }
 
-      if (sensitive) wakePollWaiters(bucket);
-      return boardSkipped ? { ok: true, boardSkipped } : { ok: true };
+          if (sensitive) session.cliSessions = {};
+          if (!sensitive && kind === 'turn' && isPlainObject(body.cliSessionUpdate)) {
+            const csRoute = typeof body.cliSessionUpdate.route === 'string'
+              ? body.cliSessionUpdate.route.trim()
+              : '';
+            if (csRoute && csRoute !== '__proto__') {
+              if (!isPlainObject(session.cliSessions)) session.cliSessions = {};
+              session.cliSessions[csRoute] = { ...body.cliSessionUpdate, route: csRoute };
+            }
+          }
+
+          if (session.wakeInput?.runId === runId) delete session.wakeInput;
+          if (!sensitive && status === 'done') {
+            session.pendingContextSync = session.pendingContextSync.filter(id => !live?.synced?.includes(id));
+          }
+          const effects = settle(session, nowIso);
+          planCompact(session, nowIso);
+          return { updatedMessage, ...effects };
+        });
+        if (sessionRes.skipWrite) return { ok: true };
+
+        const summaries = !sensitive && sessionRes.updatedMessage?.fileSummaries;
+        if (status === 'done' && summaries?.length) {
+          const byId = new Map(summaries.map(s => [s.fileId, s.summary]));
+          try {
+            await updateFilesManifestWithRetry(auth, (files, manifest) => {
+              // Re-check on every CAS attempt; preserve unrelated raw metadata.
+              const valid = new Set(files.map(f => f.id));
+              let changed = false;
+              const nextFiles = manifest.files.map(f => {
+                const summary = valid.has(f?.id) && byId.get(f.id);
+                if (!summary || (f.summary != null && String(f.summary).trim())) return f;
+                changed = true;
+                return { ...f, summary, updatedAt: nowIso };
+              });
+              return { nextFiles, skipWrite: !changed };
+            });
+          } catch {
+            // Best effort only: the chat CAS already succeeded.
+          }
+        }
+
+        const linkedScheduleId =
+          sessionRes.updatedMessage?.scheduleId
+          || live?.scheduleId
+          || (isValidScheduleId(body.scheduleId) ? body.scheduleId : null);
+
+        if (!sensitive && linkedScheduleId) {
+          const lastStatus = status === 'done' ? 'done' : 'error';
+          const lastResult = buildScheduleLastResultSummary(status, body.content, live?.streamedText, body.error);
+          const schedRes = await updateSchedulesWithRetry(auth, (doc) => {
+            const item = doc.items.find((it) => it.id === linkedScheduleId);
+            if (!item) return { skipWrite: true };
+            item.lastStatus = lastStatus;
+            item.lastResult = lastResult;
+            if (item.triggerType === 'once' && status === 'error') {
+              item.status = 'failed';
+              item.nextRunAt = null;
+            }
+            item.updatedAt = nowIso;
+            return { updatedSchedule: { ...item } };
+          });
+          if (!schedRes.skipWrite) {
+            notifySchedulesChanged(bucket, schedRes.doc, { wakeRunner: false });
+          }
+        }
+
+        clearLiveRun(bucket, runId);
+
+        broadcastSse(bucket, 'complete', {
+          runId,
+          kind,
+          status,
+          message: sessionRes.updatedMessage ?? null,
+          compactSummary: sessionRes.session.compactSummary,
+          compactCursor: sessionRes.session.compactCursor,
+          board: updatedBoard,
+          ...(boardSkipped ? { boardSkipped } : {}),
+        });
+
+        publishPool(bucket, sessionRes);
+        return boardSkipped ? { ok: true, boardSkipped } : { ok: true };
       });
     });
 
@@ -1575,6 +1584,9 @@ export function createAssistantService({
           return { ok: true, skipped: true, reason: 'already_running', schedule: target };
         }
 
+        if (foreground(sessionSnapBefore.session)) {
+          return { ok: true, skipped: true, reason: 'interact_busy', schedule: target };
+        }
         const effectiveRoutes = getEffectiveRoutes(bucket);
         const runId = `run_${randomBytes(8).toString('hex')}`;
         const userMsgId = `msg_${randomBytes(8).toString('hex')}`;
@@ -1582,6 +1594,9 @@ export function createAssistantService({
         const userContent = `[计划任务] ${target.title}\n${target.prompt}`;
 
         const sessionOutcome = await updateSessionWithRetry(auth, async (session) => {
+          // Recheck on CAS retries; a new Interact may have won the race.
+          if (foreground(session)) return { skipWrite: true };
+          promote(session);
           const fields = await jobBoard(auth, bucket, session);
           const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
             ? target.route
@@ -1624,6 +1639,7 @@ export function createAssistantService({
           return { userMessage, assistantMessage, route, routeLabel, statusDetail, fields };
         });
 
+        if (sessionOutcome.skipWrite) return { ok: true, skipped: true, reason: 'interact_busy', schedule: target };
         const schedOutcome = await updateSchedulesWithRetry(auth, (doc) => {
           const item = doc.items.find((it) => it.id === scheduleId);
           if (!item) return { skipWrite: true, updatedSchedule: target };
@@ -1643,9 +1659,11 @@ export function createAssistantService({
         clearLiveRun(bucket, runId);
         bucket.liveRuns.set(runId, {
           boardVersion: sessionOutcome.fields.board.version,
+          grant: newId('grant'), pageIds: new Set(), synced: sessionOutcome.session.pendingContextSync,
           runId,
           kind: 'turn',
           assistantMessageId: assistantMsgId,
+          toolCalls: [],
           route: sessionOutcome.route,
           routeLabel: sessionOutcome.routeLabel,
           scheduleId: target.id,
@@ -1659,7 +1677,6 @@ export function createAssistantService({
           cancelAt: null,
           cancelFallbackTimer: null,
         });
-        bucket.runnerState.activeRunId = runId;
 
 
         broadcastSse(bucket, 'turn_created', {
@@ -1683,7 +1700,9 @@ export function createAssistantService({
             id: sessionOutcome.userMessage.id,
             content: sessionOutcome.userMessage.content,
           },
-          session: projectSessionForRunner(sessionOutcome.session),
+          session: interactContext(sessionOutcome.session, bucket),
+          interactEpoch: sessionOutcome.session.interactEpoch,
+          agentId: auth.agentId, runGrant: bucket.liveRuns.get(runId).grant,
           ...sessionOutcome.fields,
         };
 
@@ -1850,7 +1869,7 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req);
       const bucket = getBucket(auth);
-      await finalizeTimedOutCancellations(auth, bucket);
+      await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       const board = await readBoardSafe(auth);
       const [sessionSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
@@ -1892,7 +1911,7 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req);
       const bucket = getBucket(auth);
-      await finalizeTimedOutCancellations(auth, bucket);
+      await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       const sessionSnap = await readSessionSafe(auth);
       const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
       const page = sliceSessionMessagesPage(overlaidSession.messages, { before, limit });
@@ -1915,7 +1934,7 @@ export function createAssistantService({
     const initCtx = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req);
       const bucket = getBucket(auth);
-      await finalizeTimedOutCancellations(auth, bucket);
+      await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       const board = await readBoardSafe(auth);
       const [sessionSnap, schedulesSnap] = await Promise.all([
         readSessionSafe(auth),
@@ -2100,7 +2119,8 @@ export function createAssistantService({
     session.compactCursor = 0;
     session.compactSnapshotMsgId = null;
     session.pendingBase = null;
-    session.pendingContextSync = [];
+    delete session.recentBackgrounds;
+    delete session.compactFailedAtMsgId;
     session.activeBackgrounds = session.activeBackgrounds?.filter(b => b.kind !== 'compact');
     session.cliSessions = {};
     session.interactEpoch++;
@@ -2142,7 +2162,8 @@ export function createAssistantService({
           // private sibling also suppresses stale attachments, summaries and tool calls.
           const affectedRuns = new Set(targets.map(m => m.runId));
           const affected = session.messages.filter(m => affectedRuns.has(m.runId));
-          if (session.messages.some(m => m.status === 'running' || (m.status === 'pending' && affectedRuns.has(m.runId)))) {
+          if (workers(session).some(b => b.kind === 'demoted') || session.handoffInbox.some(h => affectedRuns.has(h.message?.runId))
+            || session.messages.some(m => m.status === 'running' || (m.status === 'pending' && affectedRuns.has(m.runId)))) {
             throw new HttpError(409, 'run-in-progress', '请先停止进行中的回复。');
           }
           const changed = targets.filter(m => body.secret
@@ -2262,11 +2283,12 @@ export function createAssistantService({
       // before the files PUT: even a lost response may mean the lock was written.
       let lockRefs;
       const updated = await updateSessionWithRetry(auth, async (session) => {
-        const active = session.messages.find(
-          (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
-        );
-        if (active) {
-          throw new HttpError(409, 'run-in-progress', '当前有正在生成的回复，请等待完成或先点击停止生成。');
+        const active = foreground(session);
+        const live = active && bucket.liveRuns.get(active.runId);
+        // Never mix privacy domains, reuse a disposable CLI, or silently reroute
+        // work already claimed by a pre-pool (serial) runner.
+        if (active && (active.secret || body.secret || live?.legacy)) {
+          throw new HttpError(409, 'run-in-progress', '请等待保密回合或旧版 Runner 完成。');
         }
 
         const route = requestedRoute
@@ -2309,10 +2331,42 @@ export function createAssistantService({
             await updateTempAttachmentLocks(auth, lockRefs, 'lock');
           }
         }
+        const switched = session.selectedRoute !== route;
         session.selectedRoute = route;
+        const batchable = m => !m.triggerSource || m.triggerSource === 'user';
+        const pending = session.messages.find(m => unfinished(m) && !m.handoffFromBgId && m.status === 'pending' && batchable(m));
+        const restart = !pending && live && !live.cancelRequested && batchable(active)
+          && !live.usedTool && !live.streamedText;
+        const batch = pending || (restart && active);
+        let bg;
+        if (batch) {
+          const oldId = batch.runId;
+          const previous = userInput(session, oldId);
+          if (new Set([...(previous.attachments || []).map(a => a.fileId), ...requestedFileIds]).size > MAX_ASSISTANT_ATTACHMENTS
+            || previous.content.length + content.length + 2 > MAX_ASSISTANT_MESSAGE_CHARS) {
+            throw new HttpError(400, 'batch-too-large', '同一批次消息或附件过多。');
+          }
+          // Single-shot CLIs cannot append to stdin after EOF. Revoke an
+          // unproductive claim, rotate its run id and requeue the same bubble.
+          const nextId = restart ? runId : oldId;
+          for (const m of session.messages) if (m.runId === oldId) m.runId = nextId;
+          userMessage.runId = nextId;
+          Object.assign(batch, assistantMessage, { id: batch.id, runId: nextId });
+          delete batch.claimedAt;
+          session.messages.splice(session.messages.indexOf(batch), 0, userMessage);
+          if (restart) {
+            delete session.cliSessions[live.route];
+            promote(session);
+          }
+          planCompact(session, nowIso, { switched });
+          return { userMessage, assistantMessage: batch, route, merged: true, revoked: restart ? oldId : null };
+        }
+        if (live && batchable(active) && !live.cancelRequested && workers(session).length < maxBackgrounds) {
+          bg = demote(session, active, live, nowIso);
+        }
         session.messages.push(userMessage, assistantMessage);
-
-        return { userMessage, assistantMessage, route };
+        planCompact(session, nowIso, { switched });
+        return { userMessage, assistantMessage, route, bg };
       }).catch(async err => {
         if (lockRefs?.length) {
           for (const ref of lockRefs) bucket.pendingPostRollbacks.add(ref);
@@ -2323,13 +2377,20 @@ export function createAssistantService({
         throw err;
       });
 
-      if (forceNewSession) {
-        bucket.pendingForceNewSession.set(runId, true);
+      const accepted = updated.userMessage.runId;
+      if (updated.revoked) {
+        clearLiveRun(bucket, updated.revoked);
+        bucket.pendingForceNewSession.delete(updated.revoked);
       }
-
-      wakePollWaiters(bucket);
+      if (updated.bg) {
+        const { runId, bgId, inPlace, messageId } = updated.bg;
+        Object.assign(bucket.liveRuns.get(runId), { kind: 'demoted', bgId, inPlace });
+        broadcastSse(bucket, 'turn_demoted', { runId, bgId, inPlace, assistantMessageId: messageId });
+      }
+      if (forceNewSession || updated.revoked) bucket.pendingForceNewSession.set(accepted, true);
+      publishPool(bucket, updated);
       broadcastSse(bucket, 'turn_created', {
-        runId,
+        runId: accepted, merged: updated.merged, replacesRunId: updated.revoked,
         userMessage: updated.userMessage,
         assistantMessage: updated.assistantMessage,
         selectedRoute: updated.route,
@@ -2338,8 +2399,117 @@ export function createAssistantService({
       const [userMessage, assistantMessage] = projectAssistantMessages(
         [updated.userMessage, updated.assistantMessage], getRequestSearchParams(req).get('includeSecret') === '1',
       );
-      return { ok: true, runId, userMessage, assistantMessage };
+      return { ok: true, runId: accepted, merged: updated.merged, userMessage, assistantMessage };
     }
+  }
+
+  // Each Chrome stdio proxy has its own selection. Fence a page across all
+  // assistants sharing this account; a foreground lease follows a demotion.
+  function tabLease(auth, live, body) {
+    if (body.action === 'open') return { ok: true };
+    if (!['acquire', 'release', 'check'].includes(body.action)) throw new HttpError(400, 'bad-action', '无效租约操作。');
+    const id = String(body.pageId ?? '');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new HttpError(400, 'bad-page-id', '无效标签页。');
+    if (body.action === 'acquire') {
+      for (const bucket of accounts.get(auth.account.id).values()) {
+        for (const other of bucket.liveRuns.values()) {
+          if (other !== live && other.pageIds?.has(id)) throw new HttpError(409, 'page-busy', '其他任务正在使用该标签页。');
+        }
+      }
+      live.pageIds.add(id);
+    } else if (!live.pageIds.has(id)) {
+      throw new HttpError(403, 'not-owner', '禁止访问未租用的标签页。');
+    } else if (body.action === 'release') live.pageIds.delete(id);
+    if (live.bgId && body.action !== 'check') {
+      broadcastSse(getBucket(auth), 'background_progress', { bgId: live.bgId, pageIds: [...live.pageIds] });
+    }
+    return { ok: true, pageId: id };
+  }
+
+  async function handleControl(req, res, action, fromRunner) {
+    const token = !fromRunner && requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 128 * 1024);
+    if (!isPlainObject(body)) throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    const control = async base => {
+      const auth = scopedAuth(base, req, body);
+      const bucket = getBucket(auth);
+      return withClaimLock(bucket, async () => {
+        if (fromRunner) {
+          const caller = bucket.liveRuns.get(body.runId);
+          if (auth.keyTier !== 'internal' || !caller?.grant || caller.grant !== body.runGrant
+            || caller.secret || caller.cancelRequested || caller.interrupt || caller.kind === 'compact'
+            || (caller.bgId && action !== 'tab')) {
+            throw new HttpError(403, 'not-interact', '无权调用该工具或本轮已结束。');
+          }
+          caller.usedTool = true;
+          if (action === 'tab') return tabLease(auth, caller, body);
+        }
+        const stamp = new Date(now()).toISOString();
+        const routes = getEffectiveRoutes(bucket);
+        const outcome = await updateSessionWithRetry(auth, session => {
+          const pool = workers(session);
+          if (action === 'bg_list') {
+            return { skipWrite: true, response: { limit: maxBackgrounds,
+              active: pool.map(b => backgroundView(b, bucket.liveRuns.get(b.runId))),
+              recent: (session.recentBackgrounds || []).map(b => backgroundView(b)) } };
+          }
+          if (action === 'bg_spawn') {
+            if (pool.length >= maxBackgrounds) throw new HttpError(409, 'pool-full', '后台任务已满。');
+            const instruction = typeof body.instruction === 'string' && body.instruction.trim();
+            const route = body.route ?? session.selectedRoute;
+            if (!instruction || instruction.length > MAX_ASSISTANT_MESSAGE_CHARS || !isKnownAssistantRoute(route, routes)
+              || (body.subdir !== undefined && (typeof body.subdir !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.subdir)))) {
+              throw new HttpError(400, 'bad-task', '请检查指令、模型路线和工作子目录。');
+            }
+            const bgId = newId('bg');
+            session.activeBackgrounds.push({ kind: 'worker', bgId, runId: newId('run'), messageId: newId('msg'),
+              instruction, summary: instruction.slice(0, 240), route, subdir: body.subdir, createdAt: stamp,
+              status: 'pending', followups: [] });
+            return { response: { bgId, status: 'pending' } };
+          }
+          const bg = pool.find(b => b.bgId === body.bgId);
+          if (!bg) {
+            const response = completedOutput(session, body.bgId);
+            if (response) return { skipWrite: true, response };
+            throw new HttpError(404, 'no-task', '找不到后台任务。');
+          }
+          const live = bucket.liveRuns.get(bg.runId);
+          if (action === 'bg_cancel') {
+            bg.followups = [];
+            bg.interrupt = false;
+            const effects = finishBackground(session, bg, live, { status: 'canceled',
+              error: typeof body.reason === 'string' ? body.reason.slice(0, 300) : '' }, stamp);
+            return { ...effects, revoked: bg.runId, response: { status: 'canceled' } };
+          }
+          const text = typeof body.message === 'string' && body.message.trim();
+          if (!text || text.length > MAX_ASSISTANT_MESSAGE_CHARS || !['interrupt', 'followup'].includes(body.mode)) {
+            throw new HttpError(400, 'bad-steer', '请提供补充指令与 followup 或 interrupt 模式。');
+          }
+          const updatedMessage = freezeDraft(session, bg, live?.streamedText, stamp);
+          bg.steered = true;
+          if (bg.status === 'pending') {
+            bg.step = [bg.step || bg.instruction, text].join('\n\n');
+          } else {
+            (bg.followups ??= []).push(text);
+            if (body.mode === 'interrupt') bg.interrupt = true;
+          }
+          if ((bg.step?.length || 0) + (bg.followups || []).join('\n').length > 64_000) {
+            throw new HttpError(400, 'steer-too-large', '待处理的补充过长。');
+          }
+          return { updatedMessage, bg, response: { status: 'queued', mode: body.mode } };
+        });
+        if (outcome.revoked) clearLiveRun(bucket, outcome.revoked);
+        if (outcome.bg) {
+          const live = bucket.liveRuns.get(outcome.bg.runId);
+          if (live) Object.assign(live, { interrupt: outcome.bg.interrupt, inPlace: false });
+        }
+        if (outcome.updatedMessage) broadcastSse(bucket, 'complete', { kind: 'turn',
+          runId: outcome.updatedMessage.runId, status: 'canceled', message: outcome.updatedMessage });
+        if (!outcome.skipWrite) publishPool(bucket, outcome);
+        return { ok: true, ...outcome.response };
+      });
+    };
+    sendJson(res, 200, await (fromRunner ? withMcpVaultAuth(req, control) : withVaultAuth(token, control)));
   }
 
   async function handleCancel(req, res) {
@@ -2356,99 +2526,107 @@ export function createAssistantService({
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
 
-      // 情况 1：任务已被 Runner 认领正在运行（liveRuns 中存在）
-      let live = targetRunId ? bucket.liveRuns.get(targetRunId) : null;
-      if (!live && !targetRunId && bucket.liveRuns.size > 0) {
-        live = bucket.liveRuns.values().next().value;
-      }
-
-      if (live) {
-        live.cancelRequested = true;
-        if (!live.cancelAt) {
-          live.cancelAt = now();
+      return withClaimLock(bucket, async () => {
+        // 情况 1：任务已被 Runner 认领正在运行（liveRuns 中存在）
+        let live = targetRunId ? bucket.liveRuns.get(targetRunId) : null;
+        if (!live && !targetRunId && bucket.liveRuns.size > 0) {
+          live = [...bucket.liveRuns.values()].find(l => !l.bgId);
         }
-        live.statusDetail = '正在停止生成…';
-        broadcastSse(bucket, 'status', {
-          runId: live.runId,
-          kind: live.kind,
-          assistantMessageId: live.assistantMessageId,
-          type: 'status',
-          status: 'running',
-          statusDetail: live.statusDetail,
-          detail: live.statusDetail,
-          cancelRequested: true,
-          route: live.route,
-          routeLabel: live.routeLabel,
+
+        if (live) {
+          live.cancelRequested = true;
+          if (!live.cancelAt) {
+            live.cancelAt = now();
+          }
+          live.statusDetail = '正在停止生成…';
+          broadcastSse(bucket, 'status', {
+            runId: live.runId,
+            kind: live.kind,
+            assistantMessageId: live.assistantMessageId,
+            type: 'status',
+            status: 'running',
+            statusDetail: live.statusDetail,
+            detail: live.statusDetail,
+            cancelRequested: true,
+            route: live.route,
+            routeLabel: live.routeLabel,
+          });
+
+          if (!live.cancelFallbackTimer) {
+            const capturedAuth = auth;
+            const capturedLive = live;
+            live.cancelFallbackTimer = setTimeout(() => {
+              capturedLive.cancelFallbackTimer = null;
+              if (closed) return;
+              void withClaimLock(bucket, () => finalizeCanceledLiveRun(capturedAuth, bucket, capturedLive)).catch(() => {});
+            }, cancelFallbackMs);
+          }
+
+          return {
+            ok: true,
+            runId: live.runId,
+            status: 'canceling',
+            cancelRequested: true,
+          };
+        }
+
+        // 情况 2：任务仍在 pending 未被 Runner 取走（或 BFF 重启后孤儿 running），直接原地置 canceled
+        const updated = await updateSessionWithRetry(auth, (session) => {
+          const msg = [...session.messages].reverse().find(
+            (m) =>
+              m.role === 'assistant'
+              && (m.status === 'pending' || m.status === 'running')
+              && !m.handoffFromBgId && (!targetRunId || m.runId === targetRunId),
+          );
+          if (!msg) {
+            const task = compact(session);
+            if (task && (targetRunId === task.runId || (!targetRunId && task.status === 'pending'))) {
+              finishCompact(session, task, 'canceled');
+              return { canceledCompact: task.runId };
+            }
+            return { skipWrite: true, canceledMessage: null };
+          }
+          msg.status = 'canceled';
+          msg.statusDetail = '';
+          msg.completedAt = new Date(now()).toISOString();
+          if (session.wakeInput?.runId === msg.runId) delete session.wakeInput;
+          return { canceledMessage: { ...msg }, ...settle(session, msg.completedAt) };
         });
 
-        if (!live.cancelFallbackTimer) {
-          const capturedAuth = auth;
-          const capturedLive = live;
-          live.cancelFallbackTimer = setTimeout(() => {
-            capturedLive.cancelFallbackTimer = null;
-            if (closed) return;
-            void finalizeCanceledLiveRun(capturedAuth, bucket, capturedLive).catch(() => {});
-          }, cancelFallbackMs);
+        if (updated.canceledMessage) {
+          publishPool(bucket, updated);
+          bucket.pendingForceNewSession.delete(updated.canceledMessage.runId);
+          broadcastSse(bucket, 'complete', {
+            runId: updated.canceledMessage.runId,
+            kind: 'turn',
+            status: 'canceled',
+            message: updated.canceledMessage,
+            compactSummary: updated.session.compactSummary,
+            compactCursor: updated.session.compactCursor,
+            board: null,
+          });
+          return {
+            ok: true,
+            runId: updated.canceledMessage.runId,
+            status: 'canceled',
+            cancelRequested: true,
+          };
         }
 
-        return {
-          ok: true,
-          runId: live.runId,
-          status: 'canceling',
-          cancelRequested: true,
-        };
-      }
-
-      // 情况 2：任务仍在 pending 未被 Runner 取走（或 BFF 重启后孤儿 running），直接原地置 canceled
-      const updated = await updateSessionWithRetry(auth, (session) => {
-        const msg = [...session.messages].reverse().find(
-          (m) =>
-            m.role === 'assistant'
-            && (m.status === 'pending' || m.status === 'running')
-            && (!targetRunId || m.runId === targetRunId),
-        );
-        if (!msg) {
-          return { skipWrite: true, canceledMessage: null };
+        if (updated.canceledCompact) {
+          const runId = updated.canceledCompact;
+          publishPool(bucket, updated);
+          broadcastSse(bucket, 'complete', {
+            runId,
+            kind: 'compact',
+            status: 'canceled',
+            message: null,
+          });
+          return { ok: true, runId, status: 'canceled', cancelRequested: true };
         }
-        msg.status = 'canceled';
-        msg.statusDetail = '';
-        msg.completedAt = new Date(now()).toISOString();
-        return { canceledMessage: { ...msg } };
+
+        return { ok: true, runId: targetRunId, status: 'idle', cancelRequested: false };
       });
-
-      if (updated.canceledMessage) {
-        bucket.pendingForceNewSession.delete(updated.canceledMessage.runId);
-        broadcastSse(bucket, 'complete', {
-          runId: updated.canceledMessage.runId,
-          kind: 'turn',
-          status: 'canceled',
-          message: updated.canceledMessage,
-          compactSummary: updated.session.compactSummary,
-          compactCursor: updated.session.compactCursor,
-          board: null,
-        });
-        return {
-          ok: true,
-          runId: updated.canceledMessage.runId,
-          status: 'canceled',
-          cancelRequested: true,
-        };
-      }
-
-      // 情况 3：待执行的压缩任务
-      if (bucket.pendingCompactRunId && (!targetRunId || bucket.pendingCompactRunId === targetRunId)) {
-        const runId = bucket.pendingCompactRunId;
-        bucket.pendingCompactRunId = null;
-        broadcastSse(bucket, 'complete', {
-          runId,
-          kind: 'compact',
-          status: 'canceled',
-          message: null,
-        });
-        return { ok: true, runId, status: 'canceled', cancelRequested: true };
-      }
-
-      return { ok: true, runId: targetRunId, status: 'idle', cancelRequested: false };
     });
 
     sendJson(res, 200, result);
@@ -2470,10 +2648,13 @@ export function createAssistantService({
         throw new HttpError(400, 'bad-route', `未知的模型路由：${route || '(空)'}`);
       }
 
-      await updateSessionWithRetry(auth, (session) => {
+      await withClaimLock(bucket, () => updateSessionWithRetry(auth, session => {
+        const switched = session.selectedRoute !== route;
         session.selectedRoute = route;
+        planCompact(session, new Date(now()).toISOString(), { switched });
         return {};
-      });
+      }));
+      wakePollWaiters(bucket);
 
       broadcastSse(bucket, 'route_changed', {
         selectedRoute: route,
@@ -2497,17 +2678,23 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
-      await finalizeTimedOutCancellations(auth, bucket);
+      await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
 
       if (clearMessages) return withClaimLock(bucket, async () => {
         const updated = await updateSessionWithRetry(auth, (session) => {
           const active = session.messages.find(
             (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
           );
-          if (active) {
+          if (active || workers(session).length) {
             throw new HttpError(409, 'run-in-progress', '请先停止当前正在生成的回复再清空对话。');
           }
           delete session.needsRecompact;
+          delete session.compactFailedAtMsgId;
+          delete session.wakeInput;
+          delete session.recentBackgrounds;
+          session.activeBackgrounds = [];
+          session.handoffInbox = [];
+          session.interactEpoch++;
           session.messages = [];
           session.compactSummary = '';
           session.compactCursor = 0;
@@ -2519,7 +2706,6 @@ export function createAssistantService({
           return {};
         });
 
-        bucket.pendingCompactRunId = null;
         for (const live of bucket.liveRuns.values()) if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
         invalidateCache(bucket);
         broadcastSse(bucket, 'session_cleared', {
@@ -2533,8 +2719,13 @@ export function createAssistantService({
         };
       });
 
-      const runId = `compact_${randomBytes(8).toString('hex')}`;
-      bucket.pendingCompactRunId = runId;
+      const { runId } = await withClaimLock(bucket, () => updateSessionWithRetry(auth, session => {
+        const existing = compact(session);
+        if (existing) return { skipWrite: true, runId: existing.runId };
+        if (session.pendingBase) throw new HttpError(409, 'compact-ready', '正在等待本轮结束后接班。');
+        const task = planCompact(session, new Date(now()).toISOString(), { manual: true });
+        return { runId: task.runId };
+      }));
       wakePollWaiters(bucket);
       broadcastSse(bucket, 'status', {
         runId,
@@ -2848,7 +3039,7 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
-      await finalizeTimedOutCancellations(auth, bucket);
+      await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       const effectiveRoutes = getEffectiveRoutes(bucket);
       const nowMs = now();
       const nowIso = new Date(nowMs).toISOString();
@@ -2960,6 +3151,13 @@ export function createAssistantService({
   async function dispatch(req, res, pathname) {
     if (!pathname.startsWith('/api/ai-desk/assistant/')) {
       return false;
+    }
+
+    const command = /^\/api\/ai-desk\/assistant\/(runner\/)?(bg_spawn|bg_list|bg_steer|bg_cancel|tab)$/.exec(pathname);
+    if (command && (command[1] || command[2] !== 'tab')) {
+      if (req.method !== 'POST') sendJson(res, 405, { ok: false, code: 'method-not-allowed' });
+      else await handleControl(req, res, command[2], Boolean(command[1]));
+      return true;
     }
 
     // Runner 桥接路由（Bearer mcpk_...）

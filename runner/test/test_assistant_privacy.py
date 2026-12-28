@@ -61,6 +61,25 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(index.read_text(), '{"session_id":"other"}\n')
         self.assertEqual(json.loads(self.ledger.path.read_text()), [])
 
+    def test_concurrent_disposable_writer_survives_other_job_reconcile_and_drain(self):
+        def start(sid, disposable):
+            self.ledger.record('cloud-main', route('opencode'), sid, disposable, owner=sid)
+            return self.seed(f'.local/share/opencode/storage/session/demo/{sid}.json')
+
+        compact = start('ses_snapshot', True)
+        private = start('ses_private', True)
+        fresh = start('ses_fresh', False)
+        self.ledger.reconcile({'agentId': 'cloud-main', 'active': []})
+        self.ledger.release('ses_snapshot')
+        self.assertFalse(compact.exists())
+        self.assertTrue(private.exists())
+        self.ledger.release('ses_private')
+        self.assertFalse(private.exists())
+        self.ledger.release('ses_fresh')
+        self.assertTrue(fresh.exists())
+        self.ledger.reconcile({'agentId': 'cloud-main', 'active': []})
+        self.assertFalse(fresh.exists())
+
     def test_opencode_sqlite_and_restart_retry(self):
         path = self.seed('.local/share/opencode/opencode.db', '')
         with closing(sqlite3.connect(path)) as db:

@@ -218,7 +218,7 @@ def _completed_dialogue(messages: list[dict], exclude_run_id: str | None = None)
     return out
 
 
-def _format_turn_lines(turns: list[dict], max_chars: int) -> str:
+def _format_turn_lines(turns: list[dict], max_chars: int | None) -> str:
     if not turns:
         return ""
     chunks: list[str] = []
@@ -240,11 +240,11 @@ def _format_turn_lines(turns: list[dict], max_chars: int) -> str:
             for item in (m.get("fileSummaries") or [])[:10]:
                 if isinstance(item, dict) and item.get("summary"):
                     att_prefix += f"[附件摘要 fileId={item.get('fileId')}: {item['summary'][:1000]}]\n"
-        if len(text) > 2500:
+        if max_chars and len(text) > 2500:
             text = text[:2450] + "\n…[已截断]"
         body = f"{att_prefix}{text}".strip()
         entry = f"【{role_label}】\n{body}"
-        if used + len(entry) > max_chars and chunks:
+        if max_chars and used + len(entry) > max_chars and chunks:
             break
         chunks.append(entry)
         used += len(entry)
@@ -333,6 +333,22 @@ def build_prompt_plan(
         effective_user_text = "请查看上述上传的图片/文件并协助处理。"
     changes = board_changes_block(board_external_changes)
     tail_pieces = [changes, time_tag] if changes else [time_tag]
+    # Explicit sync is independent of the CLI's last-seen cursor. A demoted
+    # bubble can finish *behind* that cursor; never truncate or replay it twice.
+    sync_ids = set(sdoc.get('pendingContextSync') or [])
+    sync = [m for m in all_messages if m.get('id') in sync_ids]
+    if sync:
+        tail_pieces.append('<background_sync>\n' + _format_turn_lines(sync, None) + '\n</background_sync>')
+    if 'activeBackgrounds' in sdoc:
+        active = json.dumps(sdoc.get('activeBackgrounds') or [], ensure_ascii=False)
+        tail_pieces.append(
+            '仅当前前台可调用 bg_spawn(instruction, route?, subdir?) 派耗时工作、bg_list() 查询、'
+            'bg_cancel(bgId, reason?) 叫停；Chrome 另开 new_page(background=true)，禁止操作其他任务标签。\n'
+            f'<active_backgrounds>{active}</active_backgrounds>\n'
+            '非空时必须先判别意图；已有任务的追加约束或补充信息严禁前台重做或重复派发，'
+            '必须 bg_steer(bgId,message,mode="followup")，简短答「已转交给正在处理的任务」即结束；'
+            '推翻前提改方向用 mode="interrupt" 纠偏续跑；already_completed 时基于 finalOutput 和 '
+            'messageId 增量收尾。完全无关的问题直接回答。后台结果由系统直出，勿再复述。')
     if att_block:
         tail_pieces.append(att_block)
     if effective_user_text:
@@ -354,7 +370,7 @@ def build_prompt_plan(
 
         parts: list[str] = []
         if missed_turns:
-            delta_block = _format_turn_lines(missed_turns, MAX_DELTA_CHARS)
+            delta_block = _format_turn_lines([m for m in missed_turns if m.get('id') not in sync_ids], MAX_DELTA_CHARS)
             parts.append(
                 "<cross_cli_sync>\n"
                 "以下是在你上次响应之后，用户切换到其他模型/CLI 进行的对话增量，请衔接上下文继续回答：\n\n"
@@ -371,8 +387,11 @@ def build_prompt_plan(
     # Fresh CLI session: Layer 0 (static) + Layer 1 (Board + compactSummary + recent dialogue) + Layer 2 (time + user)
     board_text = str(bdoc.get("text", bdoc.get("content")) or "").strip()
     compact_summary = str(sdoc.get("compactSummary") or "").strip()
-    recent_slice = prior_turns[-MAX_RECENT_MESSAGES:]
-    recent_block = _format_turn_lines(recent_slice, MAX_RECENT_CHARS)
+    if sdoc.get('interactEpoch'):
+        recent_slice = _completed_dialogue(all_messages[int(sdoc.get('compactCursor') or 0):], exclude_run_id=run_id)
+        recent_block = _format_turn_lines([m for m in recent_slice if m.get('id') not in sync_ids], None)
+    else:
+        recent_block = _format_turn_lines(prior_turns[-MAX_RECENT_MESSAGES:], MAX_RECENT_CHARS)
 
     sections: list[str] = [build_static_layer_0(aidesk_origin, system_prompt_append)]
     layer1_parts: list[str] = []
@@ -467,19 +486,32 @@ def extract_board_update(raw_text: str) -> tuple[str, str | None, str | None]:
     return cleaned, new_board, (m.group("summary") or "").strip() or None
 
 
+def background_plan(job, route, workdir, *, fresh=False):
+    state = job['session'].get('cliSessions', {}).get(route.id, {})
+    sid = None if fresh else state.get('sessionId')
+    parts = ['你在独立后台任务中，仅在当前工作目录 ' + workdir + ' 工作。'
+             '禁止写 Board 或输出 board_update，不可使用 bg_* 调度。'
+             'Chrome 使用 new_page(background=true)，只操作自己占用的标签，涉及登录态另用 isolatedContext。'
+             '最终回复将原样发送用户。仅确需前台二次决策时以 <need_input>问题</need_input> 作答。']
+    text = job['userMessage']['content']
+    if not sid and job.get('originalTask') != text:
+        parts.extend(['原任务：' + job['originalTask'], '上步进度：' + (job.get('previousOutput') or '')])
+    parts.append(text)
+    return PromptPlan(sid, '\n\n'.join(parts), 'background')
+
+
 def build_compact_prompt(
     turns_to_compact: list[dict], existing_summary: str, board_text: str, *,
     aidesk_origin: str = "https://visuhive.com", workdir: str = "~/visuhive-assistant-workspace",
     system_prompt_append: str = "",
 ) -> str:
-    dialogue = _format_turn_lines(turns_to_compact, 24000)
+    dialogue = _format_turn_lines(turns_to_compact, None)
     return (
         f"{build_static_layer_0(aidesk_origin, system_prompt_append)}\n\n"
-        "请执行一次静默上下文压缩与态势板蒸馏（不要调用外部写工具，仅输出结构化文本）：\n"
+        "请执行一次静默上下文压缩（不要调用外部写工具，仅输出结构化文本）：\n"
         "1. 将「既有摘要」与「新增对话」合并为一份精炼的连续交接摘要（800 字以内，保留关键结论、待办、路径/链接与未决事项），"
         "包裹在 `<compact_summary>...</compact_summary>` 中。\n"
-        "2. 若全局态势板需要同步更新（偏好、活跃主线、里程碑变化），在末尾附上 `<board_update>...</board_update>`（1500 字以内）；"
-        "若无需改动态势板则不输出 `<board_update>`。\n\n"
+        "2. 后台只读，严禁输出态势板更新或调用任何工具。\n\n"
         f"工作区：{workdir}\n\n"
         f"### 当前全局态势板\n{board_text or '（空）'}\n\n"
         f"### 既有摘要\n{existing_summary or '（无）'}\n\n"
