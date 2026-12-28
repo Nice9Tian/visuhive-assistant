@@ -4689,7 +4689,16 @@ button {
   font-size: 12px;
   text-align: center;
 }
-.assistant-private-card { cursor: pointer; align-self: center; }
+.assistant-private-card {
+  cursor: pointer;
+  align-self: center;
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .assistant-msg[data-secret] .assistant-bubble { outline: 2px solid #dfaf52; }
 .assistant-privacy-actions {
   display: flex;

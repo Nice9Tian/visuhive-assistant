@@ -361,6 +361,44 @@ function patchMessageByTarget(
   });
 }
 
+type TimelineItem =
+  | { kind: 'msg'; msg: AssistantMessage }
+  | { kind: 'secret'; group: [AssistantMessage, ...AssistantMessage[]] };
+
+/**
+ * Normal view only: fold adjacent private messages into one row so long private runs do not
+ * flood the timeline. A public message ends the run. Private view keeps every message.
+ */
+function buildTimelineItems(messages: AssistantMessage[], includeSecret: boolean): TimelineItem[] {
+  if (includeSecret) return messages.map(msg => ({ kind: 'msg', msg }));
+  const items: TimelineItem[] = [];
+  for (const msg of messages) {
+    if (!msg.secret) { items.push({ kind: 'msg', msg }); continue; }
+    const last = items[items.length - 1];
+    if (last?.kind === 'secret') last.group.push(msg);
+    else items.push({ kind: 'secret', group: [msg] });
+  }
+  return items;
+}
+
+/** Label text comes only from redactedContent (server-side topic whitelist) and counts. */
+function describePrivateRun(group: [AssistantMessage, ...AssistantMessage[]]): { label: string; rounds: number } {
+  const runs = new Set<string>();
+  let unkeyed = 0;
+  const topics: string[] = [];
+  for (const m of group) {
+    if (m.runId) runs.add(m.runId); else unkeyed += 1;
+    const topic = /^\[保密(?:提问|回复)：(.+)\]$/.exec((m.redactedContent || '').trim())?.[1];
+    if (topic && !topics.includes(topic)) topics.push(topic);
+  }
+  const rounds = runs.size + unkeyed;
+  if (group.length === 1) return { label: `🔒 ${group[0].redactedContent || '[保密内容]'} · 开启私密模式查看原文`, rounds };
+  const label = topics.length
+    ? `🔒 ${topics.slice(0, 2).join('、')}${topics.length > 2 ? ' 等' : ''}（${rounds} 轮 · ${group.length} 条） · 开启私密模式`
+    : `🔒 已隐藏 ${rounds} 轮私密对话（${group.length} 条） · 开启私密模式`;
+  return { label, rounds };
+}
+
 function mergeSingleMessage(
   cur: AssistantMessage | undefined,
   msg: AssistantMessage,
@@ -1457,6 +1495,8 @@ export function AssistantView({
     }
   }, [hasMoreMessages, messages, includeSecret]);
 
+  const timelineItems = useMemo(() => buildTimelineItems(messages, includeSecret), [messages, includeSecret]);
+
   // 输入框自适应高度
   const syncTextareaHeight = useCallback(() => {
     const ta = textareaRef.current;
@@ -2005,11 +2045,15 @@ export function AssistantView({
                 </div>
               )}
               <div className="assistant-messages">
-                {messages.map((msg) => {
-                  if (msg.secret && !includeSecret) {
-                    return <button type="button" key={msg.id} className="assistant-private-card" data-msg-id={msg.id}
-                      onClick={() => switchView(true)} title="私密内容，开启私密模式查看原文">🔒 {msg.redactedContent} · 开启私密模式查看原文</button>;
+                {timelineItems.map((item) => {
+                  if (item.kind === 'secret') {
+                    const { group } = item;
+                    const { label, rounds } = describePrivateRun(group);
+                    return <button type="button" key={group[0].id} className="assistant-private-card"
+                      data-msg-id={group[0].id} data-secret-count={group.length} data-secret-rounds={rounds}
+                      onClick={() => switchView(true)} title={`${label}（私密内容，开启私密模式查看原文）`}>{label}</button>;
                   }
+                  const { msg } = item;
                   const isUser = msg.role === 'user';
                   const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
                   const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');

@@ -2740,11 +2740,16 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     await timeline.evaluate(el => { el.scrollTop = 0; });
     await page.getByTestId('assistant-load-more-btn').click();
     await page.locator('[data-msg-id="m0"]').waitFor();
+    // The all-private pages pulled in by load-more fold into one row (m2..m21, 10 runs).
+    const loadedRun = page.locator('button.assistant-private-card[data-msg-id="m2"]');
+    assert.equal(await page.locator('button.assistant-private-card').count(), 1);
+    assert.equal(await loadedRun.getAttribute('data-secret-count'), '20');
+    assert.equal(await loadedRun.getAttribute('data-secret-rounds'), '10');
     const turn = page.locator('[data-msg-id="m40"]');
     await turn.getByText('设为私密', { exact: true }).click();
-    await page.locator('button[data-msg-id="m40"]').waitFor();
+    await page.locator('button[data-msg-id="m40"][data-secret-count="2"]').waitFor();
     assert.doesNotMatch(await turn.innerText(), /secret-value/);
-    assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 1);
+    assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 0);
     await turn.click();
     await turn.getByText('解除私密', { exact: true }).waitFor();
     // The mode toggles before the private state fetch replaces its placeholder.
@@ -2764,6 +2769,84 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     await page.getByTestId('secret-mode').click();
     assert.match(await turn.innerText(), /secret-value/);
     assert.equal(await page.evaluate(() => window.__privateXss), undefined);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('普通模式 390×844：连续私密消息折叠为单行、普通消息分隔、切换私密模式原位展开再折叠', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, pageErrors } = await createMobileContext(world);
+  const turn = (run, secret, topic) => ['user', 'assistant'].map((role, k) => ({
+    id: `${run}${k}`, runId: `run_${run}`, role, secret,
+    content: secret ? `secret-plain-${run}${k}` : `public-${run}${k}`,
+    ...(secret && topic ? { redactedContent: topic } : {}),
+    ...(role === 'assistant' ? { status: 'done' } : {}),
+    createdAt: '2026-12-28T12:00:00Z',
+  }));
+  const messages = [
+    ...turn('p', false),
+    ...turn('a', true, '咨询医疗建议'), ...turn('b', true, '个人财务咨询'), ...turn('c', true, '技术问题咨询'),
+    ...turn('n', false),
+    ...turn('d', true), ...turn('e', true),
+    ...turn('q', false),
+  ];
+  const secretIds = messages.filter(m => m.secret).map(m => m.id);
+  world.vault.seed('assistant_session_cloud-main.json', { messages });
+  const cards = page.locator('button.assistant-private-card');
+  const assertFolded = async () => {
+    await cards.first().waitFor();
+    assert.equal(await cards.count(), 2);
+    const [first, second] = [cards.nth(0), cards.nth(1)];
+    assert.equal(await first.getAttribute('data-msg-id'), 'a0');
+    assert.equal(await first.getAttribute('data-secret-count'), '6');
+    assert.equal(await first.getAttribute('data-secret-rounds'), '3');
+    assert.match(await first.textContent(), /^🔒 咨询医疗建议、个人财务咨询 等（3 轮 · 6 条） · 开启私密模式$/);
+    assert.equal(await second.getAttribute('data-msg-id'), 'd0');
+    assert.equal(await second.getAttribute('data-secret-count'), '4');
+    assert.equal(await second.getAttribute('data-secret-rounds'), '2');
+    assert.equal(await second.textContent(), '🔒 已隐藏 2 轮私密对话（4 条） · 开启私密模式');
+    for (const card of [first, second]) {
+      const box = await card.evaluate(el => {
+        const cs = getComputedStyle(el);
+        const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
+        const inner = el.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+        const r = el.getBoundingClientRect();
+        return { single: inner < line * 1.5, whiteSpace: cs.whiteSpace, right: r.right, vw: window.innerWidth };
+      });
+      assert.equal(box.whiteSpace, 'nowrap');
+      assert.ok(box.single, 'folded private row must stay on one line');
+      assert.ok(box.right <= box.vw, 'folded private row must not overflow the viewport');
+    }
+    for (const id of secretIds.filter(id => id !== 'a0' && id !== 'd0')) {
+      assert.equal(await page.locator(`[data-msg-id="${id}"]`).count(), 0);
+    }
+    for (const id of ['p0', 'p1', 'n0', 'n1', 'q0', 'q1']) {
+      await page.locator(`.assistant-msg[data-msg-id="${id}"]`).waitFor();
+    }
+    assert.doesNotMatch(await page.locator('.assistant-messages').innerText(), /secret-plain/);
+  };
+  try {
+    page.setDefaultTimeout(5000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await assertFolded();
+    assert.doesNotMatch(await page.content(), /secret-plain/);
+
+    // Clicking a folded row enters private mode and expands every private message in place.
+    await cards.first().click();
+    for (const id of secretIds) {
+      await page.locator(`.assistant-msg[data-msg-id="${id}"]`).getByText(`secret-plain-${id}`).waitFor();
+    }
+    assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'true');
+    assert.equal(await cards.count(), 0);
+    const order = await page.locator('.assistant-messages > [data-msg-id]').evaluateAll(els => els.map(el => el.getAttribute('data-msg-id')));
+    assert.deepEqual(order, messages.map(m => m.id));
+
+    // Leaving private mode folds them back into one row per run.
+    await page.getByTestId('secret-mode').click();
+    await assertFolded();
     assert.deepEqual(pageErrors, []);
   } finally {
     await context.close();
