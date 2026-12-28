@@ -270,6 +270,14 @@ def build_cli_invocation(
     env.setdefault("LANG", "C.UTF-8")
     env["XDG_RUNTIME_DIR"] = runtime_dir
 
+    private = ['.local/share/opencode', '.gemini', '.claude', '.codex', '.local/state/assistant-runner']
+    denied = [os.path.join(env['HOME'], folder, '**') for folder in private]
+    env['ASSISTANT_DENY_READ'] = os.pathsep.join(denied)
+    if route.cli == 'opencode' and 'OPENCODE_CONFIG_CONTENT' not in env:
+        env['OPENCODE_CONFIG_CONTENT'] = json.dumps({
+            'permission': {'read': {'*': 'allow', **dict.fromkeys(denied, 'deny')},
+                           'external_directory': {'*': 'deny'}, 'read-sessions': 'deny'},
+        })
     valid_files = [
         item
         for item in (attached_files or [])
@@ -285,7 +293,9 @@ def build_cli_invocation(
         env["TMPDIR"] = oc_tmp
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
-        argv = [bins.opencode, "run", "--format", "json", "--archived", "--auto"]
+        argv = [bins.opencode, "run", "--format", "json", "--archived"]
+        if base_env is None:
+            argv.append("--auto")
         if route.model:
             argv.extend(["-m", route.model])
         if resume_session_id:
@@ -297,7 +307,7 @@ def build_cli_invocation(
 
     if route.cli == "agy":
         argv = [
-            bins.agy,
+            bins.agy, '--disable-slash-commands', '--no-server',
             "--input-format",
             "stream-json",
             "--output-format",
@@ -331,7 +341,8 @@ def build_cli_invocation(
             "stream-json",
             "--verbose",
             "--disallowedTools",
-            "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger",
+            "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger,Skill(read-sessions),"
+            + ','.join(f'Read(~/{folder}/**)' for folder in private),
         ]
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
@@ -737,6 +748,7 @@ async def run_cli_turn(
     on_delta: Callable[[str], None] | None = None,
     on_status: Callable[[str], None] | None = None,
     on_tool: Callable[[dict], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     timeout_sec: float = 600.0,
     base_env: dict[str, str] | None = None,
@@ -753,6 +765,8 @@ async def run_cli_turn(
         attached_files=attached_files,
     )
     parser = StreamParser(route.cli, initial_session_id=pre_sid)
+    if pre_sid and not resume_session_id and on_session:
+        on_session(pre_sid)
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -775,12 +789,15 @@ async def run_cli_turn(
 
     async def read_events():
         async for line in proc.stdout:
+            previous = parser.session_id
             parser.feed_line(
                 line.decode("utf-8", "replace"),
                 on_delta=on_delta,
                 on_status=on_status,
                 on_tool=on_tool,
             )
+            if on_session and parser.session_id and parser.session_id != previous:
+                on_session(parser.session_id)
 
     # Drain output concurrently with stdin. A CLI can stall before reading the
     # prompt, close stdout early, or leave a child holding the pipes open.

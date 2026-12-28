@@ -197,6 +197,9 @@ export interface FileManifestItem {
   rev?: number;
   protected?: boolean;
   access?: FileAccess;
+  /** Managed by Assistant; don't downgrade a pre-existing manual lock on release. */
+  assistantLocks?: string[];
+  assistantRestoreNormal?: boolean;
   cache?: FileCacheInfo | null;
   title: string;
   fileName: string;
@@ -402,6 +405,7 @@ export interface AssistantMessage {
   fromAgentId?: string | null;
   secret?: boolean;
   redactedContent?: string;
+  desensitizeClaim?: { id: string; at: number };
   desensitizeStatus?: 'pending' | 'done' | 'error';
   fileSummaries?: AssistantFileSummary[];
   toolCalls?: AssistantToolCallSummary[];
@@ -447,6 +451,7 @@ export interface AssistantScheduleDoc {
 export interface AssistantSessionDoc {
   agentId: string;
   interactEpoch: number;
+  needsRecompact?: boolean;
   compactSnapshotMsgId: string | null;
   pendingBase?: { summary: string; snapshotMsgId: string; createdAt: string } | null;
   activeBackgrounds?: AssistantBackgroundState[];
@@ -873,7 +878,13 @@ export function normalizeAssistantMessage(
   }
   if (m.fromAgentId === null || validAgentId(m.fromAgentId)) msg.fromAgentId = m.fromAgentId;
   if (typeof m.secret === 'boolean') msg.secret = m.secret;
-  if (typeof m.redactedContent === 'string') msg.redactedContent = m.redactedContent;
+  if (msg.secret) {
+    msg.redactedContent = secretPlaceholder(msg.role, m.redactedContent);
+    const claim = m.desensitizeClaim;
+    if (isPlainObject(claim) && typeof claim.id === 'string' && Number.isFinite(claim.at)) {
+      msg.desensitizeClaim = { id: claim.id, at: claim.at as number };
+    }
+  }
   const state = m.desensitizeStatus;
   if (state === 'pending' || state === 'done' || state === 'error') msg.desensitizeStatus = state;
   if (m.role === 'assistant') {
@@ -888,6 +899,7 @@ export function normalizeAssistantMessage(
 export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().toISOString()): AssistantSessionDoc {
   const doc = isPlainObject(raw) ? raw : {};
   const session = createEmptyAssistantSession(nowIso, normalizeAssistantAgentId(doc.agentId));
+  if (doc.needsRecompact === true) session.needsRecompact = true;
   session.updatedAt = stringOrNull(doc.updatedAt) || nowIso;
   session.selectedRoute = stringOrNull(doc.selectedRoute)?.trim() || DEFAULT_ASSISTANT_ROUTE;
   session.compactSummary = stringOrNull(doc.compactSummary) ?? '';
@@ -915,7 +927,7 @@ export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().t
     for (const [key, value] of Object.entries(doc.cliSessions)) {
       if (!key.trim() || key === '__proto__' || !isPlainObject(value)) continue;
       session.cliSessions[key] = {
-        ...value, sessionId: stringOrNull(value.sessionId) ?? '', lastActiveAt: stringOrNull(value.lastActiveAt) ?? '',
+        ...(typeof value.route === 'string' ? { route: value.route } : {}), sessionId: stringOrNull(value.sessionId) ?? '', lastActiveAt: stringOrNull(value.lastActiveAt) ?? '',
         turnCount: counter(value.turnCount), lastSeenMessageId: stringOrNull(value.lastSeenMessageId) ?? '',
       };
     }
@@ -1737,6 +1749,11 @@ export function getValidFileManifestItems(
       createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
     };
+    if (Array.isArray(raw.assistantLocks) && raw.assistantLocks.length) {
+      item.assistantLocks = raw.assistantLocks.filter((x): x is string => typeof x === 'string');
+      item.assistantRestoreNormal = raw.assistantRestoreNormal === true;
+      item.access = 'secret';
+    }
     if (typeof raw.group === 'string' && raw.group.trim()) {
       item.group = raw.group.trim();
     }
@@ -1920,3 +1937,44 @@ export function parseAiDeskRoute(pathname: string, search = ''): AiDeskRoute {
 }
 
 export const parseAiDeskLocation = parseAiDeskRoute;
+
+// A length/Han check alone still permits names, addresses and spelled-out account numbers.
+// Model output is a selection, never free text. Recheck on read (old clients / corrupted output).
+export const ASSISTANT_TOPICS = [
+  '咨询医疗健康问题', '咨询医疗建议', '提供健康参考', '核对账号财务账单', '个人财务咨询', '提供财务参考',
+  '网购信息查询', '提供选购参考', '工作事务咨询', '学习教育咨询', '技术问题咨询', '生活事务咨询',
+  '人际关系咨询', '交通出行咨询', '文化娱乐交流', '法律事务咨询', '一般信息咨询', '其他私人话题',
+];
+
+export function secretPlaceholder(role: AssistantMessage['role'], raw?: unknown): string {
+  const label = role === 'user' ? '保密提问' : '保密回复';
+  const topic = typeof raw === 'string' ? raw.trim().replace(/^\[保密(?:提问|回复)：(.+)\]$/, '$1') : '';
+  return /^[\u4e00-\u9fff]{4,8}$/.test(topic) && ASSISTANT_TOPICS.includes(topic)
+    ? `[${label}：${topic}]` : `[${label}]`;
+}
+
+/** Positive selection: never spread a private message into a public frame (error, usage, etc.). */
+export function projectAssistantMessages(messages: AssistantMessage[], reveal = false): AssistantMessage[] {
+  const restricted = new Set(messages.filter(m => m.secret).map(m => m.runId));
+  return messages.map(m => {
+    if (m.secret && !reveal) {
+      const content = secretPlaceholder(m.role, m.redactedContent);
+      return { id: m.id, runId: m.runId, role: m.role, createdAt: m.createdAt, status: m.status,
+        route: m.route, secret: true, desensitizeStatus: m.desensitizeStatus, redactedContent: content, content };
+    }
+    const copy = { ...m };
+    delete copy.desensitizeClaim;
+    if (!reveal && restricted.has(m.runId)) {
+      delete copy.fileSummaries;
+      delete copy.toolCalls;
+      delete copy.attachments;
+    }
+    return copy;
+  });
+}
+
+/** Single projection for cold prompts, incremental sync, compaction and history tools. */
+export function projectSessionForRunner(session: AssistantSessionDoc): AssistantSessionDoc {
+  return { ...session, messages: projectAssistantMessages(session.messages),
+    pendingBase: null, pendingContextSync: [], handoffInbox: [], activeBackgrounds: [] };
+}

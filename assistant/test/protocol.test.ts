@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assistantMailboxKey, assistantSessionKey, assistantShareboardKey, assistantSysctxKey,
   normalizeAssistantAgentId, normalizeAssistantSessionDoc, normalizeTrackedBoardDoc,
+  projectSessionForRunner, secretPlaceholder, ASSISTANT_TOPICS,
   ASSISTANT_BOARD_KEY,
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
@@ -1208,4 +1209,25 @@ test('assistant tool calls: control cleanup, caps, truncation aggregate, assista
     messages: [{ id: 'u1', runId: 'r1', role: 'user', content: 'hi', toolCalls: [{ name: 'nope' }] }],
   });
   assert.equal(userSession.messages[0]?.toolCalls, undefined);
+});
+
+
+test('保密投影是不可逆白名单，不变更原始消息/明细，拒绝看似合法的姓名、地点及越界类别', () => {
+  for (const bad of ['用户张三北京', '账单1234', '咨询疗法\n北京', '口令', '一般信息咨询多余文本', '<img>']) {
+    assert.equal(secretPlaceholder('assistant', bad), '[保密回复]');
+  }
+  for (const topic of ASSISTANT_TOPICS) assert.match(topic, /^[\u4e00-\u9fff]{4,8}$/);
+  const session = normalizeAssistantSessionDoc({ messages: [{
+    role: 'assistant', runId: 'r', id: 'm', content: 'private', secret: true, redactedContent: '[保密回复：提供健康参考]',
+    desensitizeStatus: 'done', statusDetail: 'private', error: 'private', usage: { data: 'private' },
+    toolCalls: [{ name: 'private' }], fileSummaries: [{ fileId: 'file_demo', summary: 'private' }],
+    attachments: [{ fileName: 'private', fileId: 'file_demo', size: 1 }],
+  }] });
+  const safe = projectSessionForRunner(session);
+  assert.equal(safe.messages[0]?.content, '[保密回复：提供健康参考]');
+  assert.equal(safe.messages[0]?.desensitizeStatus, 'done');
+  assert.doesNotMatch(JSON.stringify(safe), /private|toolCalls|fileSummaries|attachments/);
+  assert.equal(session.messages[0]?.content, 'private');
+  assert.equal(session.messages[0]?.toolCalls?.[0]?.name, 'private');
+  assert.deepEqual(projectSessionForRunner(safe), safe);
 });

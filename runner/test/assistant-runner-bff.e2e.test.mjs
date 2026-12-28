@@ -17,7 +17,22 @@ prompt = sys.stdin.read()
 assert prompt and prompt not in ' '.join(sys.argv)
 def emit(text):
     print(json.dumps({'type':'text', 'sessionID':'ses_demo', 'part':{'text':text}}), flush=True)
-if 'scheduled-demo' in prompt:
+if '候选：' in prompt:
+    assert 'private-demo' in prompt and 'sensitive answer' not in prompt and 'scheduled-demo' not in prompt
+    assert '-s' not in sys.argv and '--auto' not in sys.argv
+    assert 'ASSISTANT_CREDENTIALS_FILE' not in os.environ
+    assert not os.listdir('.') and os.environ['HOME'] == os.environ['XDG_DATA_HOME']
+    cfg = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])
+    assert cfg['permission'] == 'deny' and cfg['mcp'] == {}
+    emit('一般信息咨询')
+elif 'private-demo' in prompt:
+    assert '-s' not in sys.argv
+    assert any(p.read_bytes() == b'private-file' for p in pathlib.Path('temp/inbox').glob('*/private.png'))
+    log = pathlib.Path.home() / '.local/share/opencode/storage/session/demo/ses_demo.json'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(prompt)
+    emit('sensitive answer')
+elif 'scheduled-demo' in prompt:
     emit('scheduled reply')
 elif 'cancel-demo' in prompt:
     pathlib.Path('pid').write_text(str(os.getpid()))
@@ -118,4 +133,15 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   assert.equal(done.runCount, 1);
   assert.equal(done.lastStatus, 'done');
   assert.match(logs, /schedule_triggered/);
+
+  const file = world.vault.seedFile({ group: 'temp', fileName: 'private.png', mimeType: 'image/png', content: 'private-file' });
+  const locked = await api('messages', { content: 'private-demo', secret: true, attachments: [{ fileId: file.id }] });
+  const privateReply = reply(locked.runId);
+  const state = await until(s => ['done', 'error'].includes(privateReply(s)?.desensitizeStatus));
+  assert.equal(privateReply(state).content, '[保密回复：一般信息咨询]');
+  assert.deepEqual(state.session.cliSessions, {});
+  assert.equal(privateReply(await api('state?includeSecret=1')).content, 'sensitive answer');
+  await assert.rejects(readFile(join(dir, '.local/share/opencode/storage/session/demo/ses_demo.json')), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(work, 'temp/inbox', locked.runId, 'private.png')), { code: 'ENOENT' });
+  assert.doesNotMatch(logs, /private-demo|sensitive answer/);
 });

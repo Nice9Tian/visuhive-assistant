@@ -10,6 +10,8 @@ import {
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
+  MAX_ASSISTANT_MESSAGES,
+  ASSISTANT_TOPICS, normalizeAssistantSessionDoc, projectSessionForRunner,
 } from '../../assistant/src/protocol/index.ts';
 import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
@@ -47,9 +49,9 @@ function runnerHeaders(mcpKey) {
 }
 
 /** 建立 SSE 连接并提供按事件名等待帧的工具函数。 */
-async function openSseStream(origin, sessionToken) {
+async function openSseStream(origin, sessionToken, query = '') {
   const ac = new AbortController();
-  const res = await fetch(`${origin}/api/ai-desk/assistant/stream`, {
+  const res = await fetch(`${origin}/api/ai-desk/assistant/stream${query}`,  {
     headers: { cookie: `vh_session=${sessionToken}`, accept: 'text/event-stream' },
     signal: ac.signal,
   });
@@ -1377,8 +1379,8 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
   }
 });
 
-async function agentFixture(t) {
-  const world = await startAiDeskWorld({ seedDefault: false });
+async function agentFixture(t, bffOptions) {
+  const world = await startAiDeskWorld({ seedDefault: false, bffOptions });
   t.after(() => world.close());
   const { bffOrigin, sessionToken, mcpKey } = world;
   const headers = { cookie: `vh_session=${sessionToken}` };
@@ -1387,7 +1389,7 @@ async function agentFixture(t) {
   async function api(path, data, expected = 200) {
     const result = await apiJson(bffOrigin, `/api/ai-desk/assistant/${path}`, {
       method: !data ? 'GET' : path.split('?')[0] === 'board' ? 'PUT' : 'POST',
-      headers: path.startsWith('runner/') ? runnerHeaders(mcpKey) : data ? browser : headers,
+      headers: path.startsWith('runner/') || path === 'history' ? runnerHeaders(mcpKey) : data ? browser : headers,
       body: JSON.stringify(data),
     });
     assert.equal(result.status, expected, `${path}: ${result.text.slice(0, 200)}`);
@@ -1609,4 +1611,399 @@ test('toolCalls: 截断上限 <= 30、live overlay、保密模式(#24)严格剥�
   const revealedSec = secretView.session.messages.find(m => m.runId === secretTurn.runId && m.role === 'assistant');
   assert.equal(revealedSec.toolCalls?.length, 1);
   assert.equal(revealedSec.toolCalls[0].name, 'vault_search');
+});
+
+
+test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先脱敏后回查', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const streams = await Promise.all(['', '?includeSecret=1'].map(q => openSseStream(world.bffOrigin, world.sessionToken, q)));
+  const [normal, privateView] = streams;
+  t.after(() => Promise.all(streams.map(s => s.close())));
+  const safe = obj => assert.doesNotMatch(JSON.stringify(obj), /PII|attachments|fileSummaries|toolCalls/);
+  const file = vault.seedFile({ id: 'file_priv1234', group: 'temp', fileName: 'PII.png',
+    content: Buffer.from('fake image'), mimeType: 'image/png' });
+  const { runId, userMessage } = await api('messages', {
+    secret: true, content: 'PII-question', attachments: [{ fileId: file.id }],
+  }, 201);
+  safe(userMessage);
+  assert.equal(vault.readDecrypted('files.json').files[0].access, 'secret');
+  const poll = () => api('runner/poll', { timeoutMs: 0, runnerInfo: { cacheLedger: true } });
+  const { job } = await poll();
+  assert.equal(job.userMessage.content, 'PII-question');
+  assert.equal(job.secret, true);
+  const filesHeaders = { cookie: `vh_session=${world.sessionToken}` };
+  const list = await apiJson(world.bffOrigin, '/api/ai-desk/files', { headers: filesHeaders });
+  assert.equal(list.status, 200);
+  assert.doesNotMatch(list.text, /PII/);
+  const url = `${world.bffOrigin}/api/ai-desk/files/${file.id}/content`;
+  assert.equal((await fetch(url, { headers: filesHeaders })).status, 404);
+  assert.equal(await (await fetch(`${url}?includeSecret=1`, { headers: filesHeaders })).text(), 'fake image');
+  const chunk = (grant = '') => fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${file.id}/chunk/0`, {
+    headers: { ...runnerHeaders(world.mcpKey), 'x-assistant-attachment': grant },
+  });
+  assert.equal((await chunk()).status, 404);
+  assert.equal((await chunk('invalid')).status, 404);
+  assert.equal(await (await chunk(job.attachmentGrant)).text(), 'fake image');
+  assert.equal(job.forceNewSession, true);
+  safe(job.session);
+  await api('messages/secret', { runId, secret: true }, 409);
+  await api('runner/event', { runId, type: 'delta', text: 'PII-delta' });
+  await api('runner/event', { runId, type: 'tool', detail: 'PII-live', toolCall: { name: 'PII-name' } });
+  await privateView.waitForEvent(e => e.data.delta === 'PII-delta');
+  safe(await api('state'));
+  safe(await api('messages'));
+  assert.match(JSON.stringify(await api('state?includeSecret=1')), /PII-live/);
+  await api('runner/complete', { runId, status: 'done', content: 'PII-answer', error: 'PII-error',
+    cliSessionUpdate: { route: job.route, sessionId: 'PII-cli' }, boardUpdate: 'PII-board',
+    fileSummaries: [{ fileId: file.id, summary: 'PII-summary' }], toolCalls: [{ name: 'PII-tool' }] });
+  await normal.waitForEvent(e => e.event === 'complete');
+  assert.equal((await chunk(job.attachmentGrant)).status, 404);
+  const privatePage = await api('messages?includeSecret=1');
+  assert.equal(privatePage.messages[1].toolCalls[0].name, 'PII-tool');
+  assert.equal(privatePage.messages[1].fileSummaries[0].summary, 'PII-summary');
+  assert.deepEqual(vault.readDecrypted(assistantSessionKey()).cliSessions, {});
+  safe(await api('state'));
+  safe(await api('messages'));
+  const { runId: nextId } = await api('messages', { content: 'ordinary' }, 201);
+  const { job: d, cacheSync } = await poll();
+  assert.equal(d.kind, 'desensitize');
+  assert.equal(d.targetMessages[0].content, 'PII-question');
+  assert.doesNotMatch(JSON.stringify(d), /PII-answer|PII-tool|PII-summary|cliSessions|board|session|attachments|schedules/);
+  assert.deepEqual(cacheSync.active, []);
+  assert.equal((await poll()).job, null);
+  await api('runner/complete', { runId: d.runId, kind: d.kind, targetRunId: runId, status: 'done',
+    desensitizeUpdate: { items: [
+      { id: d.targetIds[0], redactedContent: '咨询医疗建议' },
+      { id: d.targetIds[1], redactedContent: '北京王某123456超长私人信息' },
+    ] } });
+  await normal.waitForEvent(e => e.event === 'messages_secret_changed');
+  safe(normal.events);
+  const { job: next } = await poll();
+  assert.equal(next.runId, nextId);
+  assert.deepEqual(next.session.cliSessions, {});
+  safe(next);
+  assert.deepEqual(next.session.messages.slice(0, 2).map(m => [m.content, m.desensitizeStatus]), [
+    ['[保密提问：咨询医疗建议]', 'done'], ['[保密回复]', 'error'],
+  ]);
+  assert.equal((await api('history', { query: 'PII', includeSecret: true })).total, 0);
+  await api('runner/complete', { runId: nextId, status: 'done' });
+  await api('messages/secret', { runId, secret: false }, 403);
+  await api('messages/secret', { runId, secret: false, includeSecret: true });
+  assert.equal((await api('messages')).messages[0].content, 'PII-question');
+  assert.equal(vault.readDecrypted('files.json').files[0].access, 'normal');
+});
+
+test('P4 单条解除保密：HTTP 与双 SSE 按整轮投影，不泄露关联摘要或解开兄弟附件锁', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  vault.seed(assistantSessionKey(), { messages: [
+    { id: 'u', runId: 'r', role: 'user', content: 'private-question',
+      attachments: [{ fileId: file.id, fileName: file.fileName, group: 'temp', size: file.size }] },
+    { id: 'a', runId: 'r', role: 'assistant', content: 'released reply',
+      fileSummaries: [{ fileId: file.id, summary: 'private-summary' }], toolCalls: [{ name: 'private-tool' }] },
+    { id: 'other', runId: 'other', role: 'user', content: 'unrelated' },
+  ] });
+  await api('messages/secret', { runId: 'r', secret: true });
+  const streams = await Promise.all(['', '?includeSecret=1'].map(q => openSseStream(world.bffOrigin, world.sessionToken, q)));
+  t.after(() => Promise.all(streams.map(s => s.close())));
+  const unlocked = await api('messages/secret', { messageIds: ['a'], secret: false, includeSecret: true });
+  const [normal, revealed] = await Promise.all(streams.map(s => s.waitForEvent(e => e.event === 'messages_secret_changed')));
+  assert.doesNotMatch(JSON.stringify(normal.data), /private|attachments|fileSummaries|toolCalls|unrelated/);
+  assert.deepEqual(normal.data.messages, (await api('messages')).messages.slice(0, 2));
+  assert.equal(normal.data.messages[0].content, '[保密提问]');
+  assert.equal(normal.data.messages[1].content, 'released reply');
+  assert.deepEqual(unlocked.messages, revealed.data.messages);
+  assert.deepEqual(unlocked.messages, (await api('messages?includeSecret=1')).messages.slice(0, 2));
+  assert.equal(unlocked.messages[0].attachments[0].fileName, 'private.txt');
+  assert.equal(unlocked.messages[1].fileSummaries[0].summary, 'private-summary');
+  assert.equal(unlocked.messages[1].toolCalls[0].name, 'private-tool');
+  assert.deepEqual(vault.readDecrypted('files.json').files[0].assistantLocks, ['cloud-main:u']);
+  // No-op updates still need the sibling for a consistent response, without another write.
+  const version = vault.getMeta(assistantSessionKey()).version;
+  const retry = await api('messages/secret', { messageIds: ['u'], secret: true });
+  assert.deepEqual(retry.messages, normal.data.messages);
+  assert.equal(vault.getMeta(assistantSessionKey()).version, version);
+
+  // Once the final restriction is removed the public sibling's details must be restored too.
+  await api('messages/secret', { messageIds: ['u'], secret: false, includeSecret: true });
+  const restored = await streams[0].waitForEvent(e => e.event === 'messages_secret_changed' && !e.data.messages[0].secret);
+  assert.deepEqual(restored.data.messages, (await api('messages')).messages.slice(0, 2));
+  assert.equal(restored.data.messages[1].fileSummaries[0].summary, 'private-summary');
+  assert.equal(vault.readDecrypted('files.json').files[0].assistantLocks, undefined);
+});
+
+test('P4 仅保密此条：跨轮选择只修改目标，普通 HTTP 与 SSE 替换完整受影响轮次', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  vault.seed(assistantSessionKey(), { messages: [
+    { id: 'u1', runId: 'r1', role: 'user', content: 'private-question' },
+    { id: 'a1', runId: 'r1', role: 'assistant', content: 'answer', toolCalls: [{ name: 'private-tool' }] },
+    { id: 'other', runId: 'other', role: 'user', content: 'unrelated' },
+    { id: 'u2', runId: 'r2', role: 'user', content: 'question',
+      attachments: [{ fileId: 'file_abcd', fileName: 'private.txt', size: 7 }] },
+    { id: 'a2', runId: 'r2', role: 'assistant', content: 'private-answer' },
+  ] });
+  const stream = await openSseStream(world.bffOrigin, world.sessionToken);
+  t.after(() => stream.close());
+  const locked = await api('messages/secret', { messageIds: ['a2', 'u1'], secret: true });
+  const event = await stream.waitForEvent(e => e.event === 'messages_secret_changed');
+  assert.deepEqual(locked.messages.map(m => m.id), ['u1', 'a1', 'u2', 'a2']);
+  assert.deepEqual(locked.messages.map(m => m.content), ['[保密提问]', 'answer', 'question', '[保密回复]']);
+  assert.deepEqual(event.data.messages, locked.messages);
+  assert.doesNotMatch(JSON.stringify(locked), /private|unrelated|attachments|toolCalls/);
+  const stored = vault.readDecrypted(assistantSessionKey()).messages;
+  assert.deepEqual(stored.filter(m => m.secret).map(m => m.id), ['u1', 'a2']);
+  assert.equal(stored[1].toolCalls[0].name, 'private-tool');
+  assert.equal(stored[3].attachments[0].fileName, 'private.txt');
+});
+
+test('P4 旧轮上锁：孤儿认领、解锁与迟到回写、清空热缓存与压缩底座', async t => {
+  const { api, world, turn, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const { runId, route } = await turn();
+  await api('runner/complete', { runId, status: 'done', content: 'private-reply', cliSessionUpdate: { route, sessionId: 'old' } });
+  const session = vault.readDecrypted(assistantSessionKey());
+  assert.equal(session.cliSessions[route].sessionId, 'old');
+  session.compactSummary = 'private-summary';
+  session.compactCursor = 2;
+  session.pendingBase = { summary: 'private-base', snapshotMsgId: session.messages[1].id, createdAt: session.updatedAt };
+  vault.seed(assistantSessionKey(), session);
+  await api('messages/secret', { runId, messageIds: ['bogus'], secret: true }, 400);
+  await api('messages/secret', { messageIds: [session.messages[0].id, 'bogus'], secret: true }, 404);
+  const locked = await api('messages/secret', { messageId: session.messages[0].id, secret: true });
+  assert.equal(locked.messages.length, 2);
+  const stored = vault.readDecrypted(assistantSessionKey());
+  assert.deepEqual(stored.cliSessions, {});
+  assert.equal(stored.pendingBase, null);
+  assert.equal(stored.compactSummary, '');
+  const poll = async () => (await api('runner/poll', { timeoutMs: 0 })).job;
+  const first = await poll();
+  world.setClock(() => Date.now() + 100_000);
+  const again = await poll();
+  assert.notEqual(again.runId, first.runId);
+  const complete = d => api('runner/complete', { runId: d.runId, kind: d.kind, status: 'done', targetRunId: runId,
+    desensitizeUpdate: { items: d.targetIds.map(id => ({ id, redactedContent: '一般信息咨询' })) } });
+  await complete(first);
+  assert.equal((await api('messages')).messages[0].desensitizeStatus, 'pending');
+  await complete(again);
+  const compact = await poll();
+  assert.equal(compact.kind, 'compact');
+  assert.doesNotMatch(JSON.stringify(compact), /private-|hello/);
+  await api('messages/secret', { runId, secret: true, regenerate: true });
+  await api('runner/complete', { runId: compact.runId, kind: 'compact', status: 'done', compactUpdate: { compactSummary: 'stale' } });
+  const retry = await poll();
+  await api('messages/secret', { runId, secret: false, includeSecret: true });
+  await complete(retry);
+  const state = (await api('state')).session;
+  assert.equal(state.compactSummary, '');
+  assert.equal(state.messages[1].content, 'private-reply');
+  assert.equal(state.messages[1].desensitizeStatus, undefined);
+});
+
+test('P4 保密发送遇到并发轮次：回滚未提交的锁，保留文件原权限和其他助手引用', async t => {
+  const { vault, api } = await agentFixture(t);
+  const files = ['normal', 'secret', 'normal'].map((access, i) => vault.seedFile({
+    group: 'temp', fileName: `file-${i}.txt`, content: 'sample', access,
+  }));
+  await api('messages', { secret: true, agentId: 'win-pc', attachments: [{ fileId: files[2].id }] }, 201);
+  const manifest = () => vault.readDecrypted('files.json').files;
+  const before = manifest();
+  let locked;
+  vault.beforePut = key => {
+    if (key !== assistantSessionKey()) return;
+    locked = manifest();
+    vault.seed(key, { messages: [{ id: 'winner', role: 'assistant', runId: 'schedule', status: 'running' }] });
+  };
+  const response = await api('messages', {
+    secret: true, attachments: files.map(f => ({ fileId: f.id })),
+  }, 409);
+  assert.equal(response.code, 'run-in-progress');
+  assert.deepEqual(locked.map(f => f.assistantLocks.length), [1, 1, 2]);
+  assert.deepEqual(manifest(), before);
+  assert.deepEqual(vault.readDecrypted(assistantSessionKey()).messages.map(m => m.id), ['winner']);
+});
+
+test('P4 保密发送连续 CAS 冲突后可重发，成功重试只保留一次锁', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  const body = { secret: true, attachments: [{ fileId: file.id }] };
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  let conflicts = 5;
+  vault.beforePut = key => {
+    if (key === assistantSessionKey() && conflicts > 0) {
+      conflicts--;
+      vault.seed(key, { messages: [] });
+    }
+  };
+  assert.equal((await api('messages', body, 409)).code, 'conflict');
+  assert.deepEqual(manifest(), file);
+  const { userMessage } = await api('messages', body, 201);
+  assert.equal(conflicts, 0);
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${userMessage.id}`]);
+});
+
+test('P4 保密发送 Vault 异常：仅撤销未提交的锁，已落盘但丢失响应仍保密', async t => {
+  let commit = false;
+  const { vault, api } = await agentFixture(t, { async fetchImpl(url, init) {
+    if (init.method === 'PUT' && url.pathname.endsWith(`/${assistantSessionKey()}`)) {
+      if (commit) await (await fetch(url, init)).json();
+      throw new Error('lost session response');
+    }
+    return fetch(url, init);
+  } });
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  const body = { secret: true, attachments: [{ fileId: file.id }] };
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  await api('messages', body, 502);
+  assert.deepEqual(manifest(), file);
+  commit = true;
+  await api('messages', body, 502);
+  const [user] = vault.readDecrypted(assistantSessionKey()).messages;
+  assert.equal(user.secret, true);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${user.id}`]);
+});
+
+test('P4 保密发送文件锁已写入但响应丢失，回滚也冲突时下次会话读取重试', async t => {
+  let dropResponse = true;
+  const { vault, api } = await agentFixture(t, { async fetchImpl(url, init) {
+    const response = await fetch(url, init);
+    if (dropResponse && init.method === 'PUT' && url.pathname.endsWith('/files.json')) {
+      dropResponse = false;
+      await response.json();
+      throw new Error('lost manifest response');
+    }
+    return response;
+  } });
+  const file = vault.seedFile({ group: 'temp', fileName: 'retry.txt', content: 'test', mimeType: 'text/plain' });
+  vault.beforePut = key => {
+    if (!dropResponse && key === 'files.json') vault.seed(key, vault.readDecrypted(key));
+  };
+  await api('messages', { secret: true, attachments: [{ fileId: file.id }] }, 502);
+  const [locked] = vault.readDecrypted('files.json').files;
+  assert.equal(locked.assistantLocks.length, 1);
+  assert.equal(locked.access, 'secret');
+  vault.beforePut = null;
+  await api('messages?agentId=win-pc');
+  assert.deepEqual(vault.readDecrypted('files.json').files, [locked]);
+  const state = await api('messages');
+  assert.deepEqual(state.messages, []);
+  assert.doesNotMatch(JSON.stringify(state), /retry.txt|assistantLocks|pendingPostRollbacks/);
+  assert.deepEqual(vault.readDecrypted('files.json').files, [file]);
+});
+
+test('P4 清空仅移除本助手的临时附件引用；共享文件保持保密，文件页可管理', async t => {
+  const { vault, api, world } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  const files = async () => (await apiJson(world.bffOrigin, '/api/ai-desk/files', {
+    headers: { cookie: `vh_session=${world.sessionToken}` },
+  })).json.files;
+  const send = async agentId => {
+    const { runId, userMessage } = await api('messages', {
+      agentId, secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+    }, 201);
+    await api('compact', { agentId, clearMessages: true }, 409);
+    await api('cancel', { agentId, runId });
+    return userMessage.id;
+  };
+  const mainId = await send('cloud-main');
+  const otherId = await send('win-pc');
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${mainId}`, `win-pc:${otherId}`]);
+  // A losing session CAS must not release even one reference.
+  vault.beforePut = key => {
+    if (key === assistantSessionKey()) vault.seed(key, vault.readDecrypted(key));
+  };
+  await api('compact', { clearMessages: true }, 409);
+  assert.equal(manifest().assistantLocks.length, 2);
+  vault.beforePut = null;
+  const cleared = await api('compact', { clearMessages: true });
+  assert.deepEqual(cleared.session.messages, []);
+  assert.doesNotMatch(JSON.stringify(cleared), /private|secret input|assistantLocks/);
+  assert.deepEqual(manifest().assistantLocks, [`win-pc:${otherId}`]);
+  assert.equal(manifest().assistantRestoreNormal, undefined);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual(await files(), []);
+  await api('compact', { agentId: 'win-pc', clearMessages: true });
+  assert.equal(manifest().assistantLocks, undefined);
+  assert.equal(manifest().assistantRestoreNormal, undefined);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual((await files()).map(f => f.id), [file.id]);
+});
+
+test('P4 清空后文件清单 CAS 冲突可恢复；重试不会降级原有保密文件', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private', access: 'secret' });
+  const { runId, userMessage } = await api('messages', {
+    secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+  }, 201);
+  await api('cancel', { runId });
+  vault.beforePut = key => {
+    if (key === 'files.json') vault.seed(key, vault.readDecrypted(key));
+  };
+  const cleared = await api('compact', { clearMessages: true });
+  assert.equal(JSON.stringify(cleared).includes(userMessage.id), false);
+  assert.equal(vault.readDecrypted('files.json').files[0].assistantLocks.length, 1);
+  vault.beforePut = null;
+  const state = await api('state');
+  assert.deepEqual(state.session.messages, []);
+  assert.equal(JSON.stringify(state).includes(userMessage.id), false);
+  assert.equal(vault.readDecrypted(assistantSessionKey()).pendingAttachmentReleases, undefined);
+  const restored = vault.readDecrypted('files.json').files[0];
+  assert.equal(restored.assistantLocks, undefined);
+  assert.equal(restored.assistantRestoreNormal, undefined);
+  assert.equal(restored.access, 'secret');
+});
+
+test('P4 达到消息上限自动淘汰保密轮也不会遗留文件锁', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  const { runId } = await api('messages', {
+    secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+  }, 201);
+  await api('cancel', { runId });
+  const session = vault.readDecrypted(assistantSessionKey());
+  for (let i = session.messages.length; i < MAX_ASSISTANT_MESSAGES; i++) {
+    session.messages.push({ id: `m${i}`, role: 'user', runId: `r${i}`, content: 'public' });
+  }
+  vault.seed(assistantSessionKey(), session);
+  await api('messages', { content: 'next' }, 201);
+  assert.equal(vault.readDecrypted(assistantSessionKey()).messages[0].id, 'm2');
+  const restored = vault.readDecrypted('files.json').files[0];
+  assert.equal(restored.assistantLocks, undefined);
+  assert.equal(restored.access, 'secret');
+});
+
+test('P4 独立 MCP 历史投影与 Runner 协议一致：主题白名单、路由、附件与混合保密轮', async t => {
+  const { vault, api } = await agentFixture(t);
+  const ref = { fileId: 'file_abcd', fileName: 'public.pdf', size: 7, mimeType: 'application/pdf',
+    title: 'public title', group: 'temp', unknown: 'hidden-extra' };
+  const summary = { fileId: ref.fileId, summary: 'public\nreport', unknown: 'hidden-extra' };
+  const messages = [
+    ...ASSISTANT_TOPICS.map((topic, i) => ({
+      role: i % 2 ? 'assistant' : 'user', secret: true, content: 'hidden-body',
+      redactedContent: i % 2 ? `[保密回复：${topic}]` : topic, routeLabel: 'hidden-label',
+      attachments: [ref], fileSummaries: [summary], toolCalls: [{ name: 'hidden-tool' }],
+    })),
+    ...DEFAULT_ASSISTANT_ROUTES.map(({ id }) => ({ role: 'assistant', route: id, content: 'ok' })),
+    { role: 'assistant', attachments: [null, ref, ref], fileSummaries: [summary, summary] },
+    { role: 'user', runId: 'mixed', content: 'shown', attachments: [{ ...ref, fileName: 'hidden-file' }] },
+    { role: 'assistant', runId: 'mixed', secret: true, redactedContent: '[保密回复：张三住址]' },
+  ].map((m, i) => ({ id: `m${i}`, runId: `r${i}`, createdAt: new Date(i * 1000).toISOString(), ...m }));
+  const doc = { messages, compactCursor: '8', compactSummary: 'hidden-summary' };
+  vault.seed(assistantSessionKey(), doc);
+  const expected = projectSessionForRunner(normalizeAssistantSessionDoc(doc));
+  const result = await api('history', { limit: 50, includeSecret: true });
+  assert.equal(result.compactCursor, expected.compactCursor);
+  assert.deepEqual(result.messages, expected.messages.map((m, i) => {
+    const { id, runId, role, createdAt, route, content } = m;
+    const row = { sequence: i + 1, id, runId, role, createdAt, route, content };
+    for (const key of ['secret', 'routeLabel', 'attachments', 'fileSummaries']) {
+      if (m[key] !== undefined) row[key] = m[key];
+    }
+    return row;
+  }));
+  assert.doesNotMatch(JSON.stringify(result), /hidden|张三住址/);
+  assert.equal((await api('history', { query: 'hidden', before: messages.at(-1).id })).total, 0);
+  assert.equal((await api('history', { query: 'PUBLIC.PDF' })).total, 1);
 });

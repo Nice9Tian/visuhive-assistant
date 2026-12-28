@@ -619,6 +619,15 @@ export function App() {
     setFilesUsage(usage);
   }, []);
 
+  // Chat attachments can become private after upload. Refresh on next file navigation
+  // instead of keeping stale titles or pre-lock metadata in the Files view.
+  const invalidateChatFiles = useCallback(() => {
+    filesLoadSeqRef.current++;
+    setFiles([]);
+    setFilesLoaded(false);
+    setFilesLoading(false);
+  }, []);
+
   const handleOpenFileById = useCallback((fileId: string) => {
     if (!files.some((f) => f.id === fileId) && !filesLoading) {
       void loadFilesList();
@@ -1201,7 +1210,7 @@ export function App() {
             account={account}
             csrfToken={csrfToken}
             statusMessage={statusMessage}
-            onFileUploaded={handleFileUploaded}
+            onFilesChanged={invalidateChatFiles}
             onOpenFileById={handleOpenFileById}
             subView={assistantSubView}
             onChangeSubView={handleChangeAssistantSubView}
