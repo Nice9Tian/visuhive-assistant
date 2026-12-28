@@ -99,9 +99,19 @@ export function userInput(s, runId) {
 export function backgroundView(bg, live) {
   const { bgId, runId, kind, route, status, createdAt, completedAt, messageId, summary, snapshotMsgId } = bg;
   const pageIds = live?.pageIds ? [...live.pageIds] : bg.pageIds ?? [];
-  return { bgId, runId, kind, route, status, createdAt, completedAt, messageId, summary, snapshotMsgId,
+  const detail = live?.statusDetail || bg.detail || '';
+  const preview = live?.streamedText ? live.streamedText.slice(-160) : (bg.preview || '');
+  const steerRecords = Array.isArray(bg.steerRecords) && bg.steerRecords.length ? bg.steerRecords.slice(-20) : undefined;
+  return {
+    bgId, runId, kind, route, status, createdAt, completedAt, messageId, summary, snapshotMsgId,
     toolSteps: (bg.toolSteps || 0) + (live?.toolCalls?.length || 0), pageIds, pageId: pageIds[0] ?? null,
-    queued: bg.followups?.length || 0 };
+    queued: bg.followups?.length || 0,
+    ...(bg.steered ? { steered: true } : {}),
+    ...(bg.inPlace ? { inPlace: true } : {}),
+    ...(detail ? { detail } : {}),
+    ...(preview ? { preview } : {}),
+    ...(steerRecords ? { steerCount: steerRecords.length, steerRecords } : {}),
+  };
 }
 
 export function interactContext(s, bucket) {
@@ -206,7 +216,10 @@ export function finishBackground(s, bg, live, body, now) {
     return { continued: true };
   }
   s.activeBackgrounds = s.activeBackgrounds.filter(b => b !== bg);
-  const recent = { ...backgroundView(bg), status, completedAt: now, summary: content.slice(0, 240) };
+  const recentSummary = status === 'canceled'
+    ? (bg.summary || content.slice(0, 240))
+    : (content.slice(0, 240) || bg.summary || '');
+  const recent = { ...backgroundView(bg), status, completedAt: now, summary: recentSummary };
   s.recentBackgrounds = [...(s.recentBackgrounds || []), recent].slice(-20);
   const message = {
     id: bg.messageId, role: 'assistant', runId: bg.sourceRunId || bg.runId, route: bg.route,
@@ -215,6 +228,9 @@ export function finishBackground(s, bg, live, body, now) {
     triggerSource: 'handoff', handoffFromBgId: bg.bgId,
   };
   if (tools.length) message.toolCalls = tools;
+  if (Array.isArray(bg.steerRecords) && bg.steerRecords.length) {
+    message.steerRecords = bg.steerRecords.slice(-20);
+  }
   const allowed = new Set(userInput(s, bg.sourceRunId).attachments?.map(a => a.fileId));
   const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
   if (summaries.length) message.fileSummaries = summaries;

@@ -357,6 +357,26 @@ export interface AssistantMailboxDoc {
   items: AssistantMailItem[];
 }
 
+export interface AssistantSteerRecord {
+  mode: 'followup' | 'interrupt';
+  summary: string;
+  at: string;
+}
+
+export function normalizeAssistantSteerRecords(raw: unknown): AssistantSteerRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AssistantSteerRecord[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    if (entry.mode !== 'followup' && entry.mode !== 'interrupt') continue;
+    const summary = cleanAssistantPlainText(entry.summary, 240);
+    if (!summary) continue;
+    const at = typeof entry.at === 'string' && entry.at.trim() ? entry.at.trim().slice(0, 64) : '';
+    result.push({ mode: entry.mode, summary, at });
+  }
+  return result.slice(-20);
+}
+
 export interface AssistantBackgroundState {
   bgId: string;
   kind: 'worker' | 'demoted' | 'compact';
@@ -367,10 +387,14 @@ export interface AssistantBackgroundState {
   instruction?: string;
   subdir?: string;
   step?: string;
+  detail?: string;
+  preview?: string;
   previousOutput?: string;
   cliSession?: AssistantCliSessionState;
   followups?: string[];
   steered?: boolean;
+  steerCount?: number;
+  steerRecords?: AssistantSteerRecord[];
   interrupt?: boolean;
   inPlace?: boolean;
   toolSteps?: number;
@@ -432,6 +456,7 @@ export interface AssistantMessage {
   desensitizeStatus?: 'pending' | 'done' | 'error';
   fileSummaries?: AssistantFileSummary[];
   toolCalls?: AssistantToolCallSummary[];
+  steerRecords?: AssistantSteerRecord[];
   scheduleId?: string | null;
   scheduleTitle?: string | null;
   attachments?: AssistantAttachment[];
@@ -919,6 +944,8 @@ export function normalizeAssistantMessage(
     if (summaries.length) msg.fileSummaries = summaries;
     const toolCalls = normalizeAssistantToolCalls(m.toolCalls);
     if (toolCalls.length) msg.toolCalls = toolCalls;
+    const steerRecords = normalizeAssistantSteerRecords(m.steerRecords);
+    if (steerRecords.length) msg.steerRecords = steerRecords;
   }
   return msg;
 }
@@ -2003,6 +2030,7 @@ export function projectAssistantMessages(messages: AssistantMessage[], reveal = 
     if (!reveal && restricted.has(m.runId)) {
       delete copy.fileSummaries;
       delete copy.toolCalls;
+      delete copy.steerRecords;
       delete copy.attachments;
     }
     return copy;

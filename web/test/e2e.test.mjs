@@ -2870,3 +2870,405 @@ test('P4 清空后回到已缓存的文件页可管理原保密附件', async ()
     await world.close();
   }
 });
+
+// ==================== Wave 1 P6 (#28 Web UI & Chrome E2E) ====================
+
+async function createP6Runner(world) {
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  const call = async (op, body) => {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/runner/${op}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, `${op} returned ${res.status}`);
+    return res.json();
+  };
+  return {
+    poll: () => call('poll', { timeoutMs: 0, runnerInfo: { concurrent: true, cacheLedger: true } }),
+    event: (job, type, extra = {}) => call('event', { runId: job.runId, runGrant: job.runGrant, type, ...extra }),
+    complete: (job, content, extra = {}) =>
+      call('complete', { runId: job.runId, runGrant: job.runGrant, kind: job.kind, status: 'done', content, ...extra }),
+  };
+}
+
+test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、bg_steer 转交与后台直出底部成品气泡（含 #29 详细模式与 XSS）', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const runner = await createP6Runner(world);
+  const xss = '<img src=x onerror="window.__p6Xss=1">';
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+  try {
+    page.setDefaultTimeout(6000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+
+    const input = page.locator('#assistant-message-input');
+    const sendBtn = page.getByRole('button', { name: '发送', exact: true });
+
+    // 1. 未被认领前连续发送 M0 与 M1 -> 短窗合批，仅保留 1 个 pending assistant 气泡
+    await input.fill('M0 任务');
+    await sendBtn.click();
+    await page.locator('.assistant-msg--user', { hasText: 'M0 任务' }).waitFor({ state: 'visible' });
+    assert.equal(await input.isDisabled(), false, '前台排队期间输入框必须保持可编辑');
+
+    await input.fill('M1 补充');
+    assert.equal(await sendBtn.isDisabled(), false, '前台排队期间发送按钮必须保持可用');
+    await sendBtn.click();
+    await page.locator('.assistant-msg--user', { hasText: 'M1 补充' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.assistant-msg--assistant').count(), 1, '短窗合批不得产生幽灵重复气泡');
+    const batchedRoles = await page.locator('.assistant-msg').evaluateAll((els) =>
+      els.map((el) => el.getAttribute('data-msg-role')),
+    );
+    assert.deepEqual(batchedRoles, ['user', 'user', 'assistant'], '短窗合批的新用户消息必须插在复用的助手气泡之前');
+
+    // 2. Runner 认领并执行工具（未吐字） -> 用户发 M2 -> 原回合降级后台，空气泡移除，无幽灵残留
+    const job1 = (await runner.poll()).job;
+    assert.equal(job1.userMessage.content, 'M0 任务\n\nM1 补充');
+    await runner.event(job1, 'tool', { detail: '正在检索资料…', toolCall: { id: 't1', name: 'search', status: 'ok', summary: '检索完成' } });
+    await page.locator('.assistant-streaming-bar', { hasText: '正在检索资料…' }).waitFor({ state: 'visible' });
+
+    await input.fill('M2 独立问题');
+    assert.equal(await sendBtn.isDisabled(), false, '前台执行中必须允许非阻塞插话');
+    await sendBtn.click();
+    await page.locator('.assistant-msg--user', { hasText: 'M2 独立问题' }).waitFor({ state: 'visible' });
+
+    // 等 turn_demoted 清理掉未吐字的旧空气泡，仅剩 M2 的前台气泡
+    await page.waitForFunction(() => document.querySelectorAll('.assistant-msg--assistant').length === 1);
+    const bgBtn = page.getByTestId('assistant-bg-drawer-btn');
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="assistant-bg-drawer-btn"]');
+      return Boolean(btn && /后台 1/.test(btn.textContent || ''));
+    });
+
+    // 3. 在后台抽屉向降级任务发送 bg_steer(followup)，包含 XSS 载荷验证纯文本转义
+    await bgBtn.click();
+    const drawer = page.getByTestId('assistant-bg-drawer');
+    await drawer.waitFor({ state: 'visible' });
+    const card = drawer.getByTestId('bg-active-card').first();
+    await card.waitFor({ state: 'visible' });
+    const bgId = await card.getAttribute('data-bg-id');
+    assert.ok(bgId);
+    await card.getByTestId('bg-steer-input').fill(`追加格式要求 ${xss}`);
+    await card.getByTestId('bg-steer-submit').click();
+    await card.getByTestId('bg-queued-pill').waitFor({ state: 'visible' });
+    await drawer.getByRole('button', { name: '关闭' }).click();
+
+    // 4. 前台 M2 先吐字并完成；后台消化 followup 后在时间线底部直出成品气泡
+    const job2 = (await runner.poll()).job;
+    assert.equal(job2.kind, 'turn');
+    await runner.event(job2, 'delta', { text: 'M2 的快速回复' });
+    await runner.complete(job2, 'M2 的快速回复');
+    await page.locator('.assistant-bubble__markdown', { hasText: 'M2 的快速回复' }).waitFor({ state: 'visible' });
+
+    await runner.complete(job1, '第一步草稿');
+    const step2 = (await runner.poll()).job;
+    assert.equal(step2.bgId, bgId);
+    await runner.complete(step2, '后台直出最终成品');
+
+    const handoffBadge = page.getByTestId('assistant-handoff-badge').last();
+    await handoffBadge.waitFor({ state: 'visible' });
+    assert.match(await handoffBadge.innerText(), /后台任务完成/);
+    const allReplies = await page.locator('.assistant-bubble__markdown').allInnerTexts();
+    assert.deepEqual(allReplies.map((s) => s.trim()), ['M2 的快速回复', '后台直出最终成品']);
+
+    // 5. 开启 #29 详细模式查看 handoffFromBgId 与 bg_steer 记录，并确认无 XSS 执行
+    await page.getByTestId('assistant-detail-mode-toggle').click();
+    const lastDetail = page.getByTestId('assistant-detail-panel').last();
+    await lastDetail.locator('summary').click();
+    assert.match(await lastDetail.getByTestId('assistant-detail-handoff').innerText(), new RegExp(bgId));
+    const steersText = await lastDetail.getByTestId('assistant-detail-steers').innerText();
+    assert.match(steersText, /followup/);
+    assert.match(steersText, /追加格式要求/);
+    assert.equal(await page.evaluate(() => window.__p6Xss || 0), 0);
+    assert.equal(await page.locator('[data-testid="assistant-detail-steers"] img').count(), 0);
+
+    // 6. 将后台直出成品消息设为保密 -> 必须立即清空抽屉 recentBackgrounds 明文摘要与接班锚点
+    const finalBgMsg = page.locator('.assistant-msg--assistant').last();
+    const finalBgMsgId = await finalBgMsg.getAttribute('data-msg-id');
+    assert.ok(finalBgMsgId);
+    await finalBgMsg.getByRole('button', { name: '设为保密', exact: true }).click();
+    await page.locator(`button.assistant-private-card[data-msg-id="${finalBgMsgId}"]`).waitFor({ state: 'visible' });
+    await bgBtn.click();
+    const drawerAfterSecret = page.getByTestId('assistant-bg-drawer');
+    await drawerAfterSecret.waitFor({ state: 'visible' });
+    assert.equal(await drawerAfterSecret.getByTestId('bg-recent-card').count(), 0, '设为保密后不得保留 recentBackgrounds 明文摘要');
+    await drawerAfterSecret.getByRole('button', { name: '关闭' }).click();
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E P6-2: 已吐字且无 bg_steer 的 demoted 原位续吐与新 Interact 双流并发渲染互不串流', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const runner = await createP6Runner(world);
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+  try {
+    page.setDefaultTimeout(6000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+
+    const input = page.locator('#assistant-message-input');
+    const sendBtn = page.getByRole('button', { name: '发送', exact: true });
+
+    // 1. 发 Q1 并开始吐字
+    await input.fill('问题一');
+    await sendBtn.click();
+    const job1 = (await runner.poll()).job;
+    await runner.event(job1, 'delta', { text: '流1前半段' });
+    const msg1 = page.locator(`[data-msg-id="${job1.assistantMessageId}"]`);
+    await msg1.getByText('流1前半段').waitFor({ state: 'visible' });
+
+    // 2. Q1 吐字中途用户发 Q2 -> Q1 降级为原位续吐 (inPlace: true)
+    await input.fill('问题二');
+    await sendBtn.click();
+    await msg1.getByTestId('assistant-demoted-badge').waitFor({ state: 'visible' });
+    const job2 = (await runner.poll()).job;
+    const msg2 = page.locator(`[data-msg-id="${job2.assistantMessageId}"]`);
+    await msg2.waitFor({ state: 'visible' });
+
+    // 3. 交替并发吐字，严格按 messageId 渲染，互不串流
+    await runner.event(job2, 'delta', { text: '流2开篇' });
+    await runner.event(job1, 'delta', { text: '·流1后半段' });
+    await runner.event(job2, 'delta', { text: '·流2结尾' });
+
+    await msg1.getByText('流1前半段·流1后半段').waitFor({ state: 'visible' });
+    await msg2.getByText('流2开篇·流2结尾').waitFor({ state: 'visible' });
+
+    await runner.complete(job1, '流1前半段·流1后半段');
+    await runner.complete(job2, '流2开篇·流2结尾');
+
+    // Q1 原位完工，不产生重复的第三条 assistant 气泡
+    assert.equal(await page.locator('.assistant-msg--assistant').count(), 2);
+    assert.match(await msg1.locator('.assistant-bubble__markdown').innerText(), /^流1前半段·流1后半段$/);
+    assert.match(await msg2.locator('.assistant-bubble__markdown').innerText(), /^流2开篇·流2结尾$/);
+    assert.equal(await msg1.getAttribute('data-msg-status'), 'done');
+    assert.equal(await msg2.getAttribute('data-msg-status'), 'done');
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E P6-3: 后台任务抽屉查看实时进度、bg_steer(interrupt) 纠偏与 bg_cancel 紧急停止（含手机视口无溢出）', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const runner = await createP6Runner(world);
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+  try {
+    page.setDefaultTimeout(6000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+
+    // 先通过同源 CSRF 接口派发一个后台 Worker
+    const xssSummary = '整理报告 <img src=x onerror="window.__bgXss=1">';
+    const spawned = await page.evaluate(async (instruction) => {
+      const boot = await fetch('/api/ai-desk/bootstrap', { credentials: 'same-origin' }).then((r) => r.json());
+      return fetch('/api/ai-desk/assistant/bg_spawn', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': boot.csrfToken },
+        body: JSON.stringify({ instruction }),
+      }).then((r) => r.json());
+    }, xssSummary);
+    assert.equal(spawned.ok, true);
+
+    // Runner 认领并上报工具与流式进度
+    const job = (await runner.poll()).job;
+    assert.equal(job.bgId, spawned.bgId);
+    await runner.event(job, 'tool', { detail: '正在汇总第 2 章…', toolCall: { id: 'w1', name: 'read_file' } });
+    await runner.event(job, 'delta', { text: '初步草稿内容…' });
+
+    // 打开抽屉核验实时卡片、XSS 转义与 390px 无横向溢出
+    await page.getByTestId('assistant-bg-drawer-btn').click();
+    const drawer = page.getByTestId('assistant-bg-drawer');
+    const card = drawer.locator(`[data-bg-id="${spawned.bgId}"]`);
+    await card.waitFor({ state: 'visible' });
+    await card.getByTestId('bg-card-progress').waitFor({ state: 'visible' });
+    assert.match(await card.innerText(), /整理报告/);
+    assert.match(await card.innerText(), /正在汇总第 2 章/);
+    assert.equal(await page.evaluate(() => window.__bgXss || 0), 0);
+    assert.equal(await drawer.locator('img').count(), 0);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth),
+      false,
+      '抽屉打开后手机视口不得横向溢出',
+    );
+
+    // 发送 interrupt 纠偏指令
+    await card.getByTestId('bg-steer-mode').selectOption('interrupt');
+    await card.getByTestId('bg-steer-input').fill('改用英文大纲');
+    await card.getByTestId('bg-steer-submit').click();
+    await card.getByTestId('bg-queued-pill').waitFor({ state: 'visible' });
+    assert.equal((await runner.event(job, 'ping')).cancelRequested, true);
+
+    // 点击紧急停止 -> 卡片进入近期完成并标记已停止
+    await card.getByTestId('bg-cancel-btn').click();
+    const recentCard = drawer.getByTestId('bg-recent-card').filter({ hasText: '整理报告' });
+    await recentCard.waitFor({ state: 'visible' });
+    assert.match(await recentCard.innerText(), /已停止/);
+    assert.equal(await drawer.getByTestId('bg-active-card').count(), 0);
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班标记与 SSE 断线重连状态一致性', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const runner = await createP6Runner(world);
+  const longMessages = Array.from({ length: 18 }, (_, i) => ({
+    id: `hist_${i}`,
+    runId: `hrun_${Math.floor(i / 2)}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `历史消息 #${i}\n\n` + '这是用于撑高时间线以便测试滚动锚定的段落内容。'.repeat(6),
+    route: 'opencode:deepseek/deepseek-flash',
+    status: i % 2 === 0 ? undefined : 'done',
+    createdAt: new Date(Date.UTC(2026, 11, 28, 10, i, 0)).toISOString(),
+    completedAt: i % 2 === 0 ? undefined : new Date(Date.UTC(2026, 11, 28, 10, i, 3)).toISOString(),
+  }));
+  world.vault.seed('assistant_session_cloud-main.json', {
+    agentId: 'cloud-main',
+    version: 1,
+    interactEpoch: 1,
+    compactSnapshotMsgId: null,
+    selectedRoute: 'opencode:deepseek/deepseek-flash',
+    compactSummary: '',
+    compactCursor: 0,
+    cliSessions: {},
+    messages: longMessages,
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+  try {
+    page.setDefaultTimeout(6000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await page.locator('[data-msg-id="hist_17"]').waitFor({ state: 'visible' });
+
+    // 1. 用户主动上翻阅读历史
+    const timeline = page.locator('.assistant-timeline');
+    const metrics = await timeline.evaluate((el) => {
+      el.scrollTop = 180;
+      el.dispatchEvent(new Event('scroll'));
+      return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+    });
+    assert.ok(metrics.scrollHeight > metrics.clientHeight + 300, '时间线应具备足够滚动高度');
+    const pinnedTop = metrics.scrollTop;
+
+    // 2. 上翻期间触发后台无感 Compact 切换底座 + 新后台直出气泡追加到底部
+    await page.evaluate(async () => {
+      const boot = await fetch('/api/ai-desk/bootstrap', { credentials: 'same-origin' }).then((r) => r.json());
+      await fetch('/api/ai-desk/assistant/compact', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': boot.csrfToken },
+        body: JSON.stringify({ clearMessages: false }),
+      });
+    });
+    const compactJob = (await runner.poll()).job;
+    assert.equal(compactJob.kind, 'compact');
+    // 打开后台抽屉并手动刷新，确认进行中的 compact 压缩任务不会被 bg_list 覆盖隐藏
+    await page.getByTestId('assistant-bg-drawer-btn').click();
+    const drawer = page.getByTestId('assistant-bg-drawer');
+    const compactCard = drawer.locator('[data-bg-kind="compact"]');
+    await compactCard.waitFor({ state: 'visible' });
+    await drawer.getByRole('button', { name: '刷新' }).click();
+    await compactCard.waitFor({ state: 'visible' });
+    assert.match(await page.getByTestId('assistant-bg-drawer-btn').innerText(), /压缩中/);
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await runner.complete(compactJob, '', {
+      compactUpdate: { compactSummary: '无感压缩摘要', snapshotMsgId: 'hist_17' },
+    });
+
+    await page.evaluate(async () => {
+      const boot = await fetch('/api/ai-desk/bootstrap', { credentials: 'same-origin' }).then((r) => r.json());
+      await fetch('/api/ai-desk/assistant/bg_spawn', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': boot.csrfToken },
+        body: JSON.stringify({ instruction: '后台生成补充说明' }),
+      });
+    });
+    const workerJob = (await runner.poll()).job;
+    await runner.complete(workerJob, '追加在底部的后台成品气泡');
+    await page.locator('.assistant-bubble__markdown', { hasText: '追加在底部的后台成品气泡' }).waitFor({ state: 'attached' });
+
+    // 验证视口滚动锚定稳定（零强拉回底部），且出现“有新消息，回到底部”提示
+    const afterTop = await timeline.evaluate((el) => el.scrollTop);
+    assert.ok(Math.abs(afterTop - pinnedTop) <= 2, `上翻阅读时滚动位置不得抖动：${pinnedTop} -> ${afterTop}`);
+    await page.getByTestId('assistant-scroll-bottom-btn').waitFor({ state: 'visible' });
+
+    // 3. 开启 #29 详细模式确认 compactSnapshotMsgId 无感接班标记存在且不强拉滚动条
+    await page.getByTestId('assistant-detail-mode-toggle').click();
+    const anchor = page.getByTestId('assistant-compact-snapshot-marker');
+    await anchor.waitFor({ state: 'attached' });
+    assert.match(await anchor.innerText(), /hist_17/);
+    const afterAnchorTop = await timeline.evaluate((el) => el.scrollTop);
+    assert.ok(Math.abs(afterAnchorTop - pinnedTop) <= 2);
+
+    // 4. 模拟 SSE 断线重连：中断当前 stream 后服务端追加完成新消息，重连后 init 自动同步一致
+    let streamCount = 0;
+    await page.route('**/api/ai-desk/assistant/stream*', (route) => {
+      streamCount += 1;
+      if (streamCount === 1) {
+        return route.abort('connectionreset');
+      }
+      return route.continue();
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('[data-msg-id="hist_17"]').waitFor({ state: 'visible' });
+    const postRes = await page.evaluate(async () => {
+      const boot = await fetch('/api/ai-desk/bootstrap', { credentials: 'same-origin' }).then((r) => r.json());
+      return fetch('/api/ai-desk/assistant/messages', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': boot.csrfToken },
+        body: JSON.stringify({ content: '重连同步消息' }),
+      }).then((r) => r.json());
+    });
+    const recJob = (await runner.poll()).job;
+    await runner.complete(recJob, '重连后一致回复');
+    await page.locator(`[data-msg-id="${postRes.assistantMessage.id}"]`, { hasText: '重连后一致回复' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator(`[data-msg-id="${postRes.assistantMessage.id}"]`).count(), 1);
+
+    assert.ok(streamCount >= 2, `SSE 断线后应自动重连（实际连接次数：${streamCount}）`);
+
+    // 5. 回归：取消 R1（尚未结束）后立即发 M2，新回合 R2 的「停止生成」按钮必须保持可点（不得被 R1 的取消状态卡死）
+    await page.locator('#assistant-message-input').fill('待取消回合 R1');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const r1 = (await runner.poll()).job;
+    await runner.event(r1, 'delta', { text: 'R1 正在生成…' });
+    await page.locator(`[data-msg-id="${r1.assistantMessageId}"]`, { hasText: 'R1 正在生成…' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '停止生成' }).click();
+    await page.getByRole('button', { name: '正在停止…' }).waitFor({ state: 'visible' });
+
+    await page.locator('#assistant-message-input').fill('新回合 R2');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const stopR2 = page.getByRole('button', { name: '停止生成' });
+    await stopR2.waitFor({ state: 'visible' });
+    assert.equal(await stopR2.isDisabled(), false, '新回合 R2 的停止生成按钮不得被 R1 取消状态锁定');
+    await runner.complete(r1, 'R1 已取消', { status: 'canceled' });
+    const r2 = (await runner.poll()).job;
+    assert.notEqual(r2.runId, r1.runId);
+    await runner.complete(r2, 'R2 正常完成');
+    await page.locator(`[data-msg-id="${r2.assistantMessageId}"]`, { hasText: 'R2 正常完成' }).waitFor({ state: 'visible' });
+
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (msg) => !msg.includes('ERR_CONNECTION_RESET'),
+    );
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(unexpectedConsoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

@@ -1,5 +1,6 @@
 import type {
   AssistantAttachment,
+  AssistantBackgroundState,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessageStatus,
@@ -9,6 +10,7 @@ import type {
   AssistantScheduleStatus,
   AssistantScheduleTriggerType,
   AssistantSessionDoc,
+  AssistantSteerRecord,
   BlobUsageInfo,
   FileAccess,
   FileBackend,
@@ -25,6 +27,7 @@ import type {
 
 export type {
   AssistantAttachment,
+  AssistantBackgroundState,
   AssistantBoardDoc,
   AssistantMessage,
   AssistantMessageStatus,
@@ -34,6 +37,7 @@ export type {
   AssistantScheduleStatus,
   AssistantScheduleTriggerType,
   AssistantSessionDoc,
+  AssistantSteerRecord,
   BlobUsageInfo,
   FileAccess,
   FileBackend,
@@ -259,9 +263,26 @@ export interface AssistantMessagesResponse {
 export interface PostAssistantMessageResponse {
   ok: true;
   runId: string;
+  merged?: boolean;
+  replacesRunId?: string;
   userMessage: AssistantMessage;
   assistantMessage: AssistantMessage;
 }
+
+export interface AssistantBgListResponse {
+  ok: true;
+  limit: number;
+  active: AssistantBackgroundState[];
+  recent: AssistantBackgroundState[];
+}
+
+export type AssistantBgSteerResponse =
+  | { ok: true; status: 'queued'; mode: 'followup' | 'interrupt' }
+  | { ok: true; status: 'already_completed'; finalOutput: string; messageId: string | null };
+
+export type AssistantBgCancelResponse =
+  | { ok: true; status: 'canceled' }
+  | { ok: true; status: 'already_completed'; finalOutput: string; messageId: string | null };
 
 export interface CancelAssistantResponse {
   ok: true;
