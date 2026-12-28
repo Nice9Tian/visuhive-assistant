@@ -11,6 +11,7 @@ import {
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
 } from '../../assistant/src/protocol/index.ts';
+import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
 
 async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
@@ -1355,7 +1356,7 @@ async function agentFixture(t) {
     assert.equal(job.agentId, agentId ?? 'cloud-main');
     return job;
   }
-  return { vault: world.vault, api, turn };
+  return { vault: world.vault, api, turn, world };
 }
 
 test('多助手：迁移仅 cloud-main，旧密文不动、超长旧板不截断、初始 checkpoint 无误报', async t => {
@@ -1445,4 +1446,53 @@ test('多助手：非法 id、隔离、CAS/历史恢复、poll→complete 知情
   assert.equal((await api('state')).session.messages.length, 0);
   assert.equal((await api('board')).board.text, '');
   assert.equal((await api('runner/poll', { timeoutMs: 0 })).job, null);
+});
+
+test('按账号限制临时助手桶，保留默认助手、过期回收空闲桶但不丢待执行压缩', async t => {
+  const { api, world } = await agentFixture(t);
+  const compact = await api('compact', { agentId: 'keep' });
+  for (let i = 0; i < MAX_ASSISTANT_AGENT_BUCKETS - 2; i++) {
+    await api(`messages?agentId=temp-${i}`);
+  }
+  assert.equal((await api('messages?agentId=overflow', undefined, 429)).code, 'too-many-agents');
+  assert.equal((await api('state')).session.agentId, 'cloud-main');
+  const bob = world.addAccount({ id: 'acc_bucket_b', name: 'Bob' });
+  const other = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages?agentId=overflow', {
+    headers: { cookie: `vh_session=${bob.sessionToken}` },
+  });
+  assert.equal(other.status, 200);
+  world.setClock(() => Date.now() + 11 * 60_000);
+  await api('messages?agentId=overflow');
+  const { job } = await api('runner/poll', { agentId: 'keep', timeoutMs: 0 });
+  assert.equal(job.runId, compact.runId);
+});
+
+test('板读取失败不发布虚假 running：普通回合、压缩及定时触发可立即重试', async t => {
+  const { api, vault } = await agentFixture(t);
+  const failBoard = () => vault.seed(assistantShareboardKey(), { text: 42 });
+  const repair = async () => {
+    vault.seed(assistantShareboardKey(), { text: 'ok' });
+    const state = await api('state');
+    assert.equal(state.runner.activeRunId, null);
+    assert.ok(!state.session.messages.some(m => m.status === 'running'));
+  };
+  for (const kind of ['turn', 'compact']) {
+    const { runId } = kind === 'turn' ? await api('messages', { content: 'hello' }, 201) : await api('compact', {});
+    failBoard();
+    await api('runner/poll', { timeoutMs: 0 }, 422);
+    await repair();
+    const { job } = await api('runner/poll', { timeoutMs: 0 });
+    assert.equal(job.runId, runId);
+    assert.equal(job.kind, kind);
+    await api('runner/complete', { runId, kind, status: 'done' });
+  }
+  const { schedule } = await api('schedules', {
+    title: 'single', prompt: 'run once', triggerType: 'once', tz: 'UTC', at: '2020-01-01 00:00',
+  }, 201);
+  failBoard();
+  await api('runner/schedule/trigger', { scheduleId: schedule.id }, 422);
+  await repair();
+  const retry = await api('runner/schedule/trigger', { scheduleId: schedule.id });
+  assert.equal(retry.job.scheduleId, schedule.id);
+  assert.equal(retry.schedule.runCount, 1);
 });

@@ -43,6 +43,8 @@ import {
 } from '../../mcp/history.mjs';
 import { VaultConflictError, VaultUnreadableError } from './vault-client.mjs';
 
+export const MAX_ASSISTANT_AGENT_BUCKETS = 32;
+const BUCKET_IDLE_MS = 10 * 60_000;
 const RUNNER_ONLINE_WINDOW_MS = 45_000;
 const ORPHAN_CLAIM_TIMEOUT_MS = 90_000;
 const CANCEL_FALLBACK_MS = 10_000;
@@ -166,8 +168,10 @@ export function createAssistantService({
   runnerOnlineWindowMs = RUNNER_ONLINE_WINDOW_MS,
   sseKeepaliveMs = SSE_KEEPALIVE_MS,
 }) {
-  // 严格按 accountId 分桶隔离所有内存状态：A 账号绝不触达 B 账号
+  // Bounded per-account map. Pin the bucket across all awaits (including queued
+  // locks and auth retries), then rely on explicit SSE/poll/job ownership.
   const accounts = new Map();
+  const leases = new WeakMap();
   let closed = false;
 
   // Never mutate BFF's cached auth (shared by simultaneous requests for different agents).
@@ -181,15 +185,50 @@ export function createAssistantService({
     } catch (err) {
       throw new HttpError(400, 'bad-agent-id', err.message);
     }
-    return { ...auth, agentId };
+    const scoped = { ...auth, agentId };
+    const bucket = getBucket(scoped);
+    const held = leases.get(req);
+    if (!held.has(bucket)) {
+      held.add(bucket);
+      bucket.requests++;
+    }
+    return scoped;
   }
 
+  function reapIdle(agents, time) {
+    for (const [id, bucket] of agents) {
+      if (bucket.requests || bucket.sseClients.size || bucket.pollWaiters.size || bucket.liveRuns.size
+        || bucket.pendingCompactRunId || bucket.pendingForceNewSession.size) continue;
+      if (time - bucket.lastUsed >= BUCKET_IDLE_MS && time - bucket.runnerState.lastSeenAt > runnerOnlineWindowMs) {
+        agents.delete(id);
+      }
+    }
+  }
+
+  const sweep = setInterval(() => {
+    const time = now();
+    for (const [id, agents] of accounts) {
+      reapIdle(agents, time);
+      if (!agents.size) accounts.delete(id);
+    }
+  }, BUCKET_IDLE_MS);
+  sweep.unref();
+
   function getBucket({ account: { id: accountId }, agentId }) {
-    const key = JSON.stringify([accountId, agentId]);
-    let bucket = accounts.get(key);
+    const agents = accounts.get(accountId) ?? new Map();
+    let bucket = agents.get(agentId);
     if (!bucket) {
+      const time = now();
+      reapIdle(agents, time);
+      // A burst of temporary IDs must not lock out the legacy default assistant.
+      const reserve = agentId !== DEFAULT_ASSISTANT_AGENT_ID && !agents.has(DEFAULT_ASSISTANT_AGENT_ID) ? 1 : 0;
+      if (agents.size + reserve >= MAX_ASSISTANT_AGENT_BUCKETS) {
+        throw new HttpError(429, 'too-many-agents', '当前账号活跃助手过多，请稍后重试。');
+      }
       bucket = {
         accountId,
+        requests: 0,
+        lastUsed: time,
         runnerState: {
           lastSeenAt: 0,
           routes: null,
@@ -207,7 +246,8 @@ export function createAssistantService({
         boardLock: Promise.resolve(),
         claimLock: Promise.resolve(),
       };
-      accounts.set(key, bucket);
+      agents.set(agentId, bucket);
+      accounts.set(accountId, agents);
     }
     return bucket;
   }
@@ -334,7 +374,7 @@ export function createAssistantService({
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const snap = await readSessionSafe(auth);
       const working = structuredClone(snap.session);
-      const outcome = mutator(working);
+      const outcome = await mutator(working);
       if (outcome && outcome.skipWrite) {
         return { version: snap.version, session: working, ...outcome };
       }
@@ -479,7 +519,7 @@ export function createAssistantService({
     });
   }
 
-  async function jobBoard(auth, bucket, runId, session) {
+  async function jobBoard(auth, bucket, session) {
     return withBoardLock(auth, async store => {
       const board = await loadBoard(auth, store);
       if (bucket.migrationAligned) session.lastSeenBoardVersion = Math.max(1, session.lastSeenBoardVersion);
@@ -502,9 +542,6 @@ export function createAssistantService({
         }
         fields.boardExternalChanges = { fromVersion, toVersion, commits, latestText: board.text };
       }
-      const live = bucket.liveRuns.get(runId);
-      if (!live) throw new HttpError(409, 'run-ended', '任务已结束。');
-      live.boardVersion = toVersion;
       return fields;
     });
   }
@@ -743,7 +780,7 @@ export function createAssistantService({
       const routes = getEffectiveRoutes(bucket);
 
       // 1. 优先从当前助手的 Vault 分片 发现待执行（pending）或孤儿（running > 90s 无心跳）对话任务
-      const sessionOutcome = await updateSessionWithRetry(auth, (session) => {
+      const sessionOutcome = await updateSessionWithRetry(auth, async (session) => {
         const candidate = session.messages.find((m) => {
           if (m.role !== 'assistant') return false;
           if (m.status === 'pending') return true;
@@ -764,6 +801,10 @@ export function createAssistantService({
           return { skipWrite: true };
         }
 
+        // Prepare all fallible job inputs before persisting the claim. On CAS retry
+        // recompute from the winning session (including any migration watermark).
+        const fields = await jobBoard(auth, bucket, session);
+        const schedules = await readActiveSchedulesForRunner(auth);
         const userMsg = session.messages.find(
           (u) => u.role === 'user' && u.runId === candidate.runId,
         );
@@ -791,7 +832,7 @@ export function createAssistantService({
               }
             : { id: '', content: '' },
         };
-        return { claimedTurn };
+        return { claimedTurn, fields, schedules };
       });
 
       const { claimedTurn } = sessionOutcome;
@@ -799,6 +840,7 @@ export function createAssistantService({
         const forceNewSession = Boolean(bucket.pendingForceNewSession.get(claimedTurn.runId));
         clearLiveRun(bucket, claimedTurn.runId);
         bucket.liveRuns.set(claimedTurn.runId, {
+          boardVersion: sessionOutcome.fields.board.version,
           runId: claimedTurn.runId,
           kind: 'turn',
           assistantMessageId: claimedTurn.assistantMessageId,
@@ -829,7 +871,7 @@ export function createAssistantService({
           routeLabel: claimedTurn.routeLabel,
         });
 
-        return {
+        const job = {
           kind: 'turn',
           runId: claimedTurn.runId,
           assistantMessageId: claimedTurn.assistantMessageId,
@@ -840,16 +882,22 @@ export function createAssistantService({
           ...(claimedTurn.scheduleTitle ? { scheduleTitle: claimedTurn.scheduleTitle } : {}),
           userMessage: claimedTurn.userMessage,
           session: sessionOutcome.session,
-          ...await jobBoard(auth, bucket, claimedTurn.runId, sessionOutcome.session),
+          ...sessionOutcome.fields,
         };
+        return { job, schedules: sessionOutcome.schedules };
       }
 
       // 2. 其次检查待执行的后台上下文压缩任务
       if (bucket.pendingCompactRunId) {
         const compactRunId = bucket.pendingCompactRunId;
+        const session = sessionOutcome.session;
+        const fields = await jobBoard(auth, bucket, session);
+        const schedules = await readActiveSchedulesForRunner(auth);
+        // Cancel/replacement may have arrived while Vault was in flight.
+        if (bucket.pendingCompactRunId !== compactRunId) return null;
         bucket.pendingCompactRunId = null;
-        const sessionSnap = await readSessionSafe(auth);
         bucket.liveRuns.set(compactRunId, {
+          boardVersion: fields.board.version,
           runId: compactRunId,
           kind: 'compact',
           assistantMessageId: null,
@@ -874,12 +922,7 @@ export function createAssistantService({
           statusDetail: '正在压缩上下文…',
           detail: '正在压缩上下文…',
         });
-        return {
-          kind: 'compact',
-          runId: compactRunId,
-          session: sessionSnap.session,
-          ...await jobBoard(auth, bucket, compactRunId, sessionSnap.session),
-        };
+        return { job: { kind: 'compact', runId: compactRunId, session, ...fields }, schedules };
       }
 
       return null;
@@ -968,10 +1011,7 @@ export function createAssistantService({
 
         const initialSchedulesRev = bucket.schedulesRevision;
         const immediateJob = await tryClaimJob(auth, bucket);
-        if (immediateJob) {
-          const schedules = await readActiveSchedulesForRunner(auth);
-          return { ok: true, job: immediateJob, schedules };
-        }
+        if (immediateJob) return { ok: true, ...immediateJob };
 
         if (timeoutMs <= 0 || abortDisconnect || closed) {
           const schedules = await readActiveSchedulesForRunner(auth);
@@ -1011,10 +1051,7 @@ export function createAssistantService({
 
           bucket.runnerState.lastSeenAt = now();
           const wokenJob = await tryClaimJob(auth, bucket);
-          if (wokenJob) {
-            const schedules = await readActiveSchedulesForRunner(auth);
-            return { ok: true, job: wokenJob, schedules };
-          }
+          if (wokenJob) return { ok: true, ...wokenJob };
           if (bucket.schedulesRevision !== initialSchedulesRev) {
             const schedules = await readActiveSchedulesForRunner(auth);
             return { ok: true, job: null, schedules };
@@ -1355,7 +1392,8 @@ export function createAssistantService({
         const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
         const userContent = `[计划任务] ${target.title}\n${target.prompt}`;
 
-        const sessionOutcome = await updateSessionWithRetry(auth, (session) => {
+        const sessionOutcome = await updateSessionWithRetry(auth, async (session) => {
+          const fields = await jobBoard(auth, bucket, session);
           const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
             ? target.route
             : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
@@ -1394,7 +1432,7 @@ export function createAssistantService({
             scheduleTitle: target.title,
           };
           session.messages.push(userMessage, assistantMessage);
-          return { userMessage, assistantMessage, route, routeLabel, statusDetail };
+          return { userMessage, assistantMessage, route, routeLabel, statusDetail, fields };
         });
 
         const schedOutcome = await updateSchedulesWithRetry(auth, (doc) => {
@@ -1415,6 +1453,7 @@ export function createAssistantService({
 
         clearLiveRun(bucket, runId);
         bucket.liveRuns.set(runId, {
+          boardVersion: sessionOutcome.fields.board.version,
           runId,
           kind: 'turn',
           assistantMessageId: assistantMsgId,
@@ -1456,7 +1495,7 @@ export function createAssistantService({
             content: sessionOutcome.userMessage.content,
           },
           session: sessionOutcome.session,
-          ...await jobBoard(auth, bucket, runId, sessionOutcome.session),
+          ...sessionOutcome.fields,
         };
 
         return {
@@ -2513,6 +2552,20 @@ export function createAssistantService({
   // ===================== 路由分发与资源回收 =====================
 
   async function handleRequest(req, res, pathname) {
+    const held = new Set();
+    leases.set(req, held);
+    try {
+      return await dispatch(req, res, pathname);
+    } finally {
+      leases.delete(req);
+      for (const bucket of held) {
+        bucket.requests--;
+        bucket.lastUsed = now();
+      }
+    }
+  }
+
+  async function dispatch(req, res, pathname) {
     if (!pathname.startsWith('/api/ai-desk/assistant/')) {
       return false;
     }
@@ -2678,25 +2731,30 @@ export function createAssistantService({
 
   function close() {
     closed = true;
-    for (const bucket of accounts.values()) {
-      for (const waiter of [...bucket.pollWaiters]) {
-        waiter.close();
-      }
-      bucket.pollWaiters.clear();
-      for (const client of [...bucket.sseClients]) {
-        client.cleanup();
-        try {
-          if (!client.res.destroyed && !client.res.writableEnded) {
-            client.res.end();
-          }
-        } catch {}
-      }
-      bucket.sseClients.clear();
-      for (const runId of [...bucket.liveRuns.keys()]) {
-        clearLiveRun(bucket, runId);
-      }
+    clearInterval(sweep);
+    for (const agents of accounts.values()) {
+      for (const bucket of agents.values()) closeBucket(bucket);
     }
     accounts.clear();
+  }
+
+  function closeBucket(bucket) {
+    for (const waiter of [...bucket.pollWaiters]) {
+      waiter.close();
+    }
+    bucket.pollWaiters.clear();
+    for (const client of [...bucket.sseClients]) {
+      client.cleanup();
+      try {
+        if (!client.res.destroyed && !client.res.writableEnded) {
+          client.res.end();
+        }
+      } catch {}
+    }
+    bucket.sseClients.clear();
+    for (const runId of [...bucket.liveRuns.keys()]) {
+      clearLiveRun(bucket, runId);
+    }
   }
 
   return {
