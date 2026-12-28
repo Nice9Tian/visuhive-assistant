@@ -18,7 +18,9 @@ import {
   ASSISTANT_CHAT_UPLOAD_GROUP,
   MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_BOARD_CHARS,
+  MAX_ASSISTANT_TOOL_CALLS,
   normalizeAssistantFileSummaries,
+  normalizeAssistantToolCalls,
   normalizeAssistantAttachment,
   normalizeAssistantAttachments,
   MAX_ASSISTANT_MESSAGES,
@@ -1181,4 +1183,29 @@ test('assistant file summaries: strict IDs, first nonblank, control cleanup and 
   assert.equal(items.length, MAX_ASSISTANT_ATTACHMENTS);
   assert.deepEqual(items[0], { fileId: 'file_1234', summary: 'a b' });
   assert.equal(items[1]?.summary.length, 1000);
+});
+
+test('assistant tool calls: control cleanup, caps, truncation aggregate, assistant-only', () => {
+  const raw = [
+    null,
+    { name: '  \0  ' },
+    { id: 'c1', name: 'read\nfile', status: 'ok', durationMs: 12.7, summary: ' a\nb\0' },
+    { name: 'x'.repeat(200), status: 'invalid', durationMs: -5, summary: 'y'.repeat(500) },
+    ...Array.from({ length: 35 }, (_, i) => ({ id: `t${i}`, name: `tool_${i}`, status: i % 2 ? 'error' : 'ok' })),
+  ];
+  const normalized = normalizeAssistantToolCalls(raw);
+  assert.equal(normalized.length, MAX_ASSISTANT_TOOL_CALLS);
+  assert.deepEqual(normalized[0], { id: 'c1', name: 'read file', status: 'ok', durationMs: 13, summary: 'a b' });
+  assert.equal(normalized[1]?.name.length, 120);
+  assert.equal('status' in normalized[1]!, false);
+  assert.equal('durationMs' in normalized[1]!, false);
+  assert.equal(normalized[1]?.summary?.length, 300);
+  assert.equal(normalized[29]?.name, '…（已截断）');
+  assert.match(normalized[29]?.summary || '', /共省略 8 条后续工具调用/);
+
+  // Non-assistant messages never carry toolCalls.
+  const userSession = normalizeAssistantSessionDoc({
+    messages: [{ id: 'u1', runId: 'r1', role: 'user', content: 'hi', toolCalls: [{ name: 'nope' }] }],
+  });
+  assert.equal(userSession.messages[0]?.toolCalls, undefined);
 });

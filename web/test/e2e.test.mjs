@@ -2614,3 +2614,110 @@ test('E2E-19: 文件页默认目录树层级卡片、面包屑与详情返回保
     await world.close();
   }
 });
+
+test('E2E: Assistant 详细模式（390×844）默认隐藏、开关持久化、toolCalls/fileSummaries/handoff 展示与 XSS 转义', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const xssPayload = '<img src=x onerror="window.__detailXss=1"> javascript:alert(1)';
+  world.vault.seed('assistant_session_cloud-main.json', {
+    agentId: 'cloud-main',
+    version: 1,
+    updatedAt: '2026-12-28T12:00:00Z',
+    selectedRoute: 'opencode-gemini-flash',
+    compactSummary: '',
+    compactCursor: 0,
+    interactEpoch: 1,
+    compactSnapshotMsgId: null,
+    lastSeenBoardVersion: 0,
+    lastDreamedMessageId: null,
+    cliSessions: {},
+    messages: [
+      {
+        id: 'msg_u1',
+        runId: 'run_1',
+        role: 'user',
+        content: '帮我读一下周报并查下进度',
+        route: 'opencode-gemini-flash',
+        createdAt: '2026-12-28T11:59:00Z',
+      },
+      {
+        id: 'msg_a1',
+        runId: 'run_1',
+        role: 'assistant',
+        content: '已完成检查。',
+        route: 'opencode-gemini-flash',
+        routeLabel: 'OpenCode · Gemini Flash',
+        status: 'done',
+        statusDetail: '',
+        error: null,
+        usage: null,
+        createdAt: '2026-12-28T11:59:05Z',
+        completedAt: '2026-12-28T11:59:10Z',
+        triggerSource: 'handoff',
+        handoffFromBgId: 'bg_worker_42',
+        toolCalls: [
+          { id: 't1', name: 'read_file', status: 'ok', durationMs: 125, summary: `notes.md ${xssPayload}` },
+          { id: 't2', name: 'bash', status: 'error', durationMs: 1800, summary: 'exit code 1' },
+        ],
+        fileSummaries: [
+          { fileId: 'file_report1', summary: `周报要点 ${xssPayload}` },
+        ],
+      },
+    ],
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+  try {
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await page.locator('.assistant-bubble__markdown', { hasText: '已完成检查。' }).waitFor({ state: 'visible' });
+
+    // 1. 默认关闭详细模式：不显示工具调用与 fileSummaries
+    const toggle = page.getByTestId('assistant-detail-mode-toggle');
+    await toggle.waitFor({ state: 'visible' });
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(await page.getByTestId('assistant-detail-panel').count(), 0);
+
+    // 2. 开启详细模式并展开明细块
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    const panel = page.getByTestId('assistant-detail-panel').first();
+    await panel.waitFor({ state: 'visible' });
+    await panel.locator('summary').click();
+
+    await page.getByTestId('assistant-detail-handoff').waitFor({ state: 'visible' });
+    assert.match(await page.getByTestId('assistant-detail-handoff').innerText(), /bg_worker_42/);
+    const toolsText = await page.getByTestId('assistant-detail-tools').innerText();
+    assert.match(toolsText, /read_file/);
+    assert.match(toolsText, /125ms/);
+    assert.match(toolsText, /成功/);
+    assert.match(toolsText, /bash/);
+    assert.match(toolsText, /失败/);
+    assert.match(toolsText, /1\.8s/);
+    const filesText = await page.getByTestId('assistant-detail-files').innerText();
+    assert.match(filesText, /file_report1/);
+    assert.match(filesText, /周报要点/);
+
+    // 3. XSS 红线：无脚本执行、无注入 img / a[href^="javascript:"]
+    const xssCheck = await page.evaluate(() => ({
+      flag: window.__detailXss || 0,
+      badImgs: document.querySelectorAll('[data-testid="assistant-detail-panel"] img').length,
+      badLinks: document.querySelectorAll('[data-testid="assistant-detail-panel"] a[href^="javascript:"]').length,
+    }));
+    assert.deepEqual(xssCheck, { flag: 0, badImgs: 0, badLinks: 0 });
+
+    // 4. 刷新页面验证 localStorage 持久化
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.equal(await page.getByTestId('assistant-detail-mode-toggle').getAttribute('aria-pressed'), 'true');
+    await page.getByTestId('assistant-detail-panel').first().waitFor({ state: 'visible' });
+
+    // 5. 再次关闭恢复极简聊天视图
+    await page.getByTestId('assistant-detail-mode-toggle').click();
+    assert.equal(await page.getByTestId('assistant-detail-panel').count(), 0);
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

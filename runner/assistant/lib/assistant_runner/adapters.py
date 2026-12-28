@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import json
 import os
 import pwd
+import re
 import signal
 import shutil
 import time
@@ -20,6 +21,76 @@ from typing import Callable
 from .routes import RouteSpec
 
 BASE_SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+MAX_TOOL_CALLS = 30
+MAX_TOOL_NAME_CHARS = 120
+MAX_TOOL_ID_CHARS = 120
+MAX_TOOL_SUMMARY_CHARS = 300
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_SUMMARY_KEYS = ("path", "file_path", "filePath", "command", "cmd", "query", "url", "pattern", "title", "tool", "name")
+
+
+def _clean_tool_text(value: object, max_chars: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _CTRL_RE.sub(" ", value).strip()[:max_chars].rstrip()
+    return text
+
+
+def _summarize_tool_input(raw: object) -> str:
+    if isinstance(raw, str):
+        return _clean_tool_text(raw, MAX_TOOL_SUMMARY_CHARS)
+    if isinstance(raw, dict):
+        parts: list[str] = []
+        for k in _SUMMARY_KEYS:
+            v = raw.get(k)
+            if isinstance(v, (str, int, float, bool)) and str(v).strip():
+                parts.append(f"{k}={v}" if len(parts) > 0 or k not in ("command", "cmd", "path", "file_path", "filePath", "query", "url", "title") else str(v))
+                if len(" ".join(parts)) >= MAX_TOOL_SUMMARY_CHARS:
+                    break
+        if parts:
+            return _clean_tool_text(" ".join(parts), MAX_TOOL_SUMMARY_CHARS)
+        try:
+            return _clean_tool_text(json.dumps(raw, ensure_ascii=False, separators=(",", ":")), MAX_TOOL_SUMMARY_CHARS)
+        except Exception:
+            return ""
+    return ""
+
+
+def normalize_tool_calls(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict] = []
+    overflow = 0
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = _clean_tool_text(entry.get("name"), MAX_TOOL_NAME_CHARS)
+        if not name:
+            continue
+        if len(result) >= MAX_TOOL_CALLS:
+            overflow += 1
+            continue
+        item: dict = {"name": name}
+        tid = _clean_tool_text(entry.get("id"), MAX_TOOL_ID_CHARS)
+        if tid:
+            item["id"] = tid
+        status = entry.get("status")
+        if status in ("ok", "error"):
+            item["status"] = status
+        dur = entry.get("durationMs")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+            item["durationMs"] = int(round(dur))
+        summary = _clean_tool_text(entry.get("summary"), MAX_TOOL_SUMMARY_CHARS)
+        if summary:
+            item["summary"] = summary
+        result.append(item)
+    if overflow > 0:
+        result[-1] = {
+            "name": "…（已截断）",
+            "status": "ok",
+            "summary": f"共省略 {overflow + 1} 条后续工具调用",
+        }
+    return result
 
 
 def _binary(name: str) -> str:
@@ -48,6 +119,7 @@ class TurnResult:
     session_id: str | None = None
     error: str | None = None
     usage: dict = field(default_factory=dict)
+    tool_calls: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -323,12 +395,67 @@ class StreamParser:
         self.final_text: str | None = None
         self.error: str | None = None
         self.usage: dict = {}
+        self.tool_calls: list[dict] = []
+        self._tool_call_index: dict[str, int] = {}
+
+    def _record_tool_call(
+        self,
+        name: object,
+        *,
+        call_id: object = None,
+        status: str | None = None,
+        duration_ms: float | int | None = None,
+        summary: str = "",
+        on_tool: Callable[[dict], None] | None = None,
+    ) -> dict | None:
+        clean_name = _clean_tool_text(name if isinstance(name, str) else str(name or ""), MAX_TOOL_NAME_CHARS)
+        if not clean_name:
+            return None
+        clean_id = _clean_tool_text(call_id, MAX_TOOL_ID_CHARS) if isinstance(call_id, str) else ""
+        clean_summary = _clean_tool_text(summary, MAX_TOOL_SUMMARY_CHARS)
+        clean_status = status if status in ("ok", "error") else None
+        clean_dur = (
+            int(round(duration_ms))
+            if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and duration_ms >= 0
+            else None
+        )
+
+        if clean_id and clean_id in self._tool_call_index:
+            entry = self.tool_calls[self._tool_call_index[clean_id]]
+            if clean_name and entry.get("name") == "tool":
+                entry["name"] = clean_name
+            if clean_status:
+                entry["status"] = clean_status
+            if clean_dur is not None:
+                entry["durationMs"] = clean_dur
+            if clean_summary:
+                entry["summary"] = clean_summary
+            if on_tool:
+                on_tool(dict(entry))
+            return entry
+
+        entry: dict = {"name": clean_name}
+        if clean_id:
+            entry["id"] = clean_id
+        if clean_status:
+            entry["status"] = clean_status
+        if clean_dur is not None:
+            entry["durationMs"] = clean_dur
+        if clean_summary:
+            entry["summary"] = clean_summary
+        if clean_id:
+            self._tool_call_index[clean_id] = len(self.tool_calls)
+        self.tool_calls.append(entry)
+        if on_tool and len(self.tool_calls) <= MAX_TOOL_CALLS:
+            on_tool(dict(entry))
+        return entry
 
     def feed_line(
         self,
         line: str,
         on_delta: Callable[[str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_tool: Callable[[dict], None] | None = None,
     ) -> None:
         raw = line.strip()
         if not raw or not raw.startswith("{"):
@@ -341,13 +468,13 @@ class StreamParser:
             return
 
         if self.cli == "opencode":
-            self._feed_opencode(ev, on_delta, on_status)
+            self._feed_opencode(ev, on_delta, on_status, on_tool)
         elif self.cli == "agy":
-            self._feed_agy(ev, on_delta, on_status)
+            self._feed_agy(ev, on_delta, on_status, on_tool)
         elif self.cli == "claude":
-            self._feed_claude(ev, on_delta, on_status)
+            self._feed_claude(ev, on_delta, on_status, on_tool)
         elif self.cli == "codex":
-            self._feed_codex(ev, on_delta, on_status)
+            self._feed_codex(ev, on_delta, on_status, on_tool)
 
     def _emit_delta(self, text: str, on_delta: Callable[[str], None] | None) -> None:
         if not text:
@@ -356,7 +483,7 @@ class StreamParser:
         if on_delta:
             on_delta(text)
 
-    def _feed_opencode(self, ev: dict, on_delta, on_status) -> None:
+    def _feed_opencode(self, ev: dict, on_delta, on_status, on_tool=None) -> None:
         sid = ev.get("sessionID")
         if isinstance(sid, str) and sid:
             self.session_id = sid
@@ -371,6 +498,28 @@ class StreamParser:
                 self._emit_delta(txt, on_delta)
         elif etype in ("tool_use", "tool", "tool-call", "tool_call"):
             tname = part.get("tool") or part.get("name") or "tool"
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            raw_status = str(state.get("status") or part.get("status") or "").lower()
+            tc_status = "error" if raw_status in ("error", "failed") else ("ok" if raw_status in ("completed", "done", "ok", "success") else None)
+            dur = part.get("durationMs") or part.get("duration_ms")
+            if dur is None and isinstance(state.get("time"), dict):
+                t_start = state["time"].get("start")
+                t_end = state["time"].get("end")
+                if isinstance(t_start, (int, float)) and isinstance(t_end, (int, float)) and t_end >= t_start:
+                    dur = t_end - t_start
+            summary = _summarize_tool_input(
+                state.get("error") if tc_status == "error" else None
+            ) or _summarize_tool_input(
+                state.get("title") or state.get("input") or part.get("input") or part.get("args")
+            )
+            self._record_tool_call(
+                tname,
+                call_id=part.get("callID") or part.get("id") or ev.get("id"),
+                status=tc_status,
+                duration_ms=dur,
+                summary=summary,
+                on_tool=on_tool,
+            )
             if on_status:
                 on_status(f"调用工具：{tname}")
         elif etype == "step_finish":
@@ -383,7 +532,7 @@ class StreamParser:
             err = ev.get("error") or part.get("error") or "OpenCode 执行错误"
             self.error = err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
 
-    def _feed_agy(self, ev: dict, on_delta, on_status) -> None:
+    def _feed_agy(self, ev: dict, on_delta, on_status, on_tool=None) -> None:
         cid = ev.get("conversation_id")
         if isinstance(cid, str) and cid:
             self.session_id = cid
@@ -398,7 +547,24 @@ class StreamParser:
                 if isinstance(delta, str) and delta:
                     self._emit_delta(delta, on_delta)
             elif stype and stype not in ("user_input", "thinking"):
-                if on_status and su.get("state") == "ACTIVE":
+                st_upper = str(su.get("state") or "").upper()
+                tc_status = (
+                    "error" if st_upper in ("FAILED", "ERROR")
+                    else ("ok" if st_upper in ("COMPLETED", "DONE", "SUCCEEDED", "SUCCESS") else None)
+                )
+                dur = su.get("duration_ms") if su.get("duration_ms") is not None else su.get("durationMs")
+                summary = _summarize_tool_input(
+                    su.get("error") if tc_status == "error" else (su.get("summary") or su.get("input") or su.get("args") or su.get("title"))
+                )
+                self._record_tool_call(
+                    su.get("tool_name") or su.get("name") or stype,
+                    call_id=su.get("step_id") or su.get("id"),
+                    status=tc_status,
+                    duration_ms=dur,
+                    summary=summary,
+                    on_tool=on_tool,
+                )
+                if on_status and st_upper == "ACTIVE":
                     on_status(f"执行步骤：{stype}")
         elif event == "result":
             res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
@@ -416,7 +582,7 @@ class StreamParser:
             else:
                 self.error = str(res.get("error") or status or "agy 执行失败")
 
-    def _feed_claude(self, ev: dict, on_delta, on_status) -> None:
+    def _feed_claude(self, ev: dict, on_delta, on_status, on_tool=None) -> None:
         sid = ev.get("session_id")
         if isinstance(sid, str) and sid:
             self.session_id = sid
@@ -432,8 +598,36 @@ class StreamParser:
                         if self.chunks and not self.chunks[-1].endswith("\n"):
                             txt = "\n\n" + txt
                         self._emit_delta(txt, on_delta)
-                elif block.get("type") == "tool_use" and on_status:
-                    on_status(f"调用工具：{block.get('name') or 'tool'}")
+                elif block.get("type") == "tool_use":
+                    tname = block.get("name") or "tool"
+                    self._record_tool_call(
+                        tname,
+                        call_id=block.get("id"),
+                        summary=_summarize_tool_input(block.get("input")),
+                        on_tool=on_tool,
+                    )
+                    if on_status:
+                        on_status(f"调用工具：{tname}")
+        elif etype == "user":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                tid = block.get("tool_use_id")
+                is_err = bool(block.get("is_error"))
+                if isinstance(tid, str) and tid in self._tool_call_index:
+                    err_summary = ""
+                    if is_err:
+                        raw_content = block.get("content")
+                        if isinstance(raw_content, str):
+                            err_summary = _clean_tool_text(raw_content, MAX_TOOL_SUMMARY_CHARS)
+                    self._record_tool_call(
+                        self.tool_calls[self._tool_call_index[tid]]["name"],
+                        call_id=tid,
+                        status="error" if is_err else "ok",
+                        summary=err_summary,
+                        on_tool=on_tool,
+                    )
         elif etype == "result":
             if ev.get("is_error") or ev.get("subtype") not in (None, "success"):
                 self.error = str(ev.get("result") or ev.get("subtype") or "claude 执行失败")
@@ -446,12 +640,12 @@ class StreamParser:
             if isinstance(ev.get("usage"), dict):
                 self.usage = ev["usage"]
 
-    def _feed_codex(self, ev: dict, on_delta, on_status) -> None:
+    def _feed_codex(self, ev: dict, on_delta, on_status, on_tool=None) -> None:
         tid = ev.get("thread_id") or ev.get("session_id") or ev.get("conversation_id")
         if isinstance(tid, str) and tid:
             self.session_id = tid
         etype = ev.get("type")
-        if etype in ("item.completed", "item.updated"):
+        if etype in ("item.started", "item.completed", "item.updated"):
             item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
             itype = item.get("type")
             if itype in ("agent_message", "message"):
@@ -467,8 +661,30 @@ class StreamParser:
                     if self.chunks and not self.chunks[-1].endswith("\n"):
                         txt = "\n\n" + txt
                     self._emit_delta(txt, on_delta)
-            elif itype in ("command_execution", "mcp_tool_call") and on_status:
-                on_status(f"执行：{itype}")
+            elif itype in ("command_execution", "mcp_tool_call"):
+                tname = item.get("tool") or item.get("name") or itype
+                tc_status = None
+                if etype == "item.completed":
+                    exit_code = item.get("exit_code")
+                    raw_status = str(item.get("status") or "").lower()
+                    tc_status = (
+                        "error" if (exit_code not in (None, 0) or raw_status in ("failed", "error"))
+                        else "ok"
+                    )
+                dur = item.get("duration_ms") if item.get("duration_ms") is not None else item.get("durationMs")
+                summary = _summarize_tool_input(
+                    item.get("command") or item.get("arguments") or item.get("input") or item.get("summary")
+                )
+                self._record_tool_call(
+                    tname,
+                    call_id=item.get("id"),
+                    status=tc_status,
+                    duration_ms=dur,
+                    summary=summary,
+                    on_tool=on_tool,
+                )
+                if on_status and etype != "item.started":
+                    on_status(f"执行：{itype}")
         elif etype == "turn.completed":
             if isinstance(ev.get("usage"), dict):
                 self.usage = ev["usage"]
@@ -482,6 +698,7 @@ class StreamParser:
         assembled = "".join(self.chunks).strip()
         if not assembled and self.final_text:
             assembled = self.final_text.strip()
+        bounded_tools = normalize_tool_calls(self.tool_calls)
         if self.error:
             return TurnResult(
                 status="error",
@@ -489,6 +706,7 @@ class StreamParser:
                 session_id=self.session_id,
                 error=self.error,
                 usage=self.usage,
+                tool_calls=bounded_tools,
             )
         if returncode != 0 or not assembled:
             err_tail = f"CLI 退出码 {returncode}" if returncode else "CLI 未返回可识别的回复"
@@ -498,12 +716,14 @@ class StreamParser:
                 session_id=self.session_id,
                 error=err_tail,
                 usage=self.usage,
+                tool_calls=bounded_tools,
             )
         return TurnResult(
             status="done",
             content=assembled,
             session_id=self.session_id,
             usage=self.usage,
+            tool_calls=bounded_tools,
         )
 
 
@@ -516,6 +736,7 @@ async def run_cli_turn(
     bins: CliBinaries,
     on_delta: Callable[[str], None] | None = None,
     on_status: Callable[[str], None] | None = None,
+    on_tool: Callable[[dict], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     timeout_sec: float = 600.0,
     base_env: dict[str, str] | None = None,
@@ -554,7 +775,12 @@ async def run_cli_turn(
 
     async def read_events():
         async for line in proc.stdout:
-            parser.feed_line(line.decode("utf-8", "replace"), on_delta=on_delta, on_status=on_status)
+            parser.feed_line(
+                line.decode("utf-8", "replace"),
+                on_delta=on_delta,
+                on_status=on_status,
+                on_tool=on_tool,
+            )
 
     # Drain output concurrently with stdin. A CLI can stall before reading the
     # prompt, close stdout early, or leave a child holding the pipes open.
@@ -571,6 +797,7 @@ async def run_cli_turn(
                     session_id=parser.session_id,
                     error="用户已停止生成" if canceled else f"CLI 执行超时（>{int(timeout_sec)}s）",
                     usage=parser.usage,
+                    tool_calls=normalize_tool_calls(parser.tool_calls),
                 )
             done, pending = await asyncio.wait(pending, timeout=0.1, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

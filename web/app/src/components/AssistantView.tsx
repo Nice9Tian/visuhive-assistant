@@ -398,9 +398,26 @@ const AUTO_SCROLL_BOTTOM_THRESHOLD = 72;
 const TOP_LOAD_MORE_THRESHOLD = 24;
 const NO_OVERFLOW_EPSILON = 4;
 const ASSISTANT_MESSAGE_PAGE_SIZE = 20;
+const DETAIL_MODE_STORAGE_KEY = 'visuhive:assistant:detailMode';
+
+function formatToolDuration(durationMs?: number): string | null {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  return `${(durationMs / 1000).toFixed(durationMs >= 10000 ? 0 : 1)}s`;
+}
+
+function readStoredDetailMode(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(DETAIL_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export function AssistantView({
-  detailMode = false,
+  detailMode: detailModeProp,
   account,
   csrfToken,
   statusMessage,
@@ -410,6 +427,19 @@ export function AssistantView({
   onFileUploaded,
   onOpenFileById,
 }: AssistantViewProps) {
+  const [detailModeState, setDetailModeState] = useState<boolean>(readStoredDetailMode);
+  const detailMode = detailModeProp ?? detailModeState;
+  const toggleDetailMode = useCallback(() => {
+    setDetailModeState((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(DETAIL_MODE_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage quota/privacy mode failures
+      }
+      return next;
+    });
+  }, []);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -696,6 +726,7 @@ export function AssistantView({
       const msgId = typeof data.assistantMessageId === 'string' ? data.assistantMessageId : '';
       const route = typeof data.route === 'string' && data.route ? data.route : undefined;
       const routeLabel = typeof data.routeLabel === 'string' && data.routeLabel ? data.routeLabel : undefined;
+      const incomingToolCalls = Array.isArray(data.toolCalls) ? (data.toolCalls as AssistantMessage['toolCalls']) : undefined;
 
       if (!runId && !msgId) return;
       setMessageState((prev) => ({
@@ -709,6 +740,7 @@ export function AssistantView({
               statusDetail: detail,
               ...(route ? { route } : {}),
               ...(routeLabel ? { routeLabel } : {}),
+              ...(incomingToolCalls ? { toolCalls: incomingToolCalls } : {}),
             };
           }
           return m;
@@ -1256,6 +1288,17 @@ export function AssistantView({
           <div className="assistant-topbar__actions">
             <button
               type="button"
+              className={`btn btn--xs ${detailMode ? 'btn--primary' : 'btn--ghost'}`}
+              data-testid="assistant-detail-mode-toggle"
+              aria-pressed={detailMode}
+              disabled={detailModeProp !== undefined}
+              onClick={toggleDetailMode}
+              title="展开或隐藏工具调用轨迹、文件摘要与后台交接明细"
+            >
+              详细模式
+            </button>
+            <button
+              type="button"
               className="btn btn--secondary btn--xs"
               data-testid="assistant-schedules-btn"
               onClick={() => onChangeSubView('schedules')}
@@ -1537,10 +1580,79 @@ export function AssistantView({
                           </div>
                         )}
 
-                        {/* #29: unified detail slot; no toggle in ordinary chat. */}
-                        {detailMode && msg.fileSummaries?.map(({ fileId, summary }) => (
-                          <p key={fileId} className="assistant-muted-note">{fileId}：{summary}</p>
-                        ))}
+                        {/* #29: unified detail panel; hidden when detailMode is off. */}
+                        {detailMode && (
+                          (msg.toolCalls && msg.toolCalls.length > 0)
+                          || (msg.fileSummaries && msg.fileSummaries.length > 0)
+                          || msg.triggerSource === 'handoff'
+                          || Boolean(msg.handoffFromBgId)
+                        ) && (
+                          <details className="assistant-detail-panel" data-testid="assistant-detail-panel">
+                            <summary className="assistant-detail-panel__summary">
+                              <span>技术明细</span>
+                              {msg.toolCalls && msg.toolCalls.length > 0 && (
+                                <span className="assistant-detail-panel__chip">工具 {msg.toolCalls.length}</span>
+                              )}
+                              {msg.fileSummaries && msg.fileSummaries.length > 0 && (
+                                <span className="assistant-detail-panel__chip">摘要 {msg.fileSummaries.length}</span>
+                              )}
+                              {(msg.triggerSource === 'handoff' || msg.handoffFromBgId) && (
+                                <span className="assistant-detail-panel__chip">后台交接</span>
+                              )}
+                            </summary>
+                            <div className="assistant-detail-panel__body">
+                              {(msg.triggerSource === 'handoff' || msg.handoffFromBgId) && (
+                                <div className="assistant-detail-section" data-testid="assistant-detail-handoff">
+                                  <div className="assistant-detail-section__title">后台交接</div>
+                                  <div className="assistant-detail-handoff-row">
+                                    来源：{msg.handoffFromBgId || '后台任务'}
+                                  </div>
+                                </div>
+                              )}
+                              {msg.toolCalls && msg.toolCalls.length > 0 && (
+                                <div className="assistant-detail-section" data-testid="assistant-detail-tools">
+                                  <div className="assistant-detail-section__title">工具调用轨迹</div>
+                                  <ul className="assistant-detail-list">
+                                    {msg.toolCalls.map((tool, idx) => {
+                                      const dur = formatToolDuration(tool.durationMs);
+                                      return (
+                                        <li key={tool.id || `${idx}-${tool.name}`} className="assistant-detail-tool-item">
+                                          <div className="assistant-detail-tool-item__head">
+                                            <span className="assistant-detail-tool-item__name">{tool.name}</span>
+                                            {tool.status && (
+                                              <span
+                                                className={`assistant-detail-status assistant-detail-status--${tool.status}`}
+                                              >
+                                                {tool.status === 'error' ? '失败' : '成功'}
+                                              </span>
+                                            )}
+                                            {dur && <span className="assistant-detail-tool-item__dur">{dur}</span>}
+                                          </div>
+                                          {tool.summary && (
+                                            <div className="assistant-detail-tool-item__summary">{tool.summary}</div>
+                                          )}
+                                        </li>
+                                      );
+                                    })}
+                                  </ul>
+                                </div>
+                              )}
+                              {msg.fileSummaries && msg.fileSummaries.length > 0 && (
+                                <div className="assistant-detail-section" data-testid="assistant-detail-files">
+                                  <div className="assistant-detail-section__title">文件读取摘要</div>
+                                  <ul className="assistant-detail-list">
+                                    {msg.fileSummaries.map(({ fileId, summary }) => (
+                                      <li key={fileId} className="assistant-detail-file-item">
+                                        <span className="assistant-detail-file-item__id">{fileId}</span>
+                                        <span className="assistant-detail-file-item__summary">{summary}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          </details>
+                        )}
 
                         {msg.status === 'error' && msg.error && (
                           <div className="assistant-msg-error" role="alert">
