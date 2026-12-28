@@ -1177,6 +1177,7 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
 
     const png = world.vault.seedFile({
       id: 'file_shotpng001',
+      protected: true,
       title: '聊天截图',
       fileName: 'shot.png',
       mimeType: 'image/png',
@@ -1185,6 +1186,7 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
     });
     const doc = world.vault.seedFile({
       id: 'file_reportdoc1',
+      summary: '人工摘要',
       fileName: 'report.pdf',
       mimeType: 'application/pdf',
       content: Buffer.from('%PDF-fake'),
@@ -1277,8 +1279,15 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
     await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
       method: 'POST',
       headers: runnerHeaders(world.mcpKey),
-      body: JSON.stringify({ runId: sent.json.runId, kind: 'turn', status: 'done', content: '收到图片' }),
+      body: JSON.stringify({ runId: sent.json.runId, kind: 'turn', status: 'done', content: '收到图片',
+        fileSummaries: [{ fileId: doc.id, summary: '非本轮' }, { fileId: png.id, summary: ' 截图摘要 ' }],
+      }),
     });
+
+    const expected = [{ fileId: png.id, summary: '截图摘要' }];
+    const files = () => world.vault.readDecrypted('files.json').files;
+    assert.equal(files().find(f => f.id === png.id).summary, '截图摘要');
+    assert.equal(files().find(f => f.id === png.id).protected, true);
 
     // 6. 文本 + 多附件第二条消息；附件顺序保持
     const second = await postMsg(hdrs, {
@@ -1299,12 +1308,15 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
     assert.deepEqual(userMsgs[0].attachments, sent.json.userMessage.attachments);
     assert.deepEqual(userMsgs[1].attachments, second.json.userMessage.attachments);
     const asst = state.json.session.messages.filter((m) => m.role === 'assistant');
+    assert.deepEqual(asst[0].fileSummaries, expected);
+    assert.deepEqual(world.vault.readDecrypted(assistantSessionKey()).messages[1].fileSummaries, expected);
     assert.equal(asst.every((m) => m.attachments === undefined), true);
 
     const page = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/messages?limit=100', { headers: { cookie } });
     assert.equal(page.status, 200);
     const pageUsers = page.json.messages.filter((m) => m.role === 'user');
     assert.deepEqual(pageUsers.map((m) => m.attachments?.length), [1, 2]);
+    assert.deepEqual(page.json.messages[1].fileSummaries, expected);
     assert.deepEqual(pageUsers[1].attachments, second.json.userMessage.attachments);
 
     // 7. 无附件的普通消息行为不变（不出现 attachments 字段）
@@ -1316,8 +1328,20 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
     await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
       method: 'POST',
       headers: runnerHeaders(world.mcpKey),
-      body: JSON.stringify({ runId: second.json.runId, kind: 'turn', status: 'done', content: 'ok' }),
+      body: JSON.stringify({ runId: second.json.runId, kind: 'turn', status: 'done', content: 'ok',
+        fileSummaries: [doc, png].map(f => ({ fileId: f.id, summary: '新摘要' })),
+      }),
     });
+    assert.equal(files().find(f => f.id === doc.id).summary, '人工摘要');
+    assert.equal(files().find(f => f.id === png.id).summary, '截图摘要');
+    const history = world.vault.readDecrypted(assistantSessionKey());
+    assert.equal(history.messages[3].fileSummaries.length, 2);
+    history.messages[3].secret = true;
+    world.vault.seed(assistantSessionKey(), history);
+    for (const path of ['state', 'messages']) {
+      const res = await apiJson(world.bffOrigin, `/api/ai-desk/assistant/${path}`, { headers: { cookie } });
+      assert.equal((res.json.session ?? res.json).messages[3].fileSummaries, undefined);
+    }
     const plain = await postMsg(hdrs, { content: '纯文本' });
     assert.equal(plain.status, 201);
     assert.equal('attachments' in plain.json.userMessage, false);
@@ -1326,8 +1350,28 @@ test('Assistant 消息附件：纯附件空文本发送、账号归属强校验�
       headers: runnerHeaders(world.mcpKey),
       body: JSON.stringify({ timeoutMs: 0 }),
     });
+    assert.equal(plainPoll.json.job.session.messages[3].fileSummaries, undefined);
+    assert.deepEqual(plainPoll.json.job.session.messages[1].fileSummaries, expected);
+    const revealed = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state?includeSecret=1', { headers: { cookie } });
+    assert.equal(revealed.json.session.messages[3].fileSummaries.length, 2);
     assert.equal(plainPoll.json.job.userMessage.content, '纯文本');
     assert.equal('attachments' in plainPoll.json.job.userMessage, false);
+
+    // An unreadable manifest after claim cannot undo the chat completion.
+    const finish = runId => apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+      method: 'POST', headers: runnerHeaders(world.mcpKey),
+      body: JSON.stringify({ runId, status: 'done', content: 'OK', fileSummaries: expected }),
+    });
+    await finish(plain.json.runId);
+    const last = await postMsg(hdrs, { content: '再看', attachments: [{ fileId: png.id }] });
+    await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/poll', {
+      method: 'POST', headers: runnerHeaders(world.mcpKey), body: JSON.stringify({ timeoutMs: 0 }),
+    });
+    world.vault.seed('files.json', []);
+    assert.equal((await finish(last.json.runId)).status, 200);
+    const saved = world.vault.readDecrypted(assistantSessionKey()).messages;
+    assert.equal(saved.at(-3).fileSummaries, undefined);
+    assert.deepEqual(saved.at(-1).fileSummaries, expected);
   } finally {
     await world.close();
   }

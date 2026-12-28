@@ -35,6 +35,8 @@ from .context import (
     build_compact_prompt,
     build_prompt_plan,
     extract_board_update,
+    extract_file_summaries,
+    SummaryDeltaFilter,
     extract_compact_summary,
     normalize_message_attachments,
     load_system_prompt_append,
@@ -543,8 +545,12 @@ class BeatsDaemon:
         if fallback_notice:
             pending_deltas.append(fallback_notice)
 
+        delta_filter = SummaryDeltaFilter() if staged_attachments else None
+
         def on_delta(chunk: str) -> None:
-            pending_deltas.append(chunk)
+            visible = delta_filter.feed(chunk) if delta_filter else chunk
+            if visible:
+                pending_deltas.append(visible)
 
         def on_status(st_text: str) -> None:
             pending_status.append(st_text)
@@ -630,7 +636,11 @@ class BeatsDaemon:
 
         if cancel.is_set():
             res.status = "canceled"
-        clean_content, board_update, board_summary = extract_board_update(res.content)
+        # Accept either trailer order; board_update normally comes last.
+        content, summaries = extract_file_summaries(res.content or "", staged_attachments)
+        clean_content, board_update, board_summary = extract_board_update(content)
+        if not summaries:
+            clean_content, summaries = extract_file_summaries(clean_content, staged_attachments)
         if fallback_notice and clean_content and not clean_content.startswith("> [安全额度保护"):
             clean_content = fallback_notice + clean_content
 
@@ -655,6 +665,7 @@ class BeatsDaemon:
                 "agentId": job.get("agentId"), "runId": run_id,
                 "status": res.status,
                 "content": clean_content,
+                **({"fileSummaries": summaries} if summaries and res.status == "done" else {}),
                 "error": res.error,
                 "routeUsed": effective_route.id,
                 "routeLabel": effective_route.label,
@@ -681,7 +692,8 @@ class BeatsDaemon:
             for m in all_msgs[cursor:]
             if isinstance(m, dict)
             and m.get("role") in ("user", "assistant")
-            and (str(m.get("content") or "").strip() or normalize_message_attachments(m.get("attachments")))
+            and (str(m.get("content") or "").strip() or m.get("fileSummaries")
+                 or normalize_message_attachments(m.get("attachments")))
         ]
         if not new_turns:
             await self.bff.post(

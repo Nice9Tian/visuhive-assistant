@@ -186,6 +186,11 @@ def format_current_attachments_block(
         f"提示：在线文件页直达链接格式为 `{aidesk_origin.rstrip('/')}/ai-desk/file/<fileId>`；"
         "若用户要求将处理后的成品保存归档，可调用 `visuhive_file_upload` 上传至正式分组。"
     )
+    lines.append(
+        '回答时仅对本轮实际读取过的附件，在正文末尾、board_update 前逐个另起行输出（不要代码围栏）：'
+        '<file_summary file_id="file_xxx">客观内容摘要</file_summary>。使用上述真实 fileId；'
+        '每份 1～3 句（最多 1000 字），包含关键实体或指标，局部读取注明范围，未读不要猜测。'
+    )
     lines.append("</user_attachments>")
     return "\n".join(lines)
 
@@ -202,7 +207,7 @@ def _completed_dialogue(messages: list[dict], exclude_run_id: str | None = None)
         status = m.get("status")
         content = str(m.get("content") or "").strip()
         atts = normalize_message_attachments(m.get("attachments"))
-        if role not in ("user", "assistant") or (not content and not atts):
+        if role not in ("user", "assistant") or (not content and not atts and not m.get("fileSummaries")):
             continue
         if role == "assistant" and status in ("pending", "running", "canceled", "error"):
             continue
@@ -228,6 +233,10 @@ def _format_turn_lines(turns: list[dict], max_chars: int) -> str:
                 for a in atts
             ]
             att_prefix = "[附带文件: " + "; ".join(summary_items) + "]\n"
+        if m.get("role") == "assistant" and not m.get("secret"):
+            for item in (m.get("fileSummaries") or [])[:10]:
+                if isinstance(item, dict) and item.get("summary"):
+                    att_prefix += f"[附件摘要 fileId={item.get('fileId')}: {item['summary'][:1000]}]\n"
         if len(text) > 2500:
             text = text[:2450] + "\n…[已截断]"
         body = f"{att_prefix}{text}".strip()
@@ -379,6 +388,67 @@ def build_prompt_plan(
         prompt="\n\n".join(sections),
         reason=cold_reason,
     )
+
+
+FILE_SUMMARY_RE = re.compile(
+    r'(?im)^ {0,3}<file_summary[ \t]+(?:file_id|id)="([^"\r\n]*)"[ \t]*>'
+    r'((?:(?!^ {0,3}<file_summary\b|</file_summary>)[\s\S])*)</file_summary>[ \t]*\r?$'
+)
+
+
+def extract_file_summaries(text: str, attachments: list[dict]) -> tuple[str, list[dict]]:
+    """Consume only contiguous standalone trailers outside Markdown fences."""
+    if not attachments:
+        return text, []
+    allowed = {a["fileId"] for a in attachments}
+    end = len(text)
+    trailers = []
+    for match in reversed(list(FILE_SUMMARY_RE.finditer(text))):
+        if text[match.end():end].strip():
+            break
+        trailers.append(match)
+        end = match.start()
+    if not trailers:
+        return text, []
+    fence = ""
+    for line in text[:end].splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker and not fence:
+            fence = marker[1]
+        elif fence and line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+            fence = ""
+    if fence:
+        return text, []
+    summaries = {}
+    for match in reversed(trailers):
+        fid, value = match.groups()
+        value = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", value).strip()[:1000].rstrip()
+        if value and fid in allowed and re.fullmatch(r"file_[a-zA-Z0-9_-]{4,80}", fid):
+            summaries.setdefault(fid, value)
+    return text[:end].rstrip(), [{"fileId": k, "summary": v} for k, v in summaries.items()][:10]
+
+
+class SummaryDeltaFilter:
+    """Hold a possible metadata tail until complete replaces the streamed draft."""
+    def __init__(self):
+        self.pending = ""
+        self.hidden = False
+
+    def feed(self, chunk: str) -> str:
+        if self.hidden:
+            return ""
+        text = self.pending + chunk
+        self.pending = ""
+        marker = "<file_summary"
+        match = re.search(marker, text, re.I)
+        if match:
+            self.hidden = True
+            return text[:match.start()]
+        index = text.rfind("<")
+        if index >= 0 and marker.startswith(text[index:].lower()):
+            self.pending = text[index:]
+            return text[:index]
+        return text
 
 
 def extract_board_update(raw_text: str) -> tuple[str, str | None, str | None]:

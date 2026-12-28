@@ -47,6 +47,25 @@ export const MAX_ASSISTANT_ATTACHMENTS = 10;
 export const ASSISTANT_CHAT_UPLOAD_GROUP = 'temp';
 /** 单个云盘文件上限（与 `mcp/blob-crypto.mjs` 的 `MAX_FILE_BYTES` 对齐）。 */
 export const MAX_ASSISTANT_ATTACHMENT_BYTES = 512 * 1024 * 1024;
+export function normalizeAssistantFileSummaries(raw: unknown, allowed?: ReadonlySet<string>): AssistantFileSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AssistantFileSummary[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    const { fileId, summary } = entry;
+    if (typeof fileId !== 'string' || !ASSISTANT_ATTACHMENT_FILE_ID_RE.test(fileId)
+      || seen.has(fileId) || (allowed && !allowed.has(fileId)) || typeof summary !== 'string') continue;
+    const text = summary.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim().slice(0, 1000)
+      .replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+    if (!text) continue;
+    result.push({ fileId, summary: text });
+    seen.add(fileId);
+    if (result.length >= MAX_ASSISTANT_ATTACHMENTS) break;
+  }
+  return result;
+}
+
 const ASSISTANT_ATTACHMENT_FILE_ID_RE = /^file_[a-zA-Z0-9_-]{4,80}$/;
 export const MEMORY_ID_RE = /^mem_[a-z0-9_-]{4,64}$/;
 export const DEFAULT_MEMORY_CATEGORY = 'general';
@@ -813,10 +832,9 @@ export function normalizeAssistantMessage(
   if (typeof m.redactedContent === 'string') msg.redactedContent = m.redactedContent;
   const state = m.desensitizeStatus;
   if (state === 'pending' || state === 'done' || state === 'error') msg.desensitizeStatus = state;
-  if (Array.isArray(m.fileSummaries)) {
-    msg.fileSummaries = m.fileSummaries.filter(isPlainObject).flatMap(f =>
-      typeof f.fileId === 'string' && f.fileId && typeof f.summary === 'string'
-        ? [{ fileId: f.fileId, summary: f.summary.slice(0, 1000) }] : []);
+  if (m.role === 'assistant') {
+    const summaries = normalizeAssistantFileSummaries(m.fileSummaries);
+    if (summaries.length) msg.fileSummaries = summaries;
   }
   if (Array.isArray(m.toolCalls)) {
     msg.toolCalls = [];

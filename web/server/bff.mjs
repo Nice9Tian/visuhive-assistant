@@ -5103,6 +5103,7 @@ export function createAiDeskServer(options = {}) {
     withVaultAuth,
     withMcpVaultAuth,
     readFilesManifestSafe,
+    updateFilesManifestWithRetry,
     requireSessionToken,
     requireSessionAndCsrf,
     readJsonBodyWithLimit,

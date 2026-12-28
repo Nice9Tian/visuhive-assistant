@@ -53,6 +53,7 @@ import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { SchedulesView } from './SchedulesView.tsx';
 
 interface AssistantViewProps {
+  detailMode?: boolean;
   account: AccountInfo | null;
   csrfToken: string;
   statusMessage: string | null;
@@ -399,6 +400,7 @@ const NO_OVERFLOW_EPSILON = 4;
 const ASSISTANT_MESSAGE_PAGE_SIZE = 20;
 
 export function AssistantView({
+  detailMode = false,
   account,
   csrfToken,
   statusMessage,
@@ -1534,6 +1536,11 @@ export function AssistantView({
                             ))}
                           </div>
                         )}
+
+                        {/* #29: unified detail slot; no toggle in ordinary chat. */}
+                        {detailMode && msg.fileSummaries?.map(({ fileId, summary }) => (
+                          <p key={fileId} className="assistant-muted-note">{fileId}：{summary}</p>
+                        ))}
 
                         {msg.status === 'error' && msg.error && (
                           <div className="assistant-msg-error" role="alert">

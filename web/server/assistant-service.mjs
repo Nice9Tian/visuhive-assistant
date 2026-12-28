@@ -35,6 +35,7 @@ import {
   isValidIanaTimeZone,
   isValidScheduleId,
   normalizeAssistantAttachment,
+  normalizeAssistantFileSummaries,
   normalizeAssistantScheduleDoc,
   parseCronExpression,
 } from '../../assistant/src/protocol/index.ts';
@@ -157,6 +158,7 @@ export function createAssistantService({
   withVaultAuth,
   withMcpVaultAuth,
   readFilesManifestSafe,
+  updateFilesManifestWithRetry,
   requireSessionToken,
   requireSessionAndCsrf,
   readJsonBodyWithLimit,
@@ -284,6 +286,10 @@ export function createAssistantService({
 
   function broadcastSse(bucket, eventName, payload) {
     if (bucket.sseClients.size === 0) return;
+    if (eventName === 'complete' && payload.message?.secret) {
+      payload = { ...payload, message: { ...payload.message } };
+      delete payload.message.fileSummaries;
+    }
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const client of [...bucket.sseClients]) {
       try {
@@ -747,8 +753,20 @@ export function createAssistantService({
     }
   }
 
-  function overlayLiveRunsOnSession(session, bucket) {
+  // Never mutate the stored history when projecting for Runner or ordinary clients.
+  function projectSession(session, includeSecret = false) {
     const cloned = structuredClone(session);
+    if (!includeSecret) {
+      const hidden = new Set(cloned.messages.filter(m => m.secret).map(m => m.runId));
+      for (const msg of cloned.messages) {
+        if (hidden.has(msg.runId)) delete msg.fileSummaries;
+      }
+    }
+    return cloned;
+  }
+
+  function overlayLiveRunsOnSession(session, bucket, includeSecret) {
+    const cloned = projectSession(session, includeSecret);
     for (const msg of cloned.messages) {
       if (msg.role !== 'assistant') continue;
       const live = bucket.liveRuns.get(msg.runId);
@@ -881,7 +899,7 @@ export function createAssistantService({
           ...(claimedTurn.scheduleId ? { scheduleId: claimedTurn.scheduleId } : {}),
           ...(claimedTurn.scheduleTitle ? { scheduleTitle: claimedTurn.scheduleTitle } : {}),
           userMessage: claimedTurn.userMessage,
-          session: sessionOutcome.session,
+          session: projectSession(sessionOutcome.session),
           ...sessionOutcome.fields,
         };
         return { job, schedules: sessionOutcome.schedules };
@@ -922,7 +940,7 @@ export function createAssistantService({
           statusDetail: '正在压缩上下文…',
           detail: '正在压缩上下文…',
         });
-        return { job: { kind: 'compact', runId: compactRunId, session, ...fields }, schedules };
+        return { job: { kind: 'compact', runId: compactRunId, session: projectSession(session), ...fields }, schedules };
       }
 
       return null;
@@ -1243,8 +1261,17 @@ export function createAssistantService({
             if (body.usage !== undefined) {
               msg.usage = isPlainObject(body.usage) ? body.usage : null;
             }
+            const user = session.messages.find(m => m.role === 'user' && m.runId === runId);
+            const secret = user?.secret || msg.secret;
+            if (status === 'done' && user?.attachments?.length) {
+              const allowed = new Set(user.attachments.map(a => a.fileId));
+              const summaries = normalizeAssistantFileSummaries(body.fileSummaries, allowed);
+              if (summaries.length) msg.fileSummaries = summaries;
+            }
             msg.completedAt = nowIso;
             updatedMessage = { ...msg };
+            // Shared SSE and cloud metadata must never expose a secret turn.
+            if (secret) delete updatedMessage.fileSummaries;
           }
         }
 
@@ -1272,6 +1299,27 @@ export function createAssistantService({
 
         return { updatedMessage };
       });
+
+      const summaries = sessionRes.updatedMessage?.fileSummaries;
+      if (status === 'done' && summaries?.length) {
+        const byId = new Map(summaries.map(s => [s.fileId, s.summary]));
+        try {
+          await updateFilesManifestWithRetry(auth, (files, manifest) => {
+            // Re-check on every CAS attempt; preserve unrelated raw metadata.
+            const valid = new Set(files.map(f => f.id));
+            let changed = false;
+            const nextFiles = manifest.files.map(f => {
+              const summary = valid.has(f?.id) && byId.get(f.id);
+              if (!summary || (f.summary != null && String(f.summary).trim())) return f;
+              changed = true;
+              return { ...f, summary, updatedAt: nowIso };
+            });
+            return { nextFiles, skipWrite: !changed };
+          });
+        } catch {
+          // Best effort only: the chat CAS already succeeded.
+        }
+      }
 
       const linkedScheduleId =
         sessionRes.updatedMessage?.scheduleId
@@ -1494,7 +1542,7 @@ export function createAssistantService({
             id: sessionOutcome.userMessage.id,
             content: sessionOutcome.userMessage.content,
           },
-          session: sessionOutcome.session,
+          session: projectSession(sessionOutcome.session),
           ...sessionOutcome.fields,
         };
 
@@ -1667,7 +1715,7 @@ export function createAssistantService({
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
-      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
       const pagedSession = {
         ...overlaidSession,
@@ -1705,7 +1753,7 @@ export function createAssistantService({
       const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
       const sessionSnap = await readSessionSafe(auth);
-      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
       const page = sliceSessionMessagesPage(overlaidSession.messages, { before, limit });
       return {
         ok: true,
@@ -1732,7 +1780,7 @@ export function createAssistantService({
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
-      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket);
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
       const pagedSession = {
         ...overlaidSession,
