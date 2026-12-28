@@ -2768,3 +2768,102 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     await world.close();
   }
 });
+
+for (const status of ['running', 'done']) {
+  test(`P4 保密轮 SSE ${status} 先到，迟到的 POST 201 不得回退回复`, async () => {
+    const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+    world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+    const { context, page, pageErrors } = await createMobileContext(world);
+    const runner = async (op, body) => {
+      const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/runner/${op}`, {
+        method: 'POST', headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    try {
+      page.setDefaultTimeout(5000);
+      await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+      const subscribed = page.waitForResponse(r => r.url().includes('/assistant/stream?includeSecret=1'));
+      await page.getByTestId('secret-mode').click();
+      await subscribed;
+      // Keep the real request and SSE connection. Delay only the delivery of the 201 to React.
+      await page.evaluate(() => {
+        const send = window.fetch.bind(window);
+        const gate = new Promise(resolve => { window.releasePost = resolve; });
+        window.fetch = async (...args) => {
+          const res = await send(...args);
+          if (res.status === 201 && res.url.includes('/assistant/messages')) await gate;
+          return res;
+        };
+      });
+      await page.locator('#assistant-message-input').fill('private question');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await page.getByText('private question', { exact: true }).waitFor();
+      const { job } = await runner('poll', { timeoutMs: 0 });
+      assert.equal(job.secret, true);
+      const runId = job.runId;
+      await runner('event', { runId, type: 'delta', text: 'private delta' });
+      const reply = page.locator(`[data-msg-id="${job.assistantMessageId}"]`);
+      await reply.getByText('private delta', { exact: true }).waitFor();
+      const complete = () => runner('complete', { runId, status: 'done', content: 'private reply' });
+      if (status === 'done') {
+        await complete();
+        await reply.getByText('private reply', { exact: true }).waitFor();
+      }
+      await page.evaluate(() => window.releasePost());
+      await page.getByRole('button', { name: '发送', exact: true }).waitFor();
+      assert.equal(await reply.getAttribute('data-msg-status'), status);
+      assert.match(await reply.innerText(), status === 'done' ? /private reply/ : /private delta/);
+      if (status === 'running') await complete();
+      await reply.getByText('private reply', { exact: true }).waitFor();
+      const relocked = Promise.all(['state', 'stream'].map(path => page.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname.endsWith(`/assistant/${path}`) && !url.searchParams.has('includeSecret');
+      })));
+      await page.getByTestId('secret-mode').click();
+      await relocked;
+      await page.locator('button.assistant-private-card').first().waitFor();
+      assert.doesNotMatch(await page.locator('.assistant-messages').innerText(), /private/);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await context.close();
+      await world.close();
+    }
+  });
+}
+
+test('P4 清空后回到已缓存的文件页可管理原保密附件', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, pageErrors } = await createMobileContext(world);
+  const { vault } = world;
+  const file = vault.seedFile({ fileName: 'private.txt', content: 'private', group: 'temp', access: 'secret' });
+  const manifest = vault.readDecrypted('files.json');
+  manifest.files.find(f => f.id === file.id).assistantLocks = ['cloud-main:m1'];
+  vault.seed('files.json', manifest);
+  vault.seed('assistant_session_cloud-main.json', { messages: [{
+    id: 'm1', role: 'user', runId: 'r1', content: 'private', secret: true,
+    attachments: [{ fileId: file.id, fileName: file.fileName, group: 'temp', size: file.size }],
+  }] });
+  try {
+    page.setDefaultTimeout(5000);
+    await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
+    const list = page.waitForResponse(r => r.url().endsWith('/api/ai-desk/files'));
+    await page.getByRole('tab', { name: /文件/ }).click();
+    assert.equal((await (await list).json()).files.some(f => f.id === file.id), false);
+    await page.getByTestId('files-view-mode-flat').click();
+    await page.locator('nav.bottom-nav button', { hasText: 'Assistant' }).click();
+    await page.locator('button.assistant-private-card').waitFor();
+    await page.getByRole('button', { name: '清空', exact: true }).click();
+    await page.getByRole('button', { name: '确认清空' }).click();
+    await page.getByText('已清空对话（态势板已保留）').waitFor();
+    await page.locator('nav.bottom-nav button', { hasText: '列表' }).click();
+    const card = page.locator('.file-card', { hasText: file.fileName });
+    assert.match(await card.innerText(), /保密/);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});

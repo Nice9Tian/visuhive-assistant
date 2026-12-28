@@ -389,7 +389,9 @@ export function createAssistantService({
     if (snap.exists && !isPlainObject(snap.payload)) throw new VaultUnreadableError('Assistant 会话文档格式异常。', 'corrupt');
     const session = snap.exists ? normalizeAssistantSessionDoc({ ...snap.payload, agentId }, nowIso)
       : createEmptyAssistantSession(nowIso, agentId);
-    return { exists: snap.exists, version: snap.version, session };
+    // Internal cleanup metadata stays outside the normalized session (HTTP, SSE, runner).
+    const cleanup = await drainRetiredAttachments(auth, snap.payload, snap.version);
+    return { exists: snap.exists, session, ...cleanup };
   }
 
   async function updateSessionWithRetry(auth, mutator, maxAttempts = 4) {
@@ -403,10 +405,17 @@ export function createAssistantService({
       trimSessionMessages(working);
       working.version = 1;
       working.updatedAt = new Date(now()).toISOString();
-      const sealed = vault.sealPayload(working, cryptCtx(auth, assistantSessionKey(auth.agentId)));
+      // Both explicit clear and the history cap remove messages. Commit only their
+      // attachment references with the winning session CAS, never the removed text.
+      const kept = new Set(working.messages.map(m => m.id));
+      const retired = tempAttachmentRefs(snap.session.messages.filter(m => m.secret && !kept.has(m.id)));
+      const pending = [...(snap.pendingAttachmentReleases ?? []), ...retired];
+      const payload = pending.length ? { ...working, pendingAttachmentReleases: pending } : working;
       try {
-        const putRes = await vault.put(auth.accessToken, assistantSessionKey(auth.agentId), snap.version, sealed);
-        return { version: putRes.version, session: working, ...(outcome || {}) };
+        const store = makeBffHistoryStore(auth);
+        const putRes = await store.write(assistantSessionKey(auth.agentId), snap.version, payload);
+        const { version } = await drainRetiredAttachments(auth, payload, putRes.version);
+        return { version, session: working, ...(outcome || {}) };
       } catch (err) {
         if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
           continue;
@@ -1989,16 +1998,44 @@ export function createAssistantService({
     delete msg.desensitizeClaim;
   }
 
-  // Lock before committing the session, unlock afterwards. A failed cross-document CAS
-  // can leave a conservative lock, never an exposed file. Track references across agents.
-  async function lockTempAttachments(auth, messages, add) {
+  function tempAttachmentRefs(messages) {
+    return messages.flatMap(m => (m.attachments ?? [])
+      .filter(file => file.group === 'temp')
+      .map(file => ({ fileId: file.fileId, messageId: m.id })));
+  }
+
+  // files.json and the session are separate CAS documents. A failed file write or
+  // restart after committing the clear must not permanently orphan the locks.
+  async function drainRetiredAttachments(auth, payload, version) {
+    if (!Array.isArray(payload?.pendingAttachmentReleases)) return { version };
+    if (!Array.isArray(payload.messages)) throw new VaultUnreadableError('Assistant 会话消息格式异常。', 'corrupt');
+    const { pendingAttachmentReleases, ...clean } = payload;
+    const active = new Set(clean.messages.map(m => m?.id));
+    const pending = pendingAttachmentReleases.filter(ref => typeof ref?.fileId === 'string'
+      && typeof ref.messageId === 'string' && !active.has(ref.messageId));
+    try {
+      await updateTempAttachmentLocks(auth, pending, 'retire');
+    } catch {
+      // Fail closed. Carry outstanding work through concurrent writes and retry on read.
+      return { version, pendingAttachmentReleases: pending };
+    }
+    try {
+      const ack = await makeBffHistoryStore(auth).write(assistantSessionKey(auth.agentId), version, clean);
+      return { version: ack.version };
+    } catch {
+      // Never replay the committed chat mutation or overwrite a newer session.
+      // Retiring the same exact (agent, message, file) reference again is harmless.
+      return { version };
+    }
+  }
+
+  // Lock before committing a secret message, release only after committing its removal.
+  async function updateTempAttachmentLocks(auth, entries, action) {
+    const add = action === 'lock';
     const refs = new Map();
-    for (const m of messages) {
-      for (const file of m.attachments || []) {
-        if (file.group !== 'temp') continue;
-        if (!refs.has(file.fileId)) refs.set(file.fileId, new Set());
-        refs.get(file.fileId).add(`${auth.agentId}:${m.id}`);
-      }
+    for (const { fileId, messageId } of entries) {
+      if (!refs.has(fileId)) refs.set(fileId, new Set());
+      refs.get(fileId).add(`${auth.agentId}:${messageId}`);
     }
     if (!refs.size) return;
     await updateFilesManifestWithRetry(auth, (files, manifest) => {
@@ -2015,6 +2052,12 @@ export function createAssistantService({
         if (locks.size === count && (!add || file.access === 'secret')) return file;
         const f = { ...file };
         changed = true;
+        // Deleting a message is NOT consent to declassify its upload, even
+        // if another agent later releases the last remaining reference.
+        if (action === 'retire') {
+          f.access = 'secret';
+          delete f.assistantRestoreNormal;
+        }
         if (locks.size) {
           if (!count) f.assistantRestoreNormal = !f.access || f.access === 'normal';
           f.assistantLocks = [...locks];
@@ -2089,7 +2132,7 @@ export function createAssistantService({
           const changed = targets.filter(m => body.secret
             ? !m.secret || body.regenerate === true || m.desensitizeStatus === 'error' : m.secret);
           if (!changed.length) return { skipWrite: true, targets };
-          if (body.secret) await lockTempAttachments(auth, changed, true);
+          if (body.secret) await updateTempAttachmentLocks(auth, tempAttachmentRefs(changed), 'lock');
           for (const msg of changed) {
             if (body.secret) markSecret(msg);
             else {
@@ -2108,7 +2151,7 @@ export function createAssistantService({
           }
           secretChanged(bucket, result.session, result.targets);
         }
-        if (!body.secret) await lockTempAttachments(auth, result.targets, false);
+        if (!body.secret) await updateTempAttachmentLocks(auth, tempAttachmentRefs(result.targets), 'unlock');
         return { ok: true, messages: projectAssistantMessages(result.targets, reveal) };
       });
     });
@@ -2237,7 +2280,7 @@ export function createAssistantService({
           markSecret(userMessage);
           markSecret(assistantMessage);
           session.cliSessions = {};
-          await lockTempAttachments(auth, [userMessage], true);
+          await updateTempAttachmentLocks(auth, tempAttachmentRefs([userMessage]), 'lock');
         }
         session.selectedRoute = route;
         session.messages.push(userMessage, assistantMessage);
@@ -2423,7 +2466,7 @@ export function createAssistantService({
       const bucket = getBucket(auth);
       await finalizeTimedOutCancellations(auth, bucket);
 
-      if (clearMessages) {
+      if (clearMessages) return withClaimLock(bucket, async () => {
         const updated = await updateSessionWithRetry(auth, (session) => {
           const active = session.messages.find(
             (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'running'),
@@ -2455,7 +2498,7 @@ export function createAssistantService({
           cleared: true,
           session: updated.session,
         };
-      }
+      });
 
       const runId = `compact_${randomBytes(8).toString('hex')}`;
       bucket.pendingCompactRunId = runId;

@@ -278,7 +278,8 @@ function mergeSingleMessage(
   cur: AssistantMessage | undefined,
   msg: AssistantMessage,
 ): AssistantMessage {
-  if (!cur || msg.secret || cur.secret) return msg;
+  // Never merge across a change in privacy; stale detail fields must disappear.
+  if (!cur || Boolean(cur.secret) !== Boolean(msg.secret)) return msg;
   // 防止 POST /messages 的 HTTP 201 响应晚于 SSE delta/complete 到达时把已流式接收的内容与状态回退成 pending/空串
   if (cur.role === 'assistant' && msg.role === 'assistant') {
     const curRank = statusRank(cur.status);
@@ -286,13 +287,16 @@ function mergeSingleMessage(
     if (incRank < curRank) {
       return cur;
     }
+    // Within the same view, status ordering also applies to private turns. For
+    // current/newer snapshots replace rather than copying private-only fields.
+    if (msg.secret) return msg;
     const mergedContent =
       msg.content.length > 0 || incRank > curRank
         ? msg.content
         : cur.content;
     return { ...cur, ...msg, content: mergedContent };
   }
-  return { ...cur, ...msg };
+  return msg.secret ? msg : { ...cur, ...msg };
 }
 
 function upsertMessages(prev: AssistantMessage[], incoming: AssistantMessage[]): AssistantMessage[] {
@@ -692,6 +696,17 @@ export function AssistantView({
     void loadState({ silent: loaded.current > 0 });
   }, [loadState]);
 
+  const resetConversation = useCallback(() => {
+    sessionEpochRef.current += 1;
+    prependAnchorRef.current = null;
+    setMessageState(EMPTY_MESSAGE_LIST_STATE);
+    setLoadMoreError(null);
+    setAtTimelineTop(false);
+    setCompactSummary('');
+    setCompactCursor(0);
+    onFilesChanged();
+  }, [onFilesChanged]);
+
   // 建立同域 SSE 实时推送订阅
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
@@ -910,14 +925,8 @@ export function AssistantView({
     const onSessionCleared = (evt: MessageEvent) => {
       const data = parseJson(evt.data);
       if (!data) return;
-      sessionEpochRef.current += 1;
-      prependAnchorRef.current = null;
-      setMessageState(EMPTY_MESSAGE_LIST_STATE);
-      setLoadMoreError(null);
-      setAtTimelineTop(false);
-      setCompactSummary('');
-      setCompactCursor(0);
-      if (data && data.session && typeof data.session === 'object') {
+      resetConversation();
+      if (data.session && typeof data.session === 'object') {
         const s = data.session as AssistantSessionDoc;
         if (s.selectedRoute) setSelectedRoute(s.selectedRoute);
       }
@@ -944,7 +953,7 @@ export function AssistantView({
     return () => {
       es.close();
     };
-  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged]);
+  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged, resetConversation]);
 
   // 手机锁屏切回页面时静默刷新一次完整状态，保证不丢半截流式内容
   useEffect(() => {
@@ -1254,13 +1263,7 @@ export function AssistantView({
     setActionError(null);
     try {
       await compactAssistantSession({ clearMessages: true, csrfToken });
-      sessionEpochRef.current += 1;
-      prependAnchorRef.current = null;
-      setMessageState(EMPTY_MESSAGE_LIST_STATE);
-      setLoadMoreError(null);
-      setAtTimelineTop(false);
-      setCompactSummary('');
-      setCompactCursor(0);
+      resetConversation();
       setClearDialogOpen(false);
       onFlashStatus('已清空对话（态势板已保留）');
     } catch (err) {
@@ -1269,7 +1272,7 @@ export function AssistantView({
     } finally {
       setClearing(false);
     }
-  }, [clearing, csrfToken, onFlashStatus]);
+  }, [clearing, csrfToken, onFlashStatus, resetConversation]);
 
   const boardUnavailable = loading || Boolean(loadError);
   const handleOpenBoard = useCallback(() => {
@@ -2040,7 +2043,7 @@ export function AssistantView({
               清空当前对话记录？
             </h2>
             <p className="modal-card__desc">
-              将清空当前对话消息、上下文摘要并重置各 CLI 会话，全局态势板（Board）会完整保留。
+              将清空当前对话消息、上下文摘要并重置各 CLI 会话，全局态势板（Board）会完整保留。临时附件保留保密设置，最后一条关联保密消息清除后可在文件页管理。
             </p>
             <div className="modal-card__actions">
               <button

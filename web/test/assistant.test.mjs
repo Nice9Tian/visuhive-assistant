@@ -10,6 +10,7 @@ import {
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
+  MAX_ASSISTANT_MESSAGES,
 } from '../../assistant/src/protocol/index.ts';
 import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
 import { startAiDeskWorld } from './helpers.mjs';
@@ -1733,4 +1734,86 @@ test('P4 旧轮上锁：孤儿认领、解锁与迟到回写、清空热缓存�
   assert.equal(state.compactSummary, '');
   assert.equal(state.messages[1].content, 'private-reply');
   assert.equal(state.messages[1].desensitizeStatus, undefined);
+});
+
+test('P4 清空仅移除本助手的临时附件引用；共享文件保持保密，文件页可管理', async t => {
+  const { vault, api, world } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  const manifest = () => vault.readDecrypted('files.json').files[0];
+  const files = async () => (await apiJson(world.bffOrigin, '/api/ai-desk/files', {
+    headers: { cookie: `vh_session=${world.sessionToken}` },
+  })).json.files;
+  const send = async agentId => {
+    const { runId, userMessage } = await api('messages', {
+      agentId, secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+    }, 201);
+    await api('compact', { agentId, clearMessages: true }, 409);
+    await api('cancel', { agentId, runId });
+    return userMessage.id;
+  };
+  const mainId = await send('cloud-main');
+  const otherId = await send('win-pc');
+  assert.deepEqual(manifest().assistantLocks, [`cloud-main:${mainId}`, `win-pc:${otherId}`]);
+  // A losing session CAS must not release even one reference.
+  vault.beforePut = key => {
+    if (key === assistantSessionKey()) vault.seed(key, vault.readDecrypted(key));
+  };
+  await api('compact', { clearMessages: true }, 409);
+  assert.equal(manifest().assistantLocks.length, 2);
+  vault.beforePut = null;
+  const cleared = await api('compact', { clearMessages: true });
+  assert.deepEqual(cleared.session.messages, []);
+  assert.doesNotMatch(JSON.stringify(cleared), /private|secret input|assistantLocks/);
+  assert.deepEqual(manifest().assistantLocks, [`win-pc:${otherId}`]);
+  assert.equal(manifest().assistantRestoreNormal, undefined);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual(await files(), []);
+  await api('compact', { agentId: 'win-pc', clearMessages: true });
+  assert.equal(manifest().assistantLocks, undefined);
+  assert.equal(manifest().assistantRestoreNormal, undefined);
+  assert.equal(manifest().access, 'secret');
+  assert.deepEqual((await files()).map(f => f.id), [file.id]);
+});
+
+test('P4 清空后文件清单 CAS 冲突可恢复；重试不会降级原有保密文件', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private', access: 'secret' });
+  const { runId, userMessage } = await api('messages', {
+    secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+  }, 201);
+  await api('cancel', { runId });
+  vault.beforePut = key => {
+    if (key === 'files.json') vault.seed(key, vault.readDecrypted(key));
+  };
+  const cleared = await api('compact', { clearMessages: true });
+  assert.equal(JSON.stringify(cleared).includes(userMessage.id), false);
+  assert.equal(vault.readDecrypted('files.json').files[0].assistantLocks.length, 1);
+  vault.beforePut = null;
+  const state = await api('state');
+  assert.deepEqual(state.session.messages, []);
+  assert.equal(JSON.stringify(state).includes(userMessage.id), false);
+  assert.equal(vault.readDecrypted(assistantSessionKey()).pendingAttachmentReleases, undefined);
+  const restored = vault.readDecrypted('files.json').files[0];
+  assert.equal(restored.assistantLocks, undefined);
+  assert.equal(restored.assistantRestoreNormal, undefined);
+  assert.equal(restored.access, 'secret');
+});
+
+test('P4 达到消息上限自动淘汰保密轮也不会遗留文件锁', async t => {
+  const { vault, api } = await agentFixture(t);
+  const file = vault.seedFile({ group: 'temp', fileName: 'private.txt', content: 'private' });
+  const { runId } = await api('messages', {
+    secret: true, content: 'secret input', attachments: [{ fileId: file.id }],
+  }, 201);
+  await api('cancel', { runId });
+  const session = vault.readDecrypted(assistantSessionKey());
+  for (let i = session.messages.length; i < MAX_ASSISTANT_MESSAGES; i++) {
+    session.messages.push({ id: `m${i}`, role: 'user', runId: `r${i}`, content: 'public' });
+  }
+  vault.seed(assistantSessionKey(), session);
+  await api('messages', { content: 'next' }, 201);
+  assert.equal(vault.readDecrypted(assistantSessionKey()).messages[0].id, 'm2');
+  const restored = vault.readDecrypted('files.json').files[0];
+  assert.equal(restored.assistantLocks, undefined);
+  assert.equal(restored.access, 'secret');
 });
