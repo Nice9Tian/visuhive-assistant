@@ -353,6 +353,8 @@ class ContextAndCacheTests(unittest.TestCase):
             "<board_update",
             "历史私密提问",
             "私密文件摘要内容",
+            "visuhive_assistant_history",
+            "完整私密原文",
         ):
             self.assertIn(token, sec_plan.prompt)
         # Ensure normal changes are not duplicated outside Layer 1 on secret turns
@@ -371,7 +373,7 @@ class ContextAndCacheTests(unittest.TestCase):
             force_new_session=True,
             now_epoch=1798218060.0,
         )
-        for forbidden in ("绝不出现", "私密态势板", "私密文件摘要内容", "<secret_board_update", "secretboard_external_changes"):
+        for forbidden in ("绝不出现", "私密态势板", "私密文件摘要内容", "<secret_board_update", "secretboard_external_changes", "完整私密原文"):
             self.assertNotIn(forbidden, norm_plan.prompt)
 
 

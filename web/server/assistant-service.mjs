@@ -1,7 +1,7 @@
 // AI Desk Assistant 服务端模块（零外部运行时依赖，严格按 accountId 多租户隔离）。
 // 负责 Vault 零明文加解密持久化（会话与 ShareBoard）、
 // Runner 长轮询/流式增量/取消/完结桥接，以及浏览器同域 SSE 实时推送。
-import { readAssistantHistory } from '../../mcp/assistant-history.mjs';
+import { queryAssistantHistory, readAssistantHistory } from '../../mcp/assistant-history.mjs';
 import {
   newId, trimHistory, foreground, unfinished, workers, compact, planCompact, promote, finishCompact,
   userInput, interactContext, compactContext, backgroundView, settle, demote, completedOutput,
@@ -1644,6 +1644,54 @@ export function createAssistantService({
     });
 
     sendJson(res, 200, result);
+  }
+
+  async function handleRunnerHistory(req, res) {
+    const body = await readJsonBodyWithLimit(req, 16384);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+    const result = await withMcpVaultAuth(req, async (baseAuth) => {
+      const auth = scopedAuth(baseAuth, req, body);
+      if (auth.keyTier !== 'internal') {
+        throw new HttpError(403, 'forbidden-tier', '私密历史回查须由内部 Runner 发起。');
+      }
+      const bucket = getBucket(auth);
+      return withClaimLock(bucket, async () => {
+        const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+        const runGrant = typeof body.runGrant === 'string' ? body.runGrant : '';
+        const live = runId ? bucket.liveRuns.get(runId) : null;
+        if (!runId || !runGrant || !live || live.kind !== 'turn' || live.bgId
+          || live.secret !== true || !live.grant || live.grant !== runGrant || live.cancelRequested) {
+          throw new HttpError(403, 'forbidden-run-grant', '无权解密历史或本轮已结束。');
+        }
+        let targetAgentId = auth.agentId;
+        if (body.targetAgentId !== undefined && body.targetAgentId !== null && body.targetAgentId !== '') {
+          try {
+            targetAgentId = normalizeAssistantAgentId(body.targetAgentId);
+          } catch (err) {
+            throw new HttpError(400, 'bad-agent-id', err.message);
+          }
+        }
+        if (targetAgentId !== auth.agentId) {
+          throw new HttpError(403, 'forbidden-cross-agent', '私密历史回查仅限当前助手自身。');
+        }
+        const { session } = await readSessionSafe(auth);
+        try {
+          return queryAssistantHistory(session, {
+            agentId: auth.agentId,
+            query: body.query,
+            before: body.before,
+            after: body.after,
+            limit: body.limit,
+          }, { includeSecret: true });
+        } catch (err) {
+          if (err instanceof TypeError) throw new HttpError(400, 'bad-query', '历史查询参数有误。');
+          throw err;
+        }
+      });
+    });
+    sendJson(res, 200, { ok: true, ...result });
   }
 
   async function handleRunnerScheduleTrigger(req, res) {
@@ -3340,6 +3388,14 @@ export function createAssistantService({
         return true;
       }
       await handleRunnerComplete(req, res);
+      return true;
+    }
+    if (pathname === '/api/ai-desk/assistant/runner/history') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' }, { allow: 'POST' });
+        return true;
+      }
+      await handleRunnerHistory(req, res);
       return true;
     }
     if (pathname === '/api/ai-desk/assistant/runner/schedule/trigger') {
