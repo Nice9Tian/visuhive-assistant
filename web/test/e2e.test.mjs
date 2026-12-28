@@ -2741,12 +2741,12 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     await page.getByTestId('assistant-load-more-btn').click();
     await page.locator('[data-msg-id="m0"]').waitFor();
     const turn = page.locator('[data-msg-id="m40"]');
-    await turn.getByText('设为保密', { exact: true }).click();
+    await turn.getByText('设为私密', { exact: true }).click();
     await page.locator('button[data-msg-id="m40"]').waitFor();
     assert.doesNotMatch(await turn.innerText(), /secret-value/);
     assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 1);
     await turn.click();
-    await turn.getByText('取消保密', { exact: true }).waitFor();
+    await turn.getByText('解除私密', { exact: true }).waitFor();
     // The mode toggles before the private state fetch replaces its placeholder.
     await turn.getByText(/secret-value/).waitFor();
     assert.match(await turn.innerText(), /secret-value/);
@@ -2759,8 +2759,8 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'false');
     await page.evaluate(() => { delete document.visibilityState; });
     await page.getByTestId('secret-mode').click();
-    await turn.getByText('取消保密', { exact: true }).click();
-    await turn.getByText('设为保密', { exact: true }).waitFor();
+    await turn.getByText('解除私密', { exact: true }).click();
+    await turn.getByText('设为私密', { exact: true }).waitFor();
     await page.getByTestId('secret-mode').click();
     assert.match(await turn.innerText(), /secret-value/);
     assert.equal(await page.evaluate(() => window.__privateXss), undefined);
@@ -2810,7 +2810,7 @@ for (const status of ['running', 'done']) {
       await runner('event', { runId, type: 'delta', text: 'private delta' });
       const reply = page.locator(`[data-msg-id="${job.assistantMessageId}"]`);
       await reply.getByText('private delta', { exact: true }).waitFor();
-      const complete = () => runner('complete', { runId, status: 'done', content: 'private reply' });
+      const complete = () => runner('complete', { runId, runGrant: job.runGrant, status: 'done', content: 'private reply' });
       if (status === 'done') {
         await complete();
         await reply.getByText('private reply', { exact: true }).waitFor();
@@ -2981,20 +2981,102 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     assert.equal(await page.evaluate(() => window.__p6Xss || 0), 0);
     assert.equal(await page.locator('[data-testid="assistant-detail-steers"] img').count(), 0);
 
-    // 6. 将后台直出成品消息设为保密 -> 必须立即清空抽屉 recentBackgrounds 明文摘要与接班锚点
+    // 6. 将后台直出成品消息设为私密 -> 必须立即清空抽屉 recentBackgrounds 明文摘要与接班锚点
     const finalBgMsg = page.locator('.assistant-msg--assistant').last();
     const finalBgMsgId = await finalBgMsg.getAttribute('data-msg-id');
     assert.ok(finalBgMsgId);
-    await finalBgMsg.getByRole('button', { name: '设为保密', exact: true }).click();
+    await finalBgMsg.getByRole('button', { name: '设为私密', exact: true }).click();
     await page.locator(`button.assistant-private-card[data-msg-id="${finalBgMsgId}"]`).waitFor({ state: 'visible' });
     await bgBtn.click();
     const drawerAfterSecret = page.getByTestId('assistant-bg-drawer');
     await drawerAfterSecret.waitFor({ state: 'visible' });
-    assert.equal(await drawerAfterSecret.getByTestId('bg-recent-card').count(), 0, '设为保密后不得保留 recentBackgrounds 明文摘要');
+    assert.equal(await drawerAfterSecret.getByTestId('bg-recent-card').count(), 0, '设为私密后不得保留 recentBackgrounds 明文摘要');
     await drawerAfterSecret.getByRole('button', { name: '关闭' }).click();
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
+});
+
+test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立编辑保存、锁回与切后台零残留', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  const { context, page, pageErrors } = await createMobileContext(world);
+  world.vault.seed('assistant_shareboard_cloud-main.json', {
+    text: 'public-board-initial-leaked',
+    updatedAt: '2026-12-28T10:00:00Z',
+  });
+  world.vault.seed('assistant_secretboard_cloud-main.json', {
+    text: 'secret-board-initial',
+    updatedAt: '2026-12-28T10:00:00Z',
+  });
+  world.vault.seed('assistant_session_cloud-main.json', {
+    messages: [{ id: 's1', runId: 'r1', role: 'user', content: 'top-secret-msg', secret: true }],
+  });
+  try {
+    page.setDefaultTimeout(5000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+
+    // 1. 普通模式按钮文案统一为「🔓 私密模式」，弹窗无私密态势板 Tab 且不含私密内容
+    assert.match(await page.getByTestId('secret-mode').innerText(), /私密模式/);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.locator('.assistant-board-modal').waitFor();
+    assert.equal(await page.getByTestId('board-tab-secret').count(), 0);
+    assert.equal(await page.getByTestId('board-tab-normal').count(), 0);
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-initial-leaked');
+    await page.getByRole('button', { name: '关闭' }).click();
+
+    // 2. 开启私密模式 -> 弹窗默认激活「🔒 私密态势板」，可切换双 Tab 分别编辑保存
+    const subscribed = page.waitForResponse(r => r.url().includes('/assistant/stream?includeSecret=1'));
+    await page.getByTestId('secret-mode').click();
+    await subscribed;
+    assert.match(await page.getByTestId('secret-mode').innerText(), /退出私密模式/);
+    await page.locator('[data-msg-id="s1"]').getByText('top-secret-msg').waitFor();
+
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-tab-secret').waitFor();
+    assert.equal(await page.getByTestId('board-tab-secret').getAttribute('aria-selected'), 'true');
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), 'secret-board-initial');
+
+    // 先保存私密态势板
+    await page.locator('#assistant-board-input').fill('secret-board-updated');
+    const saveSecretResp = page.waitForResponse(r => r.url().includes('/assistant/board') && r.request().method() === 'PUT');
+    await page.getByRole('button', { name: '保存私密态势板' }).click();
+    assert.equal((await saveSecretResp).status(), 200);
+    assert.equal(world.vault.readDecrypted('assistant_secretboard_cloud-main.json').text, 'secret-board-updated');
+    assert.equal(world.vault.readDecrypted('assistant_shareboard_cloud-main.json').text, 'public-board-initial-leaked');
+
+    // 再切到普通态势板 Tab 手动清理泄露内容并保存
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-tab-normal').click();
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-initial-leaked');
+    await page.locator('#assistant-board-input').fill('public-board-cleaned');
+    const saveNormalResp = page.waitForResponse(r => r.url().includes('/assistant/board') && r.request().method() === 'PUT');
+    await page.getByRole('button', { name: '保存态势板' }).click();
+    assert.equal((await saveNormalResp).status(), 200);
+    assert.equal(world.vault.readDecrypted('assistant_shareboard_cloud-main.json').text, 'public-board-cleaned');
+    assert.equal(world.vault.readDecrypted('assistant_secretboard_cloud-main.json').text, 'secret-board-updated');
+
+    // 3. 在私密态势板编辑框打开时触发 visibilitychange hidden -> 自动锁回并关闭弹窗、清空草稿与私密消息
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-tab-secret').waitFor();
+    await page.locator('#assistant-board-input').fill('draft-never-leak');
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.locator('button.assistant-private-card[data-msg-id="s1"]').waitFor();
+    assert.equal(await page.locator('.assistant-board-modal').count(), 0);
+    assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'false');
+    assert.doesNotMatch(await page.content(), /secret-board-updated|draft-never-leak|top-secret-msg/);
+
+    await page.evaluate(() => { delete document.visibilityState; });
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    assert.equal(await page.getByTestId('board-tab-secret').count(), 0);
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-cleaned');
     assert.deepEqual(pageErrors, []);
   } finally {
     await context.close();

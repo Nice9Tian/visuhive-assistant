@@ -272,6 +272,12 @@ interface MessageListState {
   prependSeq: number;
 }
 
+const EMPTY_BOARD_DOC: AssistantBoardDoc = {
+  version: 0,
+  updatedAt: '',
+  content: '',
+};
+
 const EMPTY_MESSAGE_LIST_STATE: MessageListState = {
   messages: [],
   hasMore: false,
@@ -560,11 +566,8 @@ export function AssistantView({
   const [bgDrawerLoading, setBgDrawerLoading] = useState<boolean>(false);
   const [bgDrawerError, setBgDrawerError] = useState<string | null>(null);
   const [hasUnreadBelow, setHasUnreadBelow] = useState<boolean>(false);
-  const [board, setBoard] = useState<AssistantBoardDoc>({
-    version: 0,
-    updatedAt: '',
-    content: '',
-  });
+  const [board, setBoard] = useState<AssistantBoardDoc>(EMPTY_BOARD_DOC);
+  const [secretBoard, setSecretBoard] = useState<AssistantBoardDoc>(EMPTY_BOARD_DOC);
   const [schedules, setSchedules] = useState<AssistantScheduleItem[]>([]);
   const [runner, setRunner] = useState<AssistantRunnerStatus>({
     online: false,
@@ -581,10 +584,13 @@ export function AssistantView({
   const [routeSaving, setRouteSaving] = useState(false);
 
   const [boardOpen, setBoardOpen] = useState(false);
+  const [boardTab, setBoardTab] = useState<'normal' | 'secret'>('normal');
   const [boardBaseVersion, setBoardBaseVersion] = useState(0);
   const [boardDraft, setBoardDraft] = useState('');
   const [boardSaving, setBoardSaving] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
+  const boardTabRef = useRef<'normal' | 'secret'>('normal');
+  boardTabRef.current = boardTab;
 
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -634,6 +640,14 @@ export function AssistantView({
       setMessageState(prev => ({ ...prev, messages: projectAssistantMessages(prev.messages) }));
       setRecentBackgrounds([]);
       setCompactSnapshotMsgId(null);
+      setSecretBoard(EMPTY_BOARD_DOC);
+      if (boardTabRef.current === 'secret') {
+        setBoardOpen(false);
+        setBoardDraft('');
+        setBoardBaseVersion(0);
+        setBoardError(null);
+      }
+      setBoardTab('normal');
       setInputText('');
       for (const task of draftRef.current) removeDraft(task.key);
     }
@@ -690,7 +704,7 @@ export function AssistantView({
       });
       if (epoch === sessionEpochRef.current) replacePrivate(result.messages);
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : '保密设置未更新，请重试。');
+      setActionError(err instanceof ApiError ? err.message : '私密设置未更新，请重试。');
     }
   };
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -742,6 +756,7 @@ export function AssistantView({
       hasMoreMessages?: boolean;
       totalMessages?: number;
       board: AssistantBoardDoc;
+      secretBoard?: AssistantBoardDoc;
       schedules?: AssistantScheduleItem[];
       routes: AssistantRouteInfo[];
       runner: AssistantRunnerStatus;
@@ -779,7 +794,12 @@ export function AssistantView({
       setHandoffInboxCount(
         Array.isArray(snap.session?.handoffInbox) ? snap.session.handoffInbox.length : 0,
       );
-      setBoard(snap.board || { version: 0, updatedAt: '', content: '' });
+      setBoard(snap.board || EMPTY_BOARD_DOC);
+      if (revealRef.current && snap.secretBoard) {
+        setSecretBoard(snap.secretBoard);
+      } else if (!revealRef.current) {
+        setSecretBoard(EMPTY_BOARD_DOC);
+      }
       if (Array.isArray(snap.schedules)) {
         setSchedules(snap.schedules);
       }
@@ -952,6 +972,10 @@ export function AssistantView({
           totalMessages:
             typeof data.totalMessages === 'number' ? data.totalMessages : undefined,
           board: data.board as AssistantBoardDoc,
+          secretBoard:
+            revealRef.current && data.secretBoard && typeof data.secretBoard === 'object'
+              ? (data.secretBoard as AssistantBoardDoc)
+              : undefined,
           schedules: Array.isArray(data.schedules)
             ? (data.schedules as AssistantScheduleItem[])
             : undefined,
@@ -1201,6 +1225,9 @@ export function AssistantView({
       if (data.board && typeof data.board === 'object') {
         setBoard(data.board as AssistantBoardDoc);
       }
+      if (revealRef.current && data.secretBoard && typeof data.secretBoard === 'object') {
+        setSecretBoard(data.secretBoard as AssistantBoardDoc);
+      }
     };
 
     const onRouteChanged = (evt: MessageEvent) => {
@@ -1214,6 +1241,13 @@ export function AssistantView({
       const data = parseJson(evt.data);
       if (data && data.board && typeof data.board === 'object') {
         setBoard(data.board as AssistantBoardDoc);
+      }
+    };
+
+    const onSecretBoardUpdated = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (revealRef.current && data && data.board && typeof data.board === 'object') {
+        setSecretBoard(data.board as AssistantBoardDoc);
       }
     };
 
@@ -1253,6 +1287,7 @@ export function AssistantView({
     es.addEventListener('complete', onComplete);
     es.addEventListener('route_changed', onRouteChanged);
     es.addEventListener('board_updated', onBoardUpdated);
+    es.addEventListener('secret_board_updated', onSecretBoardUpdated);
     es.addEventListener('schedules_updated', onSchedulesUpdated);
     es.addEventListener('session_cleared', onSessionCleared);
 
@@ -1596,13 +1631,33 @@ export function AssistantView({
   }, [clearing, csrfToken, onFlashStatus, resetConversation]);
 
   const boardUnavailable = loading || Boolean(loadError);
+  const handleCloseBoard = useCallback(() => {
+    setBoardOpen(false);
+    setBoardDraft('');
+    setBoardBaseVersion(0);
+    setBoardError(null);
+  }, []);
+
   const handleOpenBoard = useCallback(() => {
     if (boardUnavailable) return;
-    setBoardBaseVersion(board.version);
-    setBoardDraft(board.content);
+    const initialTab: 'normal' | 'secret' = includeSecret ? 'secret' : 'normal';
+    const target = initialTab === 'secret' ? secretBoard : board;
+    setBoardTab(initialTab);
+    setBoardBaseVersion(target.version);
+    setBoardDraft(target.content);
     setBoardError(null);
     setBoardOpen(true);
-  }, [board.content, board.version, boardUnavailable]);
+  }, [board, boardUnavailable, includeSecret, secretBoard]);
+
+  const handleSwitchBoardTab = useCallback((nextTab: 'normal' | 'secret') => {
+    if (nextTab === 'secret' && !includeSecret) return;
+    if (nextTab === boardTab) return;
+    const target = nextTab === 'secret' ? secretBoard : board;
+    setBoardTab(nextTab);
+    setBoardBaseVersion(target.version);
+    setBoardDraft(target.content);
+    setBoardError(null);
+  }, [board, boardTab, includeSecret, secretBoard]);
 
   const handleSaveBoard = useCallback(async () => {
     if (boardSaving) return;
@@ -1610,20 +1665,32 @@ export function AssistantView({
       setBoardError(`态势板内容不能超过 ${MAX_ASSISTANT_SHAREBOARD_CHARS} 字符。`);
       return;
     }
+    const savingTab: 'normal' | 'secret' = includeSecret && boardTab === 'secret' ? 'secret' : 'normal';
     setBoardSaving(true);
     setBoardError(null);
     try {
-      const res = await saveAssistantBoard({ content: boardDraft, ifVersion: boardBaseVersion, csrfToken });
-      setBoard(res.board);
-      setBoardOpen(false);
-      onFlashStatus('态势板已保存');
+      const res = await saveAssistantBoard({
+        content: boardDraft,
+        ifVersion: boardBaseVersion,
+        scope: savingTab,
+        includeSecret: savingTab === 'secret',
+        csrfToken,
+      });
+      if (savingTab === 'secret') {
+        if (revealRef.current) setSecretBoard(res.board);
+        onFlashStatus('私密态势板已保存');
+      } else {
+        setBoard(res.board);
+        onFlashStatus('普通态势板已保存');
+      }
+      handleCloseBoard();
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
       setBoardError(err instanceof ApiError ? err.message : '保存态势板失败，请重试。');
     } finally {
       setBoardSaving(false);
     }
-  }, [boardBaseVersion, boardDraft, boardSaving, csrfToken, onFlashStatus]);
+  }, [boardBaseVersion, boardDraft, boardSaving, boardTab, csrfToken, handleCloseBoard, includeSecret, onFlashStatus]);
 
   const handleInputKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -1802,7 +1869,7 @@ export function AssistantView({
           <button type="button" data-testid="secret-mode" aria-pressed={includeSecret}
             className={`btn btn--xs ${includeSecret ? 'assistant-private' : 'btn--secondary'}`}
             onClick={() => switchView(!includeSecret)}>
-            {includeSecret ? '退出保密模式' : '🔒 保密模式'}
+            {includeSecret ? '退出私密模式' : '🔓 私密模式'}
           </button>
           {account && <span className="account-pill assistant-account-pill">{account.name}</span>}
         </div>
@@ -1941,7 +2008,7 @@ export function AssistantView({
                 {messages.map((msg) => {
                   if (msg.secret && !includeSecret) {
                     return <button type="button" key={msg.id} className="assistant-private-card" data-msg-id={msg.id}
-                      onClick={() => switchView(true)} title="开启保密模式查看原文">🔒 {msg.redactedContent}</button>;
+                      onClick={() => switchView(true)} title="私密内容，开启私密模式查看原文">🔒 {msg.redactedContent} · 开启私密模式查看原文</button>;
                   }
                   const isUser = msg.role === 'user';
                   const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
@@ -2173,12 +2240,12 @@ export function AssistantView({
                     <div className="assistant-privacy-actions">
                       {msg.secret && <span>🔒 助手可见摘要：{msg.redactedContent}</span>}
                       <button className="btn btn--xs btn--ghost" type="button" disabled={isSecretMutateBlocked}
-                        onClick={() => void changeSecret(msg)}>{msg.secret ? '取消保密' : '设为保密'}</button>
-                      <button type="button" className="btn btn--ghost btn--xs" aria-label="保密选项"
+                        onClick={() => void changeSecret(msg)}>{msg.secret ? '解除私密' : '设为私密'}</button>
+                      <button type="button" className="btn btn--ghost btn--xs" aria-label="私密选项"
                         onClick={() => setMenuId(menuId === msg.id ? null : msg.id)}>⋯</button>
                       {menuId === msg.id && <>
                         <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
-                          onClick={() => void changeSecret(msg, true)}>{msg.secret ? '仅解除此条' : '仅保密此条'}</button>
+                          onClick={() => void changeSecret(msg, true)}>{msg.secret ? '仅解除此条' : '仅设为私密'}</button>
                         {msg.secret && <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
                           onClick={() => void changeSecret(msg, false, true)}>重新脱敏</button>}
                       </>}
@@ -2211,7 +2278,7 @@ export function AssistantView({
               </button>
             </div>
           )}
-          {includeSecret && <div className="assistant-private">🔒 新问答将保密 · 离开页面或闲置 5 分钟自动锁定</div>}
+          {includeSecret && <div className="assistant-private">🔒 私密模式 · 可读写私密与普通态势板 · 新问答自动设为私密 · 离开页面或闲置 5 分钟自动锁回</div>}
           {isGenerating && (
             <div className="assistant-stop-row">
               <span className="assistant-stop-row__hint">
@@ -2368,47 +2435,83 @@ export function AssistantView({
           aria-modal="true"
           aria-labelledby="board-dialog-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !boardSaving) setBoardOpen(false);
+            if (e.target === e.currentTarget && !boardSaving) handleCloseBoard();
           }}
         >
           <div className="modal-card assistant-board-modal">
             <div className="assistant-board-modal__head">
               <h2 id="board-dialog-title" className="modal-card__title">
-                全局态势板 (Board)
+                {includeSecret && boardTab === 'secret' ? '🔒 私密态势板' : '普通态势板 (Board)'}
               </h2>
               <span className="assistant-char-count">
                 {boardDraft.length} / {MAX_ASSISTANT_SHAREBOARD_CHARS}
               </span>
             </div>
+            {includeSecret && (
+              <div className="assistant-board-tabs" role="tablist" aria-label="态势板切换">
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="board-tab-secret"
+                  aria-selected={boardTab === 'secret'}
+                  disabled={boardSaving}
+                  className={`assistant-board-tab assistant-board-tab--secret${boardTab === 'secret' ? ' is-active' : ''}`}
+                  onClick={() => handleSwitchBoardTab('secret')}
+                >
+                  🔒 私密态势板
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="board-tab-normal"
+                  aria-selected={boardTab === 'normal'}
+                  disabled={boardSaving}
+                  className={`assistant-board-tab${boardTab === 'normal' ? ' is-active' : ''}`}
+                  onClick={() => handleSwitchBoardTab('normal')}
+                >
+                  普通态势板
+                </button>
+              </div>
+            )}
             <p className="modal-card__desc">
-              跨模型、跨对话持续保留的工作态势、当前目标与关键约定（端到端加密存于 Vault）。
+              {includeSecret && boardTab === 'secret'
+                ? '仅在私密模式下可见并注入私密轮上下文，普通模式、后台压缩与历史查询均不可见（端到端加密存于 Vault）。'
+                : includeSecret
+                  ? '私密模式下普通态势板也可编辑，方便手动清理误写的敏感内容或同步脱敏进展（端到端加密存于 Vault）。'
+                  : '跨模型、跨对话持续保留的工作态势、当前目标与关键约定（端到端加密存于 Vault）。'}
             </p>
             <div className="modal-field">
               <label className="modal-field__label" htmlFor="assistant-board-input">
-                态势板内容
+                {includeSecret && boardTab === 'secret' ? '私密态势板内容' : '态势板内容'}
               </label>
               <textarea
                 id="assistant-board-input"
                 className="modal-textarea assistant-board-textarea"
                 rows={8}
                 maxLength={MAX_ASSISTANT_SHAREBOARD_CHARS}
-                placeholder="例如：当前重点项目、待办事项、偏好与约束…"
+                placeholder={
+                  includeSecret && boardTab === 'secret'
+                    ? '仅私密模式可见的长期记忆、敏感备忘与约束…'
+                    : '例如：当前重点项目、待办事项、偏好与约束…'
+                }
                 value={boardDraft}
                 onChange={(e) => setBoardDraft(e.target.value)}
               />
             </div>
 
-            <div className="assistant-summary-box">
-              <div className="assistant-summary-box__head">
-                <span>上下文压缩摘要</span>
-                {compactCursor > 0 && (
-                  <span className="version-pill">已压缩前 {compactCursor} 条</span>
-                )}
+            {!(includeSecret && boardTab === 'secret') && (
+              <div className="assistant-summary-box">
+                <div className="assistant-summary-box__head">
+                  <span>上下文压缩摘要</span>
+                  {compactCursor > 0 && (
+                    <span className="version-pill">已压缩前 {compactCursor} 条</span>
+                  )}
+                </div>
+                <p className="assistant-summary-box__body">
+                  {compactSummary.trim() ? compactSummary : '暂无压缩摘要。点击顶部「压缩上下文」可由默认模型提炼长对话摘要。'}
+                </p>
               </div>
-              <p className="assistant-summary-box__body">
-                {compactSummary.trim() ? compactSummary : '暂无压缩摘要。点击顶部「压缩上下文」可由默认模型提炼长对话摘要。'}
-              </p>
-            </div>
+            )}
 
             {boardError && (
               <p className="modal-error" role="alert">
@@ -2421,7 +2524,7 @@ export function AssistantView({
                 type="button"
                 className="btn btn--secondary"
                 disabled={boardSaving}
-                onClick={() => setBoardOpen(false)}
+                onClick={handleCloseBoard}
               >
                 关闭
               </button>
@@ -2431,7 +2534,11 @@ export function AssistantView({
                 disabled={boardSaving}
                 onClick={() => void handleSaveBoard()}
               >
-                {boardSaving ? '保存中…' : '保存态势板'}
+                {boardSaving
+                  ? '保存中…'
+                  : includeSecret && boardTab === 'secret'
+                    ? '保存私密态势板'
+                    : '保存态势板'}
               </button>
             </div>
           </div>
@@ -2450,7 +2557,7 @@ export function AssistantView({
               清空当前对话记录？
             </h2>
             <p className="modal-card__desc">
-              将清空当前对话消息、上下文摘要并重置各 CLI 会话，全局态势板（Board）会完整保留。临时附件保留保密设置，最后一条关联保密消息清除后可在文件页管理。
+              将清空当前对话消息、上下文摘要并重置各 CLI 会话，态势板会完整保留。临时附件保留私密设置，最后一条关联私密消息清除后可在文件页管理。
             </p>
             <div className="modal-card__actions">
               <button

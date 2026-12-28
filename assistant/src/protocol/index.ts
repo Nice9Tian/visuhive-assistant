@@ -26,6 +26,7 @@ export function normalizeAssistantAgentId(raw?: unknown): string {
 
 export const assistantSessionKey = (agentId?: string) => `assistant_session_${normalizeAssistantAgentId(agentId)}.json`;
 export const assistantShareboardKey = (agentId?: string) => `assistant_shareboard_${normalizeAssistantAgentId(agentId)}.json`;
+export const assistantSecretboardKey = (agentId?: string) => `assistant_secretboard_${normalizeAssistantAgentId(agentId)}.json`;
 export const assistantSysctxKey = (agentId?: string) => `assistant_sysctx_${normalizeAssistantAgentId(agentId)}.json`;
 export const assistantMailboxKey = (agentId?: string) => `assistant_mailbox_${normalizeAssistantAgentId(agentId)}.json`;
 
@@ -509,6 +510,7 @@ export interface AssistantSessionDoc {
   compactFailedAtMsgId?: string;
   pendingContextSync?: string[];
   lastSeenBoardVersion: number;
+  lastSeenSecretBoardVersion?: number;
   lastDreamedMessageId: string | null;
   version: number;
   updatedAt: string;
@@ -961,6 +963,7 @@ export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().t
   session.interactEpoch = counter(doc.interactEpoch, 1);
   session.compactSnapshotMsgId = stringOrNull(doc.compactSnapshotMsgId);
   session.lastSeenBoardVersion = counter(doc.lastSeenBoardVersion);
+  session.lastSeenSecretBoardVersion = counter(doc.lastSeenSecretBoardVersion);
   session.lastDreamedMessageId = stringOrNull(doc.lastDreamedMessageId);
   const base = doc.pendingBase;
   if (isPlainObject(base) && typeof base.summary === 'string' && typeof base.snapshotMsgId === 'string'
@@ -1014,6 +1017,7 @@ export function createEmptyAssistantSession(nowIso = new Date().toISOString(), a
     handoffInbox: [],
     pendingContextSync: [],
     lastSeenBoardVersion: 0,
+    lastSeenSecretBoardVersion: 0,
     lastDreamedMessageId: null,
     version: 1,
     updatedAt: nowIso,
@@ -2037,9 +2041,39 @@ export function projectAssistantMessages(messages: AssistantMessage[], reveal = 
   });
 }
 
-/** Single projection for cold prompts, incremental sync, compaction and history tools. */
-export function projectSessionForRunner(session: AssistantSessionDoc): AssistantSessionDoc {
+/** Single projection for cold prompts, incremental sync, compaction and history tools.
+ *  Private turns explicitly opt into `{ includeSecret: true }` so only the uncompressed
+ *  window (`index >= compactCursor`) reveals secret message content, attachments, fileSummaries, and toolCalls. */
+export function projectSessionForRunner(
+  session: AssistantSessionDoc,
+  options?: { includeSecret?: boolean },
+): AssistantSessionDoc {
   const { recentBackgrounds, wakeInput, ...safe } = session;
-  return { ...safe, messages: projectAssistantMessages(session.messages),
-    pendingBase: null, pendingContextSync: [], handoffInbox: [], activeBackgrounds: [] };
+  const includeSecret = options?.includeSecret === true;
+  if (!includeSecret) {
+    return {
+      ...safe,
+      messages: projectAssistantMessages(session.messages, false),
+      pendingBase: null,
+      pendingContextSync: [],
+      handoffInbox: [],
+      activeBackgrounds: [],
+    };
+  }
+  const rawCursor = Math.floor(Number(session.compactCursor) || 0);
+  const cursor = Math.max(0, Math.min(session.messages.length, rawCursor));
+  const messages = cursor > 0
+    ? [
+        ...projectAssistantMessages(session.messages.slice(0, cursor), false),
+        ...projectAssistantMessages(session.messages.slice(cursor), true),
+      ]
+    : projectAssistantMessages(session.messages, true);
+  return {
+    ...safe,
+    messages,
+    pendingBase: null,
+    pendingContextSync: [],
+    handoffInbox: [],
+    activeBackgrounds: [],
+  };
 }

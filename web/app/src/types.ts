@@ -214,6 +214,7 @@ export interface AssistantStateResponse {
   totalMessages?: number;
   oldestMessageId?: string | null;
   board: AssistantBoardDoc;
+  secretBoard?: AssistantBoardDoc;
   schedules?: AssistantScheduleItem[];
   schedulesUpdatedAt?: string;
   routes: AssistantRouteInfo[];
@@ -305,6 +306,7 @@ export interface CompactAssistantResponse {
 
 export interface PutAssistantBoardResponse {
   ok: true;
+  scope?: 'normal' | 'secret';
   board: AssistantBoardDoc;
 }
 

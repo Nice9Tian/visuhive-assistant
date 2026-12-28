@@ -637,15 +637,24 @@ export function compactAssistantSession(params: {
 export function saveAssistantBoard(params: {
   ifVersion?: number;
   content: string;
+  scope?: 'normal' | 'secret';
+  includeSecret?: boolean;
   csrfToken: string;
 }): Promise<PutAssistantBoardResponse> {
-  return requestJson<PutAssistantBoardResponse>('/api/ai-desk/assistant/board', {
+  const isSecret = params.scope === 'secret';
+  const qs = isSecret && params.includeSecret ? '?scope=secret&includeSecret=1' : (isSecret ? '?scope=secret' : '');
+  return requestJson<PutAssistantBoardResponse>(`/api/ai-desk/assistant/board${qs}`, {
     method: 'PUT',
     headers: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify({ content: params.content, ifVersion: params.ifVersion }),
+    body: JSON.stringify({
+      content: params.content,
+      ifVersion: params.ifVersion,
+      scope: isSecret ? 'secret' : 'normal',
+      ...(isSecret && params.includeSecret ? { includeSecret: true } : {}),
+    }),
   });
 }
 

@@ -11,7 +11,10 @@ export const unfinished = m => m.role === 'assistant' && ['pending', 'running'].
 export const foreground = s => s.messages.find(m => unfinished(m) && !m.handoffFromBgId);
 export const workers = s => s.activeBackgrounds.filter(b => b.kind !== 'compact');
 export const compact = s => s.activeBackgrounds.find(b => b.kind === 'compact');
-export const stripBoard = text => String(text ?? '').replace(/<board_update\b[^>]*>[\s\S]*?(?:<\/board_update>|$)/gi, '').trim();
+export const stripBoard = text => String(text ?? '')
+  .replace(/<secret_board_update\b[^>]*>[\s\S]*?(?:<\/secret_board_update>|$)/gi, '')
+  .replace(/<board_update\b[^>]*>[\s\S]*?(?:<\/board_update>|$)/gi, '')
+  .trim();
 
 export function trimHistory(s) {
   const excess = s.messages.length - MAX_ASSISTANT_MESSAGES;
@@ -114,8 +117,8 @@ export function backgroundView(bg, live) {
   };
 }
 
-export function interactContext(s, bucket) {
-  const doc = projectSessionForRunner(s);
+export function interactContext(s, bucket, { includeSecret = false } = {}) {
+  const doc = projectSessionForRunner(s, { includeSecret });
   doc.activeBackgrounds = workers(s).map(b => backgroundView(b, bucket.liveRuns.get(b.runId)));
   doc.pendingContextSync = [...s.pendingContextSync];
   // The next queued batch may not enter the current CLI's history.

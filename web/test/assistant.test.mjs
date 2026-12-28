@@ -1646,7 +1646,9 @@ test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先
   assert.equal((await chunk('invalid')).status, 404);
   assert.equal(await (await chunk(job.attachmentGrant)).text(), 'fake image');
   assert.equal(job.forceNewSession, true);
-  safe(job.session);
+  assert.deepEqual(job.session.cliSessions, {});
+  assert.equal(job.session.messages.find(m => m.runId === runId && m.role === 'user')?.content, 'PII-question');
+  assert.ok(job.secretBoard);
   await api('messages/secret', { runId, secret: true }, 409);
   await api('runner/event', { runId, type: 'delta', text: 'PII-delta' });
   await api('runner/event', { runId, type: 'tool', detail: 'PII-live', toolCall: { name: 'PII-name' } });
@@ -1654,10 +1656,13 @@ test('P4 双 SSE / HTTP / poll 全出口隔离；保密当轮一次性 CLI；先
   safe(await api('state'));
   safe(await api('messages'));
   assert.match(JSON.stringify(await api('state?includeSecret=1')), /PII-live/);
-  await api('runner/complete', { runId, status: 'done', content: 'PII-answer', error: 'PII-error',
-    cliSessionUpdate: { route: job.route, sessionId: 'PII-cli' }, boardUpdate: 'PII-board',
+  await api('runner/complete', { runId, runGrant: job.runGrant, status: 'done', content: 'PII-answer', error: 'PII-error',
+    cliSessionUpdate: { route: job.route, sessionId: 'PII-cli' }, secretBoardUpdate: 'PII-board',
     fileSummaries: [{ fileId: file.id, summary: 'PII-summary' }], toolCalls: [{ name: 'PII-tool' }] });
   await normal.waitForEvent(e => e.event === 'complete');
+  const secretStateAfter = await api('state?includeSecret=1');
+  assert.equal(secretStateAfter.secretBoard?.content, 'PII-board');
+  assert.equal((await api('state')).secretBoard, undefined);
   assert.equal((await chunk(job.attachmentGrant)).status, 404);
   const privatePage = await api('messages?includeSecret=1');
   assert.equal(privatePage.messages[1].toolCalls[0].name, 'PII-tool');
@@ -2291,4 +2296,211 @@ test('P5 persisted mailbox wake is claimed once without a fake user message', as
   await complete(job, 'ok');
   assert.equal(await poll(), null);
   assert.deepEqual(session().handoffInbox, []);
+});
+
+test('私密模式双态势板与解密上下文：403门阀、独立版本/历史、私密轮清理普通板、SSE隔离与Compact/History防泄密', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  // 旧 assistant_board.json 只迁往 normal，不迁往 secret
+  vault.seed('assistant_board.json', { content: 'legacy-public-with-accidental-token' });
+
+  const normalStream = await openSseStream(world.bffOrigin, world.sessionToken);
+  const secretStream = await openSseStream(world.bffOrigin, world.sessionToken, '?includeSecret=1');
+  t.after(() => Promise.all([normalStream.close(), secretStream.close()]));
+
+  // 1. 普通模式 GET state / init SSE 绝不下发 secretBoard
+  const normalInit = await normalStream.waitForEvent(e => e.event === 'init');
+  const secretInit = await secretStream.waitForEvent(e => e.event === 'init');
+  assert.equal('secretBoard' in normalInit.data, false);
+  assert.equal(normalInit.data.board.content, 'legacy-public-with-accidental-token');
+  assert.equal(secretInit.data.secretBoard.version, 0);
+  assert.equal(secretInit.data.secretBoard.content, '');
+
+  const normalState0 = await api('state');
+  assert.equal('secretBoard' in normalState0, false);
+  const secretState0 = await api('state?includeSecret=1');
+  assert.equal(secretState0.secretBoard.content, '');
+  assert.equal(secretState0.secretBoard.version, 0);
+
+  // 2. 硬门阀：未带 includeSecret=1 读写/恢复 scope=secret 全部 403 forbidden-secret-board
+  const unauthGet = await api('board?scope=secret', undefined, 403);
+  assert.equal(unauthGet.code, 'forbidden-secret-board');
+  const unauthHist = await api('board/history?scope=secret', undefined, 403);
+  assert.equal(unauthHist.code, 'forbidden-secret-board');
+  const unauthPut = await api('board?scope=secret', { content: 'hack', ifVersion: 0 }, 403, 'PUT');
+  assert.equal(unauthPut.code, 'forbidden-secret-board');
+  const unauthPutBody = await api('board', { scope: 'secret', content: 'hack', ifVersion: 0 }, 403, 'PUT');
+  assert.equal(unauthPutBody.code, 'forbidden-secret-board');
+  const unauthRestore = await api('board/restore', { scope: 'secret', version: 1 }, 403, 'POST');
+  assert.equal(unauthRestore.code, 'forbidden-secret-board');
+
+  // 3. 带 includeSecret=1 读写私密态势板，仅私密 SSE 收到 secret_board_updated
+  const savedSecret = await api(
+    'board?scope=secret&includeSecret=1',
+    { content: 'private-memo-v1', summary: '初始化私密板', ifVersion: 0 },
+    200,
+    'PUT',
+  );
+  assert.equal(savedSecret.scope, 'secret');
+  assert.equal(savedSecret.board.version, 1);
+  assert.equal(savedSecret.board.content, 'private-memo-v1');
+  const secEvt = await secretStream.waitForEvent(e => e.event === 'secret_board_updated');
+  assert.equal(secEvt.data.board.content, 'private-memo-v1');
+  // 等一小段时间确保普通 SSE 没有收到 secret_board_updated
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(normalStream.events.some(e => e.event === 'secret_board_updated'), false);
+  assert.doesNotMatch(JSON.stringify(normalStream.events), /private-memo-v1/);
+
+  // 4. 构造一段包含历史私密消息 + fileSummaries 的会话（同时带一条已压缩旧私密消息）
+  const file = vault.seedFile({ group: 'temp', fileName: 'lab.pdf', mimeType: 'application/pdf', content: 'pdf-bytes' });
+  vault.seed(assistantSessionKey(), {
+    compactCursor: 2,
+    compactSummary: 'early-public-summary',
+    lastSeenBoardVersion: 1,
+    lastSeenSecretBoardVersion: 0,
+    cliSessions: { 'opencode:deepseek/deepseek-flash': { sessionId: 'ses_warm', lastActiveAt: new Date().toISOString(), turnCount: 2, lastSeenMessageId: 'old_a' } },
+    messages: [
+      { id: 'old_u', runId: 'r_old', role: 'user', content: 'compacted-secret-q', secret: true, redactedContent: '[保密提问：咨询医疗建议]' },
+      { id: 'old_a', runId: 'r_old', role: 'assistant', content: 'compacted-secret-a', secret: true, redactedContent: '[保密回复：提供健康参考]', status: 'done' },
+      { id: 'hist_u', runId: 'r_hist', role: 'user', content: 'previous-secret-question', secret: true,
+        attachments: [{ fileId: file.id, fileName: 'lab.pdf', mimeType: 'application/pdf', size: file.size, group: 'temp' }] },
+      { id: 'hist_a', runId: 'r_hist', role: 'assistant', content: 'previous-secret-answer', secret: true, status: 'done',
+        fileSummaries: [{ fileId: file.id, summary: 'previous-secret-file-summary' }] },
+    ],
+  });
+
+  // 5. 普通轮与 visuhive_assistant_history 绝不泄露私密历史原文或 secretBoard
+  const pubTurn = await api('messages', { content: 'normal-question' }, 201);
+  const { job: pubJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(pubJob.secret, false);
+  assert.equal('secretBoard' in pubJob, false);
+  assert.equal('secretBoardExternalChanges' in pubJob, false);
+  assert.doesNotMatch(JSON.stringify(pubJob), /previous-secret-question|previous-secret-answer|previous-secret-file-summary|private-memo-v1|compacted-secret/);
+  // 普通轮试图写 secretBoardUpdate 必须被严格忽略
+  await api('runner/complete', { runId: pubJob.runId, status: 'done', content: 'normal-answer', secretBoardUpdate: 'evil-overwrite' });
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('history', { query: 'previous-secret', includeSecret: true })).total, 0);
+  assert.equal((await api('history', { query: 'private-memo', includeSecret: true })).total, 0);
+
+  // 6. 私密轮 Runner 接单：收到未压缩窗口内的全部私密原文 + fileSummaries + secretBoard + secretBoardExternalChanges + board
+  const secTurn = await api('messages', { secret: true, content: 'follow-up-secret' }, 201);
+  const { job: secJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(secJob.secret, true);
+  assert.equal(secJob.forceNewSession, true);
+  assert.deepEqual(secJob.session.cliSessions, {});
+  assert.equal(secJob.secretBoard.content, 'private-memo-v1');
+  assert.equal(secJob.secretBoardExternalChanges.fromVersion, 0);
+  assert.equal(secJob.secretBoardExternalChanges.toVersion, 1);
+  assert.equal(secJob.board.content, 'legacy-public-with-accidental-token');
+  const secJobMsgs = secJob.session.messages;
+  assert.equal(secJobMsgs.find(m => m.id === 'old_u').content, '[保密提问：咨询医疗建议]');
+  assert.equal(secJobMsgs.find(m => m.id === 'hist_u').content, 'previous-secret-question');
+  assert.equal(secJobMsgs.find(m => m.id === 'hist_a').content, 'previous-secret-answer');
+  assert.equal(secJobMsgs.find(m => m.id === 'hist_a').fileSummaries[0].summary, 'previous-secret-file-summary');
+
+  // 7. 安全门阀：external MCP Key 与缺失/错误 runGrant 均不得完结私密轮或篡改双板
+  const extKey = 'mcpk_external_attacker_key_0001';
+  world.mcpSecrets.set(extKey, {
+    ...world.mcpSecrets.get(world.mcpKey),
+    keyId: 'key_ext_attacker',
+    keyName: 'external-test',
+    keyTier: 'external',
+  });
+  const extCompleteRes = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/runner/complete', {
+    method: 'POST',
+    headers: { ...runnerHeaders(extKey), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      runId: secJob.runId,
+      runGrant: secJob.runGrant,
+      status: 'done',
+      content: 'tampered',
+      secretBoardUpdate: 'tampered-secret',
+      boardUpdate: 'tampered-public',
+    }),
+  });
+  assert.equal(extCompleteRes.status, 403);
+  assert.equal(extCompleteRes.json.code, 'forbidden-tier');
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 缺失 runGrant 同样必须被拒绝
+  const missingGrantRes = await api('runner/complete', {
+    runId: secJob.runId,
+    status: 'done',
+    content: 'no-grant',
+    secretBoardUpdate: 'no-grant-secret',
+    boardUpdate: 'no-grant-public',
+  }, 403);
+  assert.equal(missingGrantRes.code, 'forbidden-run-grant');
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 错误 runGrant 必须返回 200 忽略（原有 fencing）且不得篡改双板
+  await api('runner/complete', {
+    runId: secJob.runId,
+    runGrant: 'grant_wrong',
+    status: 'done',
+    content: 'wrong-grant',
+    secretBoardUpdate: 'wrong-grant-secret',
+    boardUpdate: 'wrong-grant-public',
+  });
+  assert.equal((await api('board?scope=secret&includeSecret=1')).board.content, 'private-memo-v1');
+  assert.equal((await api('board')).board.content, 'legacy-public-with-accidental-token');
+
+  // 7b. 私密轮同时更新 secretBoard 与清理普通 board（普通 board history 的 sourceRef 不泄露私密 runId/messageId）
+  await api('runner/complete', {
+    runId: secJob.runId,
+    runGrant: secJob.runGrant,
+    status: 'done',
+    content: 'cleaned-and-saved',
+    secretBoardUpdate: 'private-memo-v2',
+    secretBoardSummary: '更新私密备忘',
+    boardUpdate: 'clean-public-board',
+    boardSummary: '清理无关旧内容',
+    cliSessionUpdate: { route: secJob.route, sessionId: 'must-not-persist' },
+  });
+  const secCompleteEvt = await secretStream.waitForEvent(e => e.event === 'complete' && e.data.runId === secJob.runId);
+  assert.equal(secCompleteEvt.data.secretBoard?.content, 'private-memo-v2');
+  assert.equal(secCompleteEvt.data.board?.content, 'clean-public-board');
+  const normCompleteEvt = await normalStream.waitForEvent(e => e.event === 'complete' && e.data.runId === secJob.runId);
+  assert.equal('secretBoard' in normCompleteEvt.data, false);
+  assert.equal(normCompleteEvt.data.board?.content, 'clean-public-board');
+  assert.doesNotMatch(JSON.stringify(normalStream.events), /private-memo-v2|cleaned-and-saved/);
+
+  // 验证普通板历史不含私密 runId/messageId
+  const normalHistory = await api('board/history');
+  const lastCommit = normalHistory.ledger.commits.at(-1);
+  assert.equal(lastCommit.summary, '清理无关旧内容');
+  assert.equal(lastCommit.writer.kind, 'assistant');
+  assert.equal(lastCommit.sourceRef, undefined);
+  assert.doesNotMatch(JSON.stringify(normalHistory), new RegExp(secJob.runId));
+
+  // 验证私密板历史独立且支持版本恢复（带 includeSecret=1）
+  const secretHistory = await api('board/history?scope=secret&includeSecret=1');
+  assert.equal(secretHistory.version, 2);
+  assert.equal(secretHistory.ledger.commits.length, 2);
+  const restored = await api('board/restore', { scope: 'secret', includeSecret: true, version: 1, ifVersion: 2 }, 200, 'POST');
+  assert.equal(restored.board.version, 3);
+  assert.equal(restored.board.content, 'private-memo-v1');
+
+  // 8. 验证 session 版本号推进且 cliSessions 仍为空
+  const persisted = vault.readDecrypted(assistantSessionKey());
+  assert.equal(persisted.lastSeenSecretBoardVersion, 2);
+  assert.equal(persisted.lastSeenBoardVersion, 2);
+  assert.deepEqual(persisted.cliSessions, {});
+
+  // 9. 验证后台 Compact 仍严格脱敏且不带 secretBoard（先消化待脱敏任务，再领取 compact）
+  const { job: desensJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(desensJob.kind, 'desensitize');
+  await api('runner/complete', {
+    runId: desensJob.runId, kind: 'desensitize', targetRunId: secJob.runId, status: 'done',
+    desensitizeUpdate: { items: desensJob.targetIds.map(id => ({ id, redactedContent: '其他私人话题' })) },
+  });
+  await api('compact', {});
+  const { job: compactJob } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(compactJob.kind, 'compact');
+  assert.equal('secretBoard' in compactJob, false);
+  assert.doesNotMatch(JSON.stringify(compactJob), /previous-secret-question|private-memo|cleaned-and-saved|follow-up-secret/);
+  await api('runner/complete', { runId: compactJob.runId, kind: 'compact', status: 'canceled' });
+  void pubTurn; void secTurn;
 });

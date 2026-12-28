@@ -36,7 +36,7 @@ from .context import (
     background_plan, board_changes_block,
     build_compact_prompt,
     build_prompt_plan,
-    extract_board_update,
+    extract_board_updates,
     extract_file_summaries,
     SummaryDeltaFilter,
     extract_compact_summary,
@@ -625,6 +625,9 @@ class BeatsDaemon:
                 )
 
         background = job.get('kind') in ('worker', 'demoted')
+        is_secret_turn = bool(job.get("secret"))
+        secret_board_doc = job.get("secretBoard") if is_secret_turn and isinstance(job.get("secretBoard"), dict) else None
+        secret_board_changes = job.get("secretBoardExternalChanges") if is_secret_turn else None
         plan = background_plan(job, effective_route, job['cwd']) if background else build_prompt_plan(
             **self.prompt_options,
             route=effective_route,
@@ -633,7 +636,10 @@ class BeatsDaemon:
             session_doc=session_doc,
             board_doc=board_doc,
             board_external_changes=job.get("boardExternalChanges"),
-            force_new_session=bool(job.get("forceNewSession") or job.get("secret")),
+            is_secret_turn=is_secret_turn,
+            secret_board_doc=secret_board_doc,
+            secret_board_external_changes=secret_board_changes,
+            force_new_session=bool(job.get("forceNewSession") or is_secret_turn),
             staged_attachments=staged_attachments,
         )
         self._log(
@@ -764,6 +770,9 @@ class BeatsDaemon:
                     **self.prompt_options, route=effective_route, user_text=user_text, run_id=run_id,
                     session_doc=session_doc, board_doc=board_doc, force_new_session=True,
                     board_external_changes=job.get("boardExternalChanges"),
+                    is_secret_turn=is_secret_turn,
+                    secret_board_doc=secret_board_doc,
+                    secret_board_external_changes=secret_board_changes,
                     staged_attachments=staged_attachments,
                 )
                 res = await run_plan(plan)
@@ -773,9 +782,9 @@ class BeatsDaemon:
 
         if cancel.is_set():
             res.status = "canceled"
-        # Accept either trailer order; board_update normally comes last.
+        # Accept either trailer order; board_update and secret_board_update may both appear in any order.
         content, summaries = extract_file_summaries(res.content or "", staged_attachments)
-        clean_content, board_update, board_summary = extract_board_update(content)
+        clean_content, board_update, board_summary, secret_board_update, secret_board_summary = extract_board_updates(content)
         if not summaries:
             clean_content, summaries = extract_file_summaries(clean_content, staged_attachments)
         if fallback_notice and clean_content and not clean_content.startswith("> [安全额度保护"):
@@ -800,6 +809,8 @@ class BeatsDaemon:
         decision = re.fullmatch(r'<need_input>(.*?)</need_input>', clean_content.strip(), re.S)
         if decision and (background or job.get('demoted')):
             clean_content = decision[1].strip()
+        allow_board_update = res.status == "done" and not (background or job.get("demoted"))
+        allow_secret_board_update = allow_board_update and is_secret_turn
         await self.bff.post(
             "complete",
             {
@@ -813,8 +824,10 @@ class BeatsDaemon:
                 "routeLabel": effective_route.label,
                 "cliSessionUpdate": cli_session_update,
                 "needInput": bool(decision),
-                "boardUpdate": board_update if res.status == "done" and not (job.get("secret") or background or job.get("demoted")) else None,
-                "boardSummary": board_summary if res.status == "done" else None,
+                "boardUpdate": board_update if allow_board_update else None,
+                "boardSummary": board_summary if allow_board_update else None,
+                "secretBoardUpdate": secret_board_update if allow_secret_board_update else None,
+                "secretBoardSummary": secret_board_summary if allow_secret_board_update else None,
                 "usage": res.usage,
             },
             timeout=25.0,

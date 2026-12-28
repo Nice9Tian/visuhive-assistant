@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { assistantShareboardKey, assistantSessionKey } from '../../assistant/src/protocol/index.ts';
+import { assistantSecretboardKey, assistantShareboardKey, assistantSessionKey } from '../../assistant/src/protocol/index.ts';
 import { startAiDeskWorld } from '../../web/test/helpers.mjs';
 
 const bin = fileURLToPath(new URL('../assistant/bin/assistant-runner', import.meta.url));
@@ -153,6 +153,91 @@ test('real runner: stream + Board, cancel process group, trigger due schedule', 
   await assert.rejects(readFile(join(dir, '.local/share/opencode/storage/session/demo/ses_demo.json')), { code: 'ENOENT' });
   await assert.rejects(readFile(join(work, 'temp/inbox', locked.runId, 'private.png')), { code: 'ENOENT' });
   assert.doesNotMatch(f.logs, /private-demo|sensitive answer/);
+});
+
+const dualBoardCli = String.raw`#!/usr/bin/env python3
+import json, os, pathlib, sys
+prompt = sys.stdin.read()
+def emit(text):
+    print(json.dumps({'type':'text', 'sessionID':'ses_priv', 'part':{'text':text}}), flush=True)
+if '候选：' in prompt:
+    emit('一般信息咨询')
+elif 'reverse-order' in prompt:
+    assert '-s' not in sys.argv
+    assert 'secret-board-v2' in prompt
+    assert 'public-board-clean' in prompt
+    assert 'clean-and-remember' in prompt
+    assert '已清理并记录。' in prompt
+    log = pathlib.Path.home() / '.local/share/opencode/storage/session/demo/ses_priv.json'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(prompt)
+    emit(
+        '反向双块。\n'
+        '<board_update summary="同步公开">public-board-v3</board_update>\n'
+        '<secret_board_update summary="更新私密">secret-board-v3</secret_board_update>'
+    )
+elif 'clean-and-remember' in prompt:
+    assert '-s' not in sys.argv
+    assert '## 私密态势板 (Private Board，仅私密模式可见)' in prompt
+    assert '## 普通态势板 (Public Board，普通模式及跨助手可见)' in prompt
+    assert 'secret-board-seed' in prompt
+    assert 'prior-secret-question' in prompt
+    assert 'prior-secret-summary' in prompt
+    assert 'public-board-leaked' in prompt
+    log = pathlib.Path.home() / '.local/share/opencode/storage/session/demo/ses_priv.json'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(prompt)
+    emit(
+        '已清理并记录。\n'
+        '<secret_board_update summary="保存私密">secret-board-v2</secret_board_update>\n'
+        '<board_update summary="清理泄露">public-board-clean</board_update>'
+    )
+else:
+    raise AssertionError('unexpected prompt: ' + prompt[:200])
+`;
+
+test('real runner: 私密轮解密上下文 + 双板任意顺序提取剥离 + 不回写 cliSessions 且擦除缓存', async t => {
+  const f = await fixture(t, dualBoardCli);
+  const { dir, api, reply, until, world } = f;
+  world.vault.seed(assistantShareboardKey(), { text: 'public-board-leaked', updatedAt: '2026-12-28T10:00:00Z' });
+  world.vault.seed(assistantSecretboardKey(), { text: 'secret-board-seed', updatedAt: '2026-12-28T10:00:00Z' });
+  world.vault.seed(assistantSessionKey(), {
+    messages: [
+      { id: 'pq', runId: 'rp', role: 'user', content: 'prior-secret-question', secret: true },
+      { id: 'pa', runId: 'rp', role: 'assistant', content: 'prior-secret-answer', secret: true, status: 'done',
+        fileSummaries: [{ fileId: 'file_abcd1234', summary: 'prior-secret-summary' }] },
+    ],
+  });
+
+  const turn1 = await api('messages', { content: 'clean-and-remember', secret: true });
+  const r1 = reply(turn1.runId);
+  await until(s => ['done', 'error'].includes(r1(s)?.desensitizeStatus));
+  assert.equal(r1(await api('state?includeSecret=1')).content, '已清理并记录。');
+  assert.equal(world.vault.readDecrypted(assistantSecretboardKey()).text, 'secret-board-v2');
+  assert.equal(world.vault.readDecrypted(assistantShareboardKey()).text, 'public-board-clean');
+  assert.deepEqual(world.vault.readDecrypted(assistantSessionKey()).cliSessions, {});
+  await assert.rejects(readFile(join(dir, '.local/share/opencode/storage/session/demo/ses_priv.json')), { code: 'ENOENT' });
+
+  const turn2 = await api('messages', { content: 'reverse-order', secret: true });
+  const r2 = reply(turn2.runId);
+  await until(s => ['done', 'error'].includes(r2(s)?.desensitizeStatus));
+  assert.equal(r2(await api('state?includeSecret=1')).content, '反向双块。');
+  assert.equal(world.vault.readDecrypted(assistantSecretboardKey()).text, 'secret-board-v3');
+  assert.equal(world.vault.readDecrypted(assistantShareboardKey()).text, 'public-board-v3');
+  assert.deepEqual(world.vault.readDecrypted(assistantSessionKey()).cliSessions, {});
+  await assert.rejects(readFile(join(dir, '.local/share/opencode/storage/session/demo/ses_priv.json')), { code: 'ENOENT' });
+
+  // Normal history/state never exposes secret board or secret messages
+  const normalState = await api('state');
+  assert.equal('secretBoard' in normalState, false);
+  assert.doesNotMatch(JSON.stringify(normalState), /secret-board-|prior-secret-/);
+  const histRes = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/history`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ query: 'prior-secret', includeSecret: true }),
+  });
+  assert.equal(histRes.status, 200);
+  assert.equal((await histRes.json()).total, 0);
 });
 
 // Only the vendor binary is replaced. Subprocesses, the MCP stdio transport,
