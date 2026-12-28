@@ -204,7 +204,7 @@ class NecoDriveApiClient:
                     )
         except Exception:
             try:
-                self._request_json("POST", f"/api/ai-desk/mcp-blobs/upload-abort/{q_up}", {})
+                self._request_json("DELETE", f"/api/ai-desk/mcp-blobs/uploads/{q_up}")
             except Exception:
                 pass
             raise

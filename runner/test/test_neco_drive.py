@@ -141,6 +141,16 @@ class FakeBffServer:
 
                 self._send_json(404, {"error": "not-found"})
 
+            def do_DELETE(self):
+                if not self._check_auth():
+                    return
+                prefix = "/api/ai-desk/mcp-blobs/uploads/"
+                if self.path.startswith(prefix):
+                    outer.cache_uploads.pop(urllib.parse.unquote(self.path[len(prefix):]), None)
+                    self._send_json(200, {"ok": True})
+                    return
+                self._send_json(404, {"error": "not-found"})
+
             def do_PUT(self):
                 if not self._check_auth():
                     return
@@ -323,6 +333,15 @@ class TestDaemonAndImporter(unittest.TestCase):
         )
         self.assertFalse(res_large["cached"])
         self.assertNotIn("cacheUpload", self.server.registered_imports[1])
+
+    def test_abort_partial_cache_upload_on_short_read(self):
+        path = os.path.join(self.tmp.name, "short.bin")
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 1024)
+        with self.assertRaisesRegex(IOError, "提前结束"):
+            self.api.upload_cache_blob(path, "short.bin", "application/octet-stream", 1025)
+        self.assertEqual(self.server._upload_seq, 1)
+        self.assertEqual(self.server.cache_uploads, {})
 
     def test_external_tier_rejected_cleanly(self):
         self.server.reject_tier = True
