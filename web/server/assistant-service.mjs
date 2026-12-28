@@ -29,6 +29,7 @@ import {
   DEFAULT_ASSISTANT_AGENT_ID,
   assistantSessionKey,
   assistantShareboardKey,
+  assistantSecretboardKey,
   normalizeAssistantAgentId,
   normalizeAssistantSessionDoc,
   normalizeTrackedBoardDoc,
@@ -244,7 +245,10 @@ export function createAssistantService({
         pendingPostRollbacks: new Set(),
         schedulesRevision: 0,
         cacheRevision: 0,
-        boardLock: Promise.resolve(),
+        boardLocks: {
+          normal: Promise.resolve(),
+          secret: Promise.resolve(),
+        },
         claimLock: Promise.resolve(),
       };
       agents.set(agentId, bucket);
@@ -285,6 +289,7 @@ export function createAssistantService({
     const frames = new Map();
     for (const client of [...bucket.sseClients]) {
       const reveal = client.includeSecret;
+      if (!reveal && eventName === 'secret_board_updated') continue;
       if (!reveal && (eventName === 'status' || eventName === 'delta')
         && bucket.liveRuns.get(payload.runId)?.secret) continue;
       if (!frames.has(reveal)) {
@@ -292,8 +297,15 @@ export function createAssistantService({
         if (eventName === 'turn_created') {
           const [userMessage, assistantMessage] = projectAssistantMessages([payload.userMessage, payload.assistantMessage], reveal);
           data = { ...payload, userMessage, assistantMessage };
-        } else if (eventName === 'complete' && payload.message) {
-          data = { ...payload, message: projectAssistantMessages([payload.message], reveal)[0] };
+        } else if (eventName === 'complete') {
+          data = { ...payload };
+          if (payload.message) {
+            data.message = projectAssistantMessages([payload.message], reveal)[0];
+          }
+          if (!reveal) {
+            delete data.secretBoard;
+            delete data.secretBoardSkipped;
+          }
         } else if (eventName === 'messages_secret_changed') {
           data = { ...payload, messages: projectAssistantMessages(payload.messages, reveal) };
         }
@@ -429,22 +441,53 @@ export function createAssistantService({
     throw new HttpError(409, 'conflict', 'Assistant 会话并发更新冲突，请重试。');
   }
 
+  function normalizeBoardScope(raw) {
+    if (raw === undefined || raw === null || raw === '' || raw === 'normal') return 'normal';
+    if (raw === 'secret') return 'secret';
+    throw new HttpError(400, 'bad-board-scope', 'scope 必须为 normal 或 secret。');
+  }
+
+  function resolveBoardScope(req, body) {
+    const queryScope = getRequestSearchParams(req).get('scope');
+    const hasBodyScope = body && Object.hasOwn(body, 'scope') && body.scope !== undefined && body.scope !== null && body.scope !== '';
+    const hasQueryScope = queryScope !== null && queryScope !== '';
+    const normalizedQuery = hasQueryScope ? normalizeBoardScope(queryScope) : null;
+    const normalizedBody = hasBodyScope ? normalizeBoardScope(body.scope) : null;
+    if (normalizedQuery && normalizedBody && normalizedQuery !== normalizedBody) {
+      throw new HttpError(400, 'bad-board-scope', 'scope 参数不一致。');
+    }
+    return normalizedQuery ?? normalizedBody ?? 'normal';
+  }
+
+  function assertSecretBoardAccess(req, body, scope) {
+    if (scope !== 'secret') return;
+    const includeSecret = getRequestSearchParams(req).get('includeSecret') === '1'
+      || Boolean(body && body.includeSecret === true);
+    if (!includeSecret) {
+      throw new HttpError(403, 'forbidden-secret-board', '请先开启私密模式。');
+    }
+  }
+
   // Vault data keys include .json (and use that exact AAD); ledger item ids do not.
-  function boardStore(auth) {
-    const key = assistantShareboardKey(auth.agentId);
+  function boardStore(auth, scope = 'normal') {
+    const normalizedScope = normalizeBoardScope(scope);
+    const key = normalizedScope === 'secret'
+      ? assistantSecretboardKey(auth.agentId)
+      : assistantShareboardKey(auth.agentId);
     const itemId = key.slice(0, -'.json'.length);
     const store = makeBffHistoryStore(auth);
     return {
-      ...store, key, itemId,
+      ...store, key, itemId, scope: normalizedScope,
       versions: () => store.versions(key),
       version: (_, n) => store.version(key, n),
     };
   }
 
-  function withBoardLock(auth, fn) {
+  function withBoardLock(auth, fn, scope = 'normal') {
+    const normalizedScope = normalizeBoardScope(scope);
     const bucket = getBucket(auth);
-    const next = bucket.boardLock.then(() => fn(boardStore(auth)));
-    bucket.boardLock = next.catch(() => {});
+    const next = bucket.boardLocks[normalizedScope].then(() => fn(boardStore(auth, normalizedScope)));
+    bucket.boardLocks[normalizedScope] = next.catch(() => {});
     return next;
   }
 
@@ -482,7 +525,8 @@ export function createAssistantService({
   async function loadBoard(auth, store) {
     const nowIso = new Date(now()).toISOString();
     let snap = await store.read(store.key);
-    if (!snap.exists && !snap.version && auth.agentId === DEFAULT_ASSISTANT_AGENT_ID) {
+    // Legacy assistant_board.json migrates ONLY to the normal shareboard, never to secretboard.
+    if (store.scope === 'normal' && !snap.exists && !snap.version && auth.agentId === DEFAULT_ASSISTANT_AGENT_ID) {
       const old = await store.read(ASSISTANT_BOARD_KEY);
       if (old.exists) {
         if (typeof old.payload?.content !== 'string' && typeof old.payload?.text !== 'string') {
@@ -502,11 +546,14 @@ export function createAssistantService({
       }
     }
     if (snap.exists && typeof snap.payload?.text !== 'string' && typeof snap.payload?.content !== 'string') {
-      throw new VaultUnreadableError('Assistant 态势板文档格式异常。', 'corrupt');
+      throw new VaultUnreadableError(
+        store.scope === 'secret' ? 'Assistant 私密态势板文档格式异常。' : 'Assistant 态势板文档格式异常。',
+        'corrupt',
+      );
     }
     const board = publicBoard(normalizeTrackedBoardDoc(snap.payload, nowIso), snap.version);
     // A crash between these independent CAS writes must not turn migration into an external edit.
-    if (board.version === 1 && board.updatedBy?.kind === 'migration' && !getBucket(auth).migrationAligned) {
+    if (store.scope === 'normal' && board.version === 1 && board.updatedBy?.kind === 'migration' && !getBucket(auth).migrationAligned) {
       await boardLedger(store, board);
       await updateSessionWithRetry(auth, session => {
         if (session.lastSeenBoardVersion >= board.version) return { skipWrite: true };
@@ -517,11 +564,11 @@ export function createAssistantService({
     return board;
   }
 
-  function readBoardSafe(auth) {
-    return withBoardLock(auth, store => loadBoard(auth, store));
+  function readBoardSafe(auth, scope = 'normal') {
+    return withBoardLock(auth, store => loadBoard(auth, store), scope);
   }
 
-  function updateBoardWithRetry(auth, { text, summary, ifVersion, writer, sourceRef, restoreVersion }) {
+  function updateBoardWithRetry(auth, { scope = 'normal', text, summary, ifVersion, writer, sourceRef, restoreVersion }) {
     return withBoardLock(auth, async store => {
       for (let attempt = 0; ; attempt++) {
         const prev = await loadBoard(auth, store);
@@ -550,34 +597,52 @@ export function createAssistantService({
         await recordBoard(store, board, prev);
         return board;
       }
-    });
+    }, scope);
   }
 
-  async function jobBoard(auth, bucket, session) {
-    return withBoardLock(auth, async store => {
+  async function buildBoardExternalChanges(store, board, fromVersion) {
+    const toVersion = board.version;
+    if (toVersion <= fromVersion) return null;
+    const ledger = await boardLedger(store, board);
+    const commits = [];
+    let base = fromVersion;
+    let text = reconstructVersion(ledger, base)?.payload.text ?? '';
+    for (const c of ledger.commits) {
+      if (c.version <= fromVersion || c.version > toVersion) continue;
+      const rec = reconstructVersion(ledger, c.version);
+      if (!rec) continue;
+      const diff = computeDocDiff(text, rec.payload.text, { fromVersion: base, toVersion: c.version }).unified;
+      commits.push({ version: c.version, createdAt: c.updatedAt, writer: c.writer, summary: c.summary, diff });
+      base = c.version;
+      text = rec.payload.text;
+    }
+    return { fromVersion, toVersion, commits, latestText: board.text };
+  }
+
+  async function jobBoard(auth, bucket, session, { includeSecret = false } = {}) {
+    const fields = await withBoardLock(auth, async store => {
       const board = await loadBoard(auth, store);
       if (bucket.migrationAligned) session.lastSeenBoardVersion = Math.max(1, session.lastSeenBoardVersion);
       const fromVersion = session.lastSeenBoardVersion;
-      const toVersion = board.version;
-      const fields = { agentId: auth.agentId, board };
-      if (toVersion > fromVersion) {
-        const ledger = await boardLedger(store, board);
-        const commits = [];
-        let base = fromVersion;
-        let text = reconstructVersion(ledger, base)?.payload.text ?? '';
-        for (const c of ledger.commits) {
-          if (c.version <= fromVersion || c.version > toVersion) continue;
-          const rec = reconstructVersion(ledger, c.version);
-          if (!rec) continue;
-          const diff = computeDocDiff(text, rec.payload.text, { fromVersion: base, toVersion: c.version }).unified;
-          commits.push({ version: c.version, createdAt: c.updatedAt, writer: c.writer, summary: c.summary, diff });
-          base = c.version;
-          text = rec.payload.text;
-        }
-        fields.boardExternalChanges = { fromVersion, toVersion, commits, latestText: board.text };
-      }
-      return fields;
-    });
+      const changes = await buildBoardExternalChanges(store, board, fromVersion);
+      const result = { agentId: auth.agentId, board };
+      if (changes) result.boardExternalChanges = changes;
+      return result;
+    }, 'normal');
+
+    if (includeSecret) {
+      const secretFields = await withBoardLock(auth, async store => {
+        const secretBoard = await loadBoard(auth, store);
+        const fromVersion = Number(session.lastSeenSecretBoardVersion) || 0;
+        const changes = await buildBoardExternalChanges(store, secretBoard, fromVersion);
+        const result = { secretBoard };
+        if (changes) result.secretBoardExternalChanges = changes;
+        return result;
+      }, 'secret');
+      Object.assign(fields, secretFields);
+    }
+
+    return fields;
   }
 
   function schedulesKey({ agentId }) {
@@ -916,15 +981,16 @@ export function createAssistantService({
         promote(session);
         // Prepare all fallible job inputs before persisting the claim. On CAS retry
         // recompute from the winning session (including any migration watermark).
-        const fields = await jobBoard(auth, bucket, session);
-        const schedules = await readActiveSchedulesForRunner(auth);
         const userMsg = session.messages.find(
           (u) => u.role === 'user' && u.runId === candidate.runId,
         );
-        if (candidate.secret || userMsg?.secret) {
-          if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '保密任务须由内部 Runner 处理。');
+        const isSecret = Boolean(userMsg?.secret || candidate.secret);
+        if (isSecret) {
+          if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '私密任务须由内部 Runner 处理。');
           session.cliSessions = {};
         }
+        const fields = await jobBoard(auth, bucket, session, { includeSecret: isSecret });
+        const schedules = await readActiveSchedulesForRunner(auth);
         candidate.status = 'running';
         candidate.claimedAt = nowIso;
         if (!candidate.statusDetail || candidate.statusDetail === '等待 Runner 接单…') {
@@ -939,7 +1005,7 @@ export function createAssistantService({
           triggerSource: candidate.triggerSource || userMsg?.triggerSource || undefined,
           scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
           scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
-          secret: Boolean(userMsg?.secret || candidate.secret),
+          secret: isSecret,
           userMessage: userInput(session, candidate.runId),
         };
         return { claimedTurn, fields, schedules, ...inbox };
@@ -961,6 +1027,9 @@ export function createAssistantService({
         clearLiveRun(bucket, claimedTurn.runId);
         bucket.liveRuns.set(claimedTurn.runId, {
           boardVersion: sessionOutcome.fields.board.version,
+          ...(claimedTurn.secret && sessionOutcome.fields.secretBoard
+            ? { secretBoardVersion: sessionOutcome.fields.secretBoard.version }
+            : {}),
           runId: claimedTurn.runId,
           kind: 'turn',
           legacy: runnerInfo?.activeRunId !== undefined && !runnerInfo?.concurrent,
@@ -1012,7 +1081,7 @@ export function createAssistantService({
           secret: claimedTurn.secret,
           ...(claimedTurn.secret ? { attachmentGrant: bucket.liveRuns.get(claimedTurn.runId).attachmentGrant } : {}),
           userMessage: claimedTurn.userMessage,
-          session: interactContext(sessionOutcome.session, bucket),
+          session: interactContext(sessionOutcome.session, bucket, { includeSecret: claimedTurn.secret }),
           interactEpoch: sessionOutcome.session.interactEpoch,
           runGrant: bucket.liveRuns.get(claimedTurn.runId).grant,
           ...sessionOutcome.fields,
@@ -1366,18 +1435,22 @@ export function createAssistantService({
         }
         let updatedBoard = null;
         let boardSkipped = null;
+        let updatedSecretBoard = null;
+        let secretBoardSkipped = null;
         // Only acknowledge what this job actually received, never a more recent Web edit.
         const acknowledged = status === 'done' ? live?.boardVersion : undefined;
-        const hasUpdate = !sensitive && status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
+        const hasUpdate = status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
         if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
         else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
         else if (hasUpdate) {
           const { agentId } = auth;
           try {
             updatedBoard = await updateBoardWithRetry(auth, {
+              scope: 'normal',
               text: body.boardUpdate, summary: body.boardSummary, ifVersion: acknowledged,
               writer: { kind: 'assistant', agentId },
-              sourceRef: { agentId, runId, messageId: live.assistantMessageId },
+              // Never record secret turn run/message IDs in public board history metadata.
+              ...(sensitive ? {} : { sourceRef: { agentId, runId, messageId: live.assistantMessageId } }),
             });
           } catch (err) {
             // A concurrent edit wins. Still finish the turn; the next job will receive that diff.
@@ -1385,11 +1458,35 @@ export function createAssistantService({
             boardSkipped = err.code;
           }
         }
+        const acknowledgedSecret = sensitive && status === 'done' ? live?.secretBoardVersion : undefined;
+        const hasSecretUpdate = sensitive && status === 'done' && typeof body.secretBoardUpdate === 'string' && body.secretBoardUpdate.trim();
+        if (hasSecretUpdate && acknowledgedSecret === undefined) secretBoardSkipped = 'unconfirmed-version';
+        else if (hasSecretUpdate && body.secretBoardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) secretBoardSkipped = 'board-too-large';
+        else if (hasSecretUpdate) {
+          const { agentId } = auth;
+          try {
+            updatedSecretBoard = await updateBoardWithRetry(auth, {
+              scope: 'secret',
+              text: body.secretBoardUpdate, summary: body.secretBoardSummary, ifVersion: acknowledgedSecret,
+              writer: { kind: 'assistant', agentId },
+              sourceRef: { agentId, runId, messageId: live.assistantMessageId },
+            });
+          } catch (err) {
+            if (err.code !== 'board-conflict') throw err;
+            secretBoardSkipped = err.code;
+          }
+        }
         const sessionRes = await updateSessionWithRetry(auth, (session) => {
           const front = foreground(session);
           if (front?.runId !== runId || front.status !== 'running') return { skipWrite: true };
           if (acknowledged !== undefined) {
             session.lastSeenBoardVersion = Math.max(session.lastSeenBoardVersion, updatedBoard?.version ?? acknowledged);
+          }
+          if (acknowledgedSecret !== undefined) {
+            session.lastSeenSecretBoardVersion = Math.max(
+              Number(session.lastSeenSecretBoardVersion) || 0,
+              updatedSecretBoard?.version ?? acknowledgedSecret,
+            );
           }
           let updatedMessage = null;
 
@@ -1511,6 +1608,10 @@ export function createAssistantService({
 
         clearLiveRun(bucket, runId);
 
+        if (updatedSecretBoard) {
+          broadcastSse(bucket, 'secret_board_updated', { board: updatedSecretBoard });
+        }
+
         broadcastSse(bucket, 'complete', {
           runId,
           kind,
@@ -1519,11 +1620,17 @@ export function createAssistantService({
           compactSummary: sessionRes.session.compactSummary,
           compactCursor: sessionRes.session.compactCursor,
           board: updatedBoard,
+          ...(updatedSecretBoard ? { secretBoard: updatedSecretBoard } : {}),
           ...(boardSkipped ? { boardSkipped } : {}),
+          ...(secretBoardSkipped ? { secretBoardSkipped } : {}),
         });
 
         publishPool(bucket, sessionRes);
-        return boardSkipped ? { ok: true, boardSkipped } : { ok: true };
+        return {
+          ok: true,
+          ...(boardSkipped ? { boardSkipped } : {}),
+          ...(secretBoardSkipped ? { secretBoardSkipped } : {}),
+        };
       });
     });
 
@@ -1881,16 +1988,19 @@ export function createAssistantService({
     const sessionToken = requireSessionToken(req);
     const searchParams = getRequestSearchParams(req);
     const limit = parseMessagePageLimit(searchParams.get('limit'));
+    const includeSecret = searchParams.get('includeSecret') === '1';
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req);
       const bucket = getBucket(auth);
       await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
-      const board = await readBoardSafe(auth);
-      const [sessionSnap, schedulesSnap] = await Promise.all([
+      // Migrate normal board before reading session so lastSeenBoardVersion is already aligned.
+      const board = await readBoardSafe(auth, 'normal');
+      const [secretBoard, sessionSnap, schedulesSnap] = await Promise.all([
+        includeSecret ? readBoardSafe(auth, 'secret') : Promise.resolve(null),
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
-      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, includeSecret);
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
       const pagedSession = {
         ...overlaidSession,
@@ -1909,6 +2019,7 @@ export function createAssistantService({
         totalMessages: page.total,
         oldestMessageId: page.oldestMessageId,
         board,
+        ...(includeSecret && secretBoard ? { secretBoard } : {}),
         schedules: schedulesSnap.doc.items,
         schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
         routes: getEffectiveRoutes(bucket),
@@ -1946,16 +2057,19 @@ export function createAssistantService({
     const sessionToken = requireSessionToken(req);
     const searchParams = getRequestSearchParams(req);
     const limit = parseMessagePageLimit(searchParams.get('limit'));
+    const includeSecret = searchParams.get('includeSecret') === '1';
     const initCtx = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req);
       const bucket = getBucket(auth);
       await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
-      const board = await readBoardSafe(auth);
-      const [sessionSnap, schedulesSnap] = await Promise.all([
+      // Migrate normal board before reading session so lastSeenBoardVersion is already aligned.
+      const board = await readBoardSafe(auth, 'normal');
+      const [secretBoard, sessionSnap, schedulesSnap] = await Promise.all([
+        includeSecret ? readBoardSafe(auth, 'secret') : Promise.resolve(null),
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
-      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, searchParams.get('includeSecret') === '1');
+      const overlaidSession = overlayLiveRunsOnSession(sessionSnap.session, bucket, includeSecret);
       const page = sliceSessionMessagesPage(overlaidSession.messages, { limit });
       const pagedSession = {
         ...overlaidSession,
@@ -1975,6 +2089,7 @@ export function createAssistantService({
           totalMessages: page.total,
           oldestMessageId: page.oldestMessageId,
           board,
+          ...(includeSecret && secretBoard ? { secretBoard } : {}),
           schedules: schedulesSnap.doc.items,
           schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
           routes: getEffectiveRoutes(bucket),
@@ -2155,7 +2270,7 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-secret-flag', 'secret 必须是布尔值。');
     }
     const reveal = body.includeSecret === true || getRequestSearchParams(req).get('includeSecret') === '1';
-    if (!body.secret && !reveal) throw new HttpError(403, 'secret-view-required', '请先开启保密模式。');
+    if (!body.secret && !reveal) throw new HttpError(403, 'secret-view-required', '请先开启私密模式。');
     const selectors = ['messageId', 'messageIds', 'runId'].filter(key => Object.hasOwn(body, key));
     const ids = Array.isArray(body.messageIds) ? [...new Set(body.messageIds)] : [];
     const valid = s => typeof s === 'string' && s.trim();
@@ -2303,7 +2418,7 @@ export function createAssistantService({
         // Never mix privacy domains, reuse a disposable CLI, or silently reroute
         // work already claimed by a pre-pool (serial) runner.
         if (active && (active.secret || body.secret || live?.legacy)) {
-          throw new HttpError(409, 'run-in-progress', '请等待保密回合或旧版 Runner 完成。');
+          throw new HttpError(409, 'run-in-progress', '请等待私密回合或旧版 Runner 完成。');
         }
 
         const route = requestedRoute
@@ -2773,14 +2888,16 @@ export function createAssistantService({
 
   async function handleGetBoard(req, res, history) {
     const sessionToken = requireSessionToken(req);
+    const scope = resolveBoardScope(req, null);
+    assertSecretBoardAccess(req, null, scope);
     const result = await withVaultAuth(sessionToken, async baseAuth => {
       const auth = scopedAuth(baseAuth, req);
       return withBoardLock(auth, async store => {
         const board = await loadBoard(auth, store);
-        if (!history) return { ok: true, board };
+        if (!history) return { ok: true, scope, board };
         const ledger = await boardLedger(store, board, { readOnly: true });
-        return { ok: true, version: board.version, ledger };
-      });
+        return { ok: true, scope, version: board.version, ledger };
+      }, scope);
     });
     sendJson(res, 200, result);
   }
@@ -2789,6 +2906,8 @@ export function createAssistantService({
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 128 * 1024);
     if (!isPlainObject(body)) throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    const scope = resolveBoardScope(req, body);
+    assertSecretBoardAccess(req, body, scope);
     const text = 'text' in body ? body.text : body.content;
     if (restore) {
       if (!Number.isSafeInteger(body.version) || body.version < 1) throw new HttpError(400, 'bad-version', 'version 必须为正整数。');
@@ -2804,12 +2923,13 @@ export function createAssistantService({
     const result = await withVaultAuth(sessionToken, async baseAuth => {
       const auth = scopedAuth(baseAuth, req, body);
       const board = await updateBoardWithRetry(auth, {
+        scope,
         text, ifVersion: body.ifVersion, restoreVersion: restore ? body.version : undefined,
         summary: body.summary || (restore ? `恢复态势板 v${body.version}` : ''),
         writer: { kind: 'user', name: 'AI Desk Web', ...(auth.loginId ? { loginId: auth.loginId } : {}) },
       });
-      broadcastSse(getBucket(auth), 'board_updated', { board });
-      return { ok: true, board };
+      broadcastSse(getBucket(auth), scope === 'secret' ? 'secret_board_updated' : 'board_updated', { board });
+      return { ok: true, scope, board };
     });
     sendJson(res, 200, result);
   }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  assistantMailboxKey, assistantSessionKey, assistantShareboardKey, assistantSysctxKey,
+  assistantMailboxKey, assistantSecretboardKey, assistantSessionKey, assistantShareboardKey, assistantSysctxKey,
   normalizeAssistantAgentId, normalizeAssistantSessionDoc, normalizeTrackedBoardDoc,
   projectSessionForRunner, secretPlaceholder, ASSISTANT_TOPICS,
   ASSISTANT_BOARD_KEY,
@@ -551,7 +551,7 @@ test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析',
   const emptySession = createEmptyAssistantSession('2026-12-26T00:00:00.000Z');
   assert.deepEqual(emptySession, {
     agentId: 'cloud-main', interactEpoch: 1, compactSnapshotMsgId: null, pendingBase: null,
-    activeBackgrounds: [], handoffInbox: [], pendingContextSync: [], lastSeenBoardVersion: 0, lastDreamedMessageId: null,
+    activeBackgrounds: [], handoffInbox: [], pendingContextSync: [], lastSeenBoardVersion: 0, lastSeenSecretBoardVersion: 0, lastDreamedMessageId: null,
     version: 1,
     updatedAt: '2026-12-26T00:00:00.000Z',
     selectedRoute: DEFAULT_ASSISTANT_ROUTE,
@@ -1230,4 +1230,71 @@ test('保密投影是不可逆白名单，不变更原始消息/明细，拒绝�
   assert.equal(session.messages[0]?.content, 'private');
   assert.equal(session.messages[0]?.toolCalls?.[0]?.name, 'private');
   assert.deepEqual(projectSessionForRunner(safe), safe);
+});
+
+test('私密模式协议：assistantSecretboardKey、lastSeenSecretBoardVersion 与未压缩窗口私密投影', () => {
+  assert.equal(assistantSecretboardKey(), 'assistant_secretboard_cloud-main.json');
+  assert.equal(assistantSecretboardKey('win-desk_1'), 'assistant_secretboard_win-desk_1.json');
+  assert.throws(() => assistantSecretboardKey('../bad'), TypeError);
+
+  // 旧文档缺省归一化为 0；非法值/负数归一化为 0；合法正整数保留
+  assert.equal(normalizeAssistantSessionDoc({}).lastSeenSecretBoardVersion, 0);
+  assert.equal(normalizeAssistantSessionDoc({ lastSeenSecretBoardVersion: -3 }).lastSeenSecretBoardVersion, 0);
+  assert.equal(normalizeAssistantSessionDoc({ lastSeenSecretBoardVersion: 1.5 }).lastSeenSecretBoardVersion, 0);
+  assert.equal(normalizeAssistantSessionDoc({ lastSeenSecretBoardVersion: 7 }).lastSeenSecretBoardVersion, 7);
+
+  const session = normalizeAssistantSessionDoc({
+    compactCursor: 2,
+    messages: [
+      {
+        id: 'old_u', runId: 'r_old', role: 'user', content: 'old-secret-text', secret: true,
+        redactedContent: '[保密提问：咨询医疗建议]', desensitizeClaim: { id: 'claim_1', at: 1 },
+      },
+      {
+        id: 'old_a', runId: 'r_old', role: 'assistant', content: 'old-secret-reply', secret: true,
+        redactedContent: '[保密回复：提供健康参考]',
+        fileSummaries: [{ fileId: 'file_old1', summary: 'old-file-summary' }],
+        toolCalls: [{ name: 'old-tool' }],
+      },
+      {
+        id: 'cur_u', runId: 'r_cur', role: 'user', content: 'recent-secret-question', secret: true,
+        desensitizeClaim: { id: 'claim_2', at: 2 },
+        attachments: [{ fileId: 'file_cur1', fileName: 'lab.pdf', mimeType: 'application/pdf', size: 123 }],
+      },
+      {
+        id: 'cur_a', runId: 'r_cur', role: 'assistant', content: 'recent-secret-answer', secret: true,
+        fileSummaries: [{ fileId: 'file_cur1', summary: 'recent-file-summary' }],
+        toolCalls: [{ name: 'visuhive_file_download', status: 'ok' }],
+      },
+      {
+        id: 'pub_u', runId: 'r_pub', role: 'user', content: 'normal-question',
+      },
+    ],
+  });
+  session.recentBackgrounds = [{ bgId: 'bg_1', kind: 'worker' }];
+  session.wakeInput = { runId: 'r_wake', content: 'internal-wake' };
+
+  // 默认投影严格脱敏
+  const redacted = projectSessionForRunner(session);
+  assert.doesNotMatch(JSON.stringify(redacted), /old-secret|recent-secret|recent-file-summary|old-file-summary|desensitizeClaim|recentBackgrounds|wakeInput/);
+
+  // 私密轮投影：仅未压缩窗口 (index >= compactCursor) 保留原文、attachments、fileSummaries、toolCalls；仍裁剪内部字段
+  const revealed = projectSessionForRunner(session, { includeSecret: true });
+  assert.equal(revealed.messages[0]?.content, '[保密提问：咨询医疗建议]');
+  assert.equal(revealed.messages[1]?.content, '[保密回复：提供健康参考]');
+  assert.equal(revealed.messages[1]?.fileSummaries, undefined);
+  assert.equal(revealed.messages[1]?.toolCalls, undefined);
+  assert.equal(revealed.messages[2]?.content, 'recent-secret-question');
+  assert.equal(revealed.messages[2]?.attachments?.[0]?.fileName, 'lab.pdf');
+  assert.equal(revealed.messages[2]?.desensitizeClaim, undefined);
+  assert.equal(revealed.messages[3]?.content, 'recent-secret-answer');
+  assert.equal(revealed.messages[3]?.fileSummaries?.[0]?.summary, 'recent-file-summary');
+  assert.equal(revealed.messages[3]?.toolCalls?.[0]?.name, 'visuhive_file_download');
+  assert.equal(revealed.messages[4]?.content, 'normal-question');
+  assert.equal('recentBackgrounds' in revealed, false);
+  assert.equal('wakeInput' in revealed, false);
+  assert.equal(revealed.pendingBase, null);
+  assert.deepEqual(revealed.pendingContextSync, []);
+  assert.deepEqual(revealed.handoffInbox, []);
+  assert.deepEqual(revealed.activeBackgrounds, []);
 });

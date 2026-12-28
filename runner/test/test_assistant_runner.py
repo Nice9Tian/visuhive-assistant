@@ -22,6 +22,7 @@ from assistant_runner.context import (
     STATIC_LAYER_0,
     build_prompt_plan,
     extract_board_update,
+    extract_board_updates,
     extract_file_summaries,
     build_compact_prompt,
     SummaryDeltaFilter,
@@ -272,6 +273,106 @@ class ContextAndCacheTests(unittest.TestCase):
         # Inline `<compact_summary>` mention before real block
         cs_reply = "关于 `<compact_summary>` 标签：\n<compact_summary>\n真实摘要\n</compact_summary>\n<board_update>B</board_update>"
         self.assertEqual(extract_compact_summary(cs_reply), "真实摘要")
+
+    def test_dual_board_updates_and_secret_prompt_plan(self):
+        # 1. Both blocks: <secret_board_update> then <board_update>
+        raw1 = (
+            "已完成清理并记入私密板。\n"
+            '<secret_board_update summary="记录敏感">私密长期备忘</secret_board_update>\n'
+            '<board_update summary="清理泄露">干净普通板</board_update>\n'
+        )
+        self.assertEqual(
+            extract_board_updates(raw1),
+            ("已完成清理并记入私密板。", "干净普通板", "清理泄露", "私密长期备忘", "记录敏感"),
+        )
+
+        # 2. Reverse order: <board_update> then <secret_board_update>
+        raw2 = (
+            "反向顺序也支持。\n"
+            '<board_update summary="脱敏进展">公开进展</board_update>\n'
+            '<secret_board_update summary="敏感细节">私有详情</secret_board_update>\n'
+        )
+        self.assertEqual(
+            extract_board_updates(raw2),
+            ("反向顺序也支持。", "公开进展", "脱敏进展", "私有详情", "敏感细节"),
+        )
+
+        # 3. Single secret block & fenced mention protection
+        raw3 = (
+            "示例：\n```xml\n<secret_board_update>示例</secret_board_update>\n```\n"
+            '<secret_board_update summary="单块更新">仅私密</secret_board_update>'
+        )
+        cleaned3, pub3, pub_s3, sec3, sec_s3 = extract_board_updates(raw3)
+        self.assertIn("```xml", cleaned3)
+        self.assertIsNone(pub3)
+        self.assertIsNone(pub_s3)
+        self.assertEqual(sec3, "仅私密")
+        self.assertEqual(sec_s3, "单块更新")
+
+        # 4. Inline mentions without trailing block remain intact
+        fenced_only = "说明：使用 `<secret_board_update>` 更新私密板。\n```xml\n<board_update>X</board_update>\n```"
+        self.assertEqual(extract_board_updates(fenced_only), (fenced_only, None, None, None, None))
+
+        # 5. Secret prompt plan injects both boards, both external changes, private rules, and secret fileSummaries
+        ds = resolve_route("opencode:deepseek/deepseek-flash")
+        sdoc = {
+            "interactEpoch": 1,
+            "compactCursor": 0,
+            "cliSessions": {
+                ds.id: {"sessionId": "ses_existing", "lastActiveAt": "2026-12-25T17:00:00Z", "turnCount": 1, "lastSeenMessageId": "m2"},
+            },
+            "messages": [
+                {"id": "m1", "runId": "r1", "role": "user", "content": "历史私密提问", "secret": True},
+                {"id": "m2", "runId": "r1", "role": "assistant", "content": "历史私密回答", "secret": True, "status": "done",
+                 "fileSummaries": [{"fileId": "file_sec1", "summary": "私密文件摘要内容"}]},
+            ],
+        }
+        sec_plan = build_prompt_plan(
+            route=ds,
+            user_text="请清理普通板里的敏感词",
+            run_id="r2",
+            session_doc=sdoc,
+            board_doc={"text": "旧普通板-误含敏感词"},
+            board_external_changes={"fromVersion": 1, "toVersion": 2, "latestText": "旧普通板-误含敏感词",
+                                    "commits": [{"version": 2, "summary": "web", "diff": "+误含敏感词"}]},
+            is_secret_turn=True,
+            secret_board_doc={"text": "既有私密板内容"},
+            secret_board_external_changes={"fromVersion": 0, "toVersion": 1, "latestText": "既有私密板内容",
+                                           "commits": [{"version": 1, "summary": "init", "diff": "+既有私密板内容"}]},
+            now_epoch=1798218060.0,
+        )
+        self.assertIsNone(sec_plan.resume_session_id)
+        for token in (
+            "## 私密态势板 (Private Board，仅私密模式可见)",
+            "既有私密板内容",
+            "<secretboard_external_changes>",
+            "## 普通态势板 (Public Board，普通模式及跨助手可见)",
+            "旧普通板-误含敏感词",
+            "<shareboard_external_changes>",
+            "<secret_board_update",
+            "<board_update",
+            "历史私密提问",
+            "私密文件摘要内容",
+        ):
+            self.assertIn(token, sec_plan.prompt)
+        # Ensure normal changes are not duplicated outside Layer 1 on secret turns
+        self.assertEqual(sec_plan.prompt.count("<shareboard_external_changes>"), 1)
+
+        # 6. Normal prompt plan never injects secretBoard or secret fileSummaries
+        norm_plan = build_prompt_plan(
+            route=ds,
+            user_text="普通问题",
+            run_id="r3",
+            session_doc=sdoc,
+            board_doc={"text": "普通板"},
+            is_secret_turn=False,
+            secret_board_doc={"text": "绝不出现"},
+            secret_board_external_changes={"fromVersion": 0, "toVersion": 1, "latestText": "绝不出现"},
+            force_new_session=True,
+            now_epoch=1798218060.0,
+        )
+        for forbidden in ("绝不出现", "私密态势板", "私密文件摘要内容", "<secret_board_update", "secretboard_external_changes"):
+            self.assertNotIn(forbidden, norm_plan.prompt)
 
 
 class ParsersAndQuotaTests(unittest.TestCase):
