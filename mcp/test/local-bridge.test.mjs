@@ -527,6 +527,12 @@ test('local-bridge 端到端集成：大文件（>4 MiB）分块上传/重试/�
     ]) {
       assert.ok(toolNames.includes(expectedName), `tools/list 应包含 ${expectedName}`);
     }
+    const download = ndjsonReplies[0].result.tools.find((t) => t.name === 'visuhive_file_download');
+    assert.match(download.description, /4 MiB.*分块解密.*本机工作区.*SHA-256.*原子落盘/);
+    assert.match(download.description, /本机 neco-drive.*只读快路径/);
+    assert.match(download.description, /本机个人助手.*internal.*可直接下载.*\[保密\].*🔒已保护.*不触发审批弹窗/);
+    assert.match(download.description, /仅外部密钥.*external.*受 \[保密\] 限制/);
+    assert.match(download.description, /不要仅因.*\[保密\].*🔒已保护.*跳过调用.*直接调用.*以后端实际返回为准/);
     assert.match(ndjsonReplies[1].result.content[0].text, /大型汇报文稿/);
 
     // 4b. Content-Length 帧模式
