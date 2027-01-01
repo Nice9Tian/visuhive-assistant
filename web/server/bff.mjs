@@ -3095,7 +3095,7 @@ export function createAiDeskServer(options = {}) {
           if (entry) entry.title = cleanTitle;
           else working.groups.push({ ...current, title: cleanTitle });
           return { changed: true, result: { ...current, title: cleanTitle } };
-        }, { baseVersion });
+        }, { baseVersion, initialize: true });
         return { ok: true, ...updated, group: updated.result };
       });
       return sendJson(res, 200, result);

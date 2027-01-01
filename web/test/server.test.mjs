@@ -4,6 +4,7 @@ import net from 'node:net';
 import { test } from 'node:test';
 import { CHUNK_PLAIN_BYTES, sealBlobChunk } from '../../mcp/blob-crypto.mjs';
 import { createAiDeskServer } from '../server/bff.mjs';
+import { getFileGroups } from '../../assistant/src/protocol/index.ts';
 import { startAiDeskWorld } from './helpers.mjs';
 
 async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
@@ -3084,4 +3085,35 @@ test('Notebook creation: fresh vault, CAS races, fixed plan shape, encrypted his
     assert.deepEqual(saved.extra, manifest.extra);
     assert.equal(saved.groups.find(g => g.id === group.id).title, '新项目');
   } finally { await world.close(); }
+});
+
+test('首次操作重命名内置文件夹可初始化空清单，但不能复活已删除的清单', async t => {
+  const world = await startAiDeskWorld({ seedDefault: false });
+  t.after(() => world.close());
+  const { bffOrigin, vault, sessionToken } = world;
+  const cookie = `vh_session=${sessionToken}`;
+  const bootstrap = () => apiJson(bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie } });
+  const boot = await bootstrap();
+  assert.deepEqual(boot.json.groups, []);
+  const defaults = getFileGroups(null);
+  const doc = defaults.find(g => g.id === 'doc');
+  const rename = () => apiJson(bffOrigin, '/api/ai-desk/groups', {
+    method: 'PATCH',
+    headers: { cookie, origin: bffOrigin, 'content-type': 'application/json', 'x-csrf-token': boot.json.csrfToken },
+    body: JSON.stringify({ id: doc.id, previousTitle: doc.title, title: '研究笔记' }),
+  });
+  const key = 'notebook.json';
+  assert.equal(vault.getMeta(key), null);
+  const result = await rename();
+  assert.equal(result.status, 200);
+  assert.equal(vault.getMeta(key).version, 1);
+  assert.deepEqual(vault.readDecrypted(key).items, []);
+  assert.deepEqual((await bootstrap()).json.groups, defaults.map(g => g.id === doc.id ? { ...g, title: '研究笔记' } : g));
+
+  const tombstone = { version: 2, deleted: true, data: null };
+  vault.items.set(key, tombstone);
+  const rejected = await rename();
+  assert.equal(rejected.status, 404);
+  assert.equal(rejected.json.code, 'no-manifest');
+  assert.deepEqual(vault.getMeta(key), { version: 2, deleted: true, data: null });
 });
