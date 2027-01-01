@@ -54,7 +54,7 @@ else:
     emit('last delta\n<board_update summary="first edit">new board</board_update>')
 `;
 
-async function fixture(t, script) {
+async function fixture(t, script, allClis = false) {
   const dir = await mkdtemp(join(tmpdir(), 'runner-test-'));
   const world = await startAiDeskWorld({ seedDefault: false });
   const { bffOrigin: origin, mcpKey, sessionToken } = world;
@@ -69,7 +69,10 @@ async function fixture(t, script) {
     VISUHIVE_MCP_CREDENTIALS: creds, NODE: process.execPath,
     BRIDGE: fileURLToPath(new URL('../../mcp/local-bridge.mjs', import.meta.url)),
     ASSISTANT_WORKDIR: work, ASSISTANT_CREDENTIALS_FILE: creds, AIDESK_ORIGIN: origin,
-    ASSISTANT_OPENCODE_BIN: cli, ASSISTANT_AGY_BIN: join(dir, 'missing'),
+    ASSISTANT_OPENCODE_BIN: cli, ASSISTANT_AGY_BIN: allClis ? cli : join(dir, 'missing'),
+    ASSISTANT_CODEX_BIN: cli, ASSISTANT_CLAUDE_BIN: cli,
+    ...(allClis && { ASSISTANT_CODEX_GPT_ENABLED: '1', ASSISTANT_OPENCODE_GPT_ENABLED: '1',
+      ASSISTANT_OPENCODE_OPENAI_PROVIDER: 'deskopenai' }),
   } });
   let logs = '';
   runner.stderr.on('data', (buf) => { logs += buf; });
@@ -512,4 +515,61 @@ else:
 
   const norm = await api('messages', { content: 'normal-history-e2e' });
   await until((s) => s.session.messages.find(m => m.runId === norm.runId && m.role === 'assistant')?.content === 'NORMAL_REDACTED_OK');
+});
+
+test('real poll carries all 65 routes; mock CLIs receive model and effort on new and resumed sessions', async t => {
+  const { api, reply, until } = await fixture(t, String.raw`#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[0] == 'usage':
+    print(json.dumps({'command': {'data': {'groups': [{'name': 'Gemini', 'buckets': [
+        {'window': 'weekly', 'remaining_fraction': .13}, {'window': '5h', 'remaining_fraction': .9}]}]}}}))
+    sys.exit()
+assert 'argv-check' in sys.stdin.read() and 'argv-check' not in args
+text = json.dumps(args)
+if args[0] == 'run':
+    print(json.dumps({'type':'text','sessionID':'ses_test','part':{'text':text}}))
+elif args[0] == 'exec':
+    print(json.dumps({'type':'thread.started','thread_id':'thr_test'}))
+    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':text}}))
+    print(json.dumps({'type':'turn.completed'}))
+else:
+    assert args[0] == '-p'
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'session_id':'claude-test','result':text}))
+`, true);
+  const { routes } = await api('state');
+  assert.equal(routes.length, 65);
+  assert.equal(routes.at(-1).id, 'codex:gpt-6-luna#max');
+  assert.ok(routes.every(r => r.effort && r.available));
+  const send = async route => {
+    const { runId } = await api('messages', { content: 'argv-check', route });
+    const find = reply(runId);
+    const state = await until(s => ['done', 'error'].includes(find(s)?.status));
+    const msg = find(state);
+    assert.equal(msg.status, 'done', msg.error);
+    const actual = routes.find(r => r.id === msg.route);
+    assert.deepEqual(msg.routeSource, { cli: actual.cli, model: actual.model, effort: actual.effort });
+    assert.equal(msg.routeLabel, actual.label);
+    return msg;
+  };
+  const guarded = await send('agy:gemini-4-neon-high');
+  assert.equal(guarded.route, 'opencode:deepseek/deepseek-flash#high');
+  assert.match(guarded.content, /安全额度保护.*\n\n.*deepseek-flash#high/s);
+  assert.equal((await api('state')).session.selectedRoute, 'agy:gemini-4-neon-high');
+  const fast = 'opencode:openai/gpt-6.3-astra-fast#max';
+  for (const [route, expected, resumed] of [
+    [fast, ['-m', 'deskopenai/gpt-6.3-astra-fast#max'], ['-s', 'ses_test']],
+    ['codex:gpt-6.3-astra#persistent', ['-m', 'gpt-6.3-astra', '--effort', 'persistent'], ['thr_test', '-']],
+    ['claude:opus#xhigh', ['--model', 'opus', '--effort', 'xhigh'], ['--resume', 'claude-test']],
+  ]) {
+    for (const resume of [false, true]) {
+      const msg = await send(route);
+      assert.equal(msg.route, route);
+      const args = JSON.parse(msg.content);
+      const i = args.indexOf(expected[0]);
+      assert.deepEqual(args.slice(i, i + expected.length), expected);
+      assert.equal(args.includes(resumed[0]), resume);
+      if (resume) assert.equal(args[args.indexOf(resumed[0]) + 1], resumed[1]);
+    }
+  }
 });

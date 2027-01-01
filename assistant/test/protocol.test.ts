@@ -9,6 +9,7 @@ import {
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
+  LEGACY_ASSISTANT_ROUTES, matchSavedAssistantRoute,
   DEFAULT_MEMORY_CATEGORY,
   DEFAULT_SCHEDULE_TZ,
   FILES_MANIFEST_KEY,
@@ -506,17 +507,22 @@ test('归档字段归一化（archived / archived_at）、plan 防归档与 upda
 test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析', () => {
   assert.equal(ASSISTANT_SESSION_KEY, 'assistant_session.json');
   assert.equal(ASSISTANT_BOARD_KEY, 'assistant_board.json');
-  assert.equal(DEFAULT_ASSISTANT_ROUTE, 'opencode:deepseek/deepseek-flash');
+  assert.equal(DEFAULT_ASSISTANT_ROUTE, 'opencode:deepseek/deepseek-flash#high');
   assert.equal(MAX_ASSISTANT_MESSAGES, 200);
   assert.equal(MAX_ASSISTANT_MESSAGE_CHARS, 32_000);
   assert.equal(MAX_ASSISTANT_BOARD_CHARS, 8_000);
 
-  assert.equal(DEFAULT_ASSISTANT_ROUTES.length, 10);
+  assert.equal(DEFAULT_ASSISTANT_ROUTES.length, 1);
+  assert.equal(DEFAULT_ASSISTANT_ROUTES[0].effort, 'high');
+  const oldFlash = 'opencode:deepseek/deepseek-flash';
+  assert.equal(matchSavedAssistantRoute(DEFAULT_ASSISTANT_ROUTES, oldFlash)?.id, DEFAULT_ASSISTANT_ROUTE);
+  assert.equal(matchSavedAssistantRoute(LEGACY_ASSISTANT_ROUTES, oldFlash)?.id, oldFlash);
+  assert.equal(getAssistantRouteLabel(oldFlash), 'DeepSeek V4 Flash (OpenCode)');
   assert.equal(DEFAULT_ASSISTANT_ROUTES[0].id, DEFAULT_ASSISTANT_ROUTE);
   assert.equal(DEFAULT_ASSISTANT_ROUTES[0].default, true);
   assert.equal(DEFAULT_ASSISTANT_ROUTES[0].verified, true);
   assert.deepEqual(
-    DEFAULT_ASSISTANT_ROUTES.map((r) => r.id),
+    LEGACY_ASSISTANT_ROUTES.map((r) => r.id),
     [
       'opencode:deepseek/deepseek-flash',
       'opencode:deepseek/deepseek-v4-pro',

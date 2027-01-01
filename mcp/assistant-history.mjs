@@ -1,8 +1,9 @@
 // One history reader for the gateway and BFF. The gateway checks out only mcp/:
 // keep the wire-format subset here standalone; web tests compare it with the Runner projection.
 const DEFAULT_AGENT = 'cloud-main';
-const DEFAULT_ROUTE = 'opencode:deepseek/deepseek-flash';
+const DEFAULT_ROUTE = 'opencode:deepseek/deepseek-flash#high';
 const ROUTE_LABELS = new Map([
+  [DEFAULT_ROUTE, 'DeepSeek V4 Flash · high (OpenCode)'],
   ['opencode:deepseek/deepseek-flash', 'DeepSeek V4 Flash (OpenCode)'],
   ['opencode:deepseek/deepseek-v4-pro', 'DeepSeek V4 Pro (OpenCode)'],
   ['agy:gemini-4-neon-medium', 'Gemini Neon (agy CLI)'],
@@ -93,7 +94,11 @@ export function projectHistory(doc, { includeSecret = false } = {}) {
       continue;
     }
     const result = { ...base, ...(m.secret ? { secret: true } : {}), content: text(m.content) };
-    if (m.role === 'assistant') result.routeLabel = text(m.routeLabel).trim() || ROUTE_LABELS.get(route) || route;
+    if (m.role === 'assistant') {
+      const label = text(m.routeLabel).trim();
+      result.routeLabel = m.routeUnknown === true || (!text(m.route).trim() && !label)
+        ? '来源未记录' : label || ROUTE_LABELS.get(route) || route;
+    }
     if (reveal || !restricted.has(runId)) {
       const files = fileEntries(m.attachments, attachment);
       const summaries = m.role === 'assistant' ? fileEntries(m.fileSummaries, fileSummary) : [];

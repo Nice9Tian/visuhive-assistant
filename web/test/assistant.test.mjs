@@ -9,7 +9,7 @@ import {
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
-  DEFAULT_ASSISTANT_ROUTES,
+  DEFAULT_ASSISTANT_ROUTES, LEGACY_ASSISTANT_ROUTES,
   MAX_ASSISTANT_MESSAGES,
   ASSISTANT_TOPICS, normalizeAssistantSessionDoc, projectSessionForRunner,
 } from '../../assistant/src/protocol/index.ts';
@@ -208,7 +208,7 @@ test('Assistant 全链路：空态 404 兜底、长轮询秒级唤醒、SSE 增�
     const csrfToken = boot.json.csrfToken;
     const writeHdrs = browserWriteHeaders(world.bffOrigin, world.sessionToken, csrfToken);
 
-    // 1. 首次读取空 Vault：返回空结构与 10 条内置路由，不提前写盘
+    // 1. 首次读取空 Vault：返回空结构与默认路由，不提前写盘
     const initState = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/state', { headers: { cookie } });
     assert.equal(initState.status, 200);
     assert.equal(initState.json.session.selectedRoute, DEFAULT_ASSISTANT_ROUTE);
@@ -232,6 +232,7 @@ test('Assistant 全链路：空态 404 兜底、长轮询秒级唤醒、SSE 增�
         timeoutMs: 15_000,
         runnerInfo: {
           defaultRoute: DEFAULT_ASSISTANT_ROUTE,
+          routes: [...DEFAULT_ASSISTANT_ROUTES, ...LEGACY_ASSISTANT_ROUTES.filter(r => r.cli === 'agy')],
           quotas: { gemini: { weeklyPct: 32, fiveHourPct: 72 } },
           activeRunId: null,
         },
@@ -1991,7 +1992,7 @@ test('P4 独立 MCP 历史投影与 Runner 协议一致：主题白名单、路�
       redactedContent: i % 2 ? `[保密回复：${topic}]` : topic, routeLabel: 'hidden-label',
       attachments: [ref], fileSummaries: [summary], toolCalls: [{ name: 'hidden-tool' }],
     })),
-    ...DEFAULT_ASSISTANT_ROUTES.map(({ id }) => ({ role: 'assistant', route: id, content: 'ok' })),
+    ...[...DEFAULT_ASSISTANT_ROUTES, ...LEGACY_ASSISTANT_ROUTES].map(({ id }) => ({ role: 'assistant', route: id, content: 'ok' })),
     { role: 'assistant', attachments: [null, ref, ref], fileSummaries: [summary, summary] },
     { role: 'user', runId: 'mixed', content: 'shown', attachments: [{ ...ref, fileName: 'hidden-file' }] },
     { role: 'assistant', runId: 'mixed', secret: true, redactedContent: '[保密回复：张三住址]' },
@@ -2719,7 +2720,7 @@ test('单轮预览：凭证从发送时计时且不续期，普通模式无权�
 test('Runner 路由快照：移除项与不可用项不可新选，历史和回退的实际来源不随下次上报改变', async t => {
   const { api, vault } = await agentFixture(t);
   const hidden = [
-    DEFAULT_ASSISTANT_ROUTES.find(r => r.id === 'opencode:deepseek/deepseek-v4-pro'),
+    LEGACY_ASSISTANT_ROUTES.find(r => r.id === 'opencode:deepseek/deepseek-v4-pro'),
     { id: 'codex:gpt-6.2-astra', cli: 'codex', label: 'GPT-6.2 Astra' },
     { id: 'agy:gemini-hydrogen-high', cli: 'agy', label: 'Hydrogen' },
     { id: 'codex:restricted', cli: 'codex', label: 'Restricted', available: false },
@@ -2752,4 +2753,38 @@ test('Runner 路由快照：移除项与不可用项不可新选，历史和回�
   await poll([]);
   assert.deepEqual((await api('state')).routes, []);
   await api('messages', { content: 'no default' }, 409);
+});
+
+test('路由 ID 是唯一选择入口；兼容旧计划与旧偏好但不伪造历史强度或混用 session', async t => {
+  const { api, vault } = await agentFixture(t);
+  const old = 'claude:opus';
+  const opus = { id: `${old}#high`, cli: 'claude', model: 'opus', label: 'Opus · high', effort: 'high' };
+  vault.seed(assistantSessionKey(), { selectedRoute: old, messages: [
+    { id: 'legacy', role: 'assistant', runId: 'before', content: 'legacy', route: old },
+  ], cliSessions: { [old]: { sessionId: 'previous' } } });
+  const poll = routes => api('runner/poll', { timeoutMs: 0, runnerInfo: { routes } });
+  await poll(LEGACY_ASSISTANT_ROUTES);
+  const { schedule } = await api('schedules', { prompt: 'test', title: 'old', route: old, triggerType: 'once',
+    tz: 'UTC', at: '2020-01-01 00:00' }, 201);
+  const routes = [...DEFAULT_ASSISTANT_ROUTES, opus];
+  await poll(routes);
+  for (const extra of [{ effort: 'max' }, { model: 'whatever' }, { args: ['--model'] }, { baseURL: 'https://example.invalid' }]) {
+    await api('route', { route: opus.id, ...extra }, 400);
+    await api('messages', { content: 'hello', route: opus.id, ...extra }, 400);
+  }
+  await api('messages', { route: `${old}#fake`, content: 'bad' }, 400);
+  const { job } = await api('runner/schedule/trigger', { scheduleId: schedule.id });
+  assert.equal(job.route, opus.id);
+  assert.equal(job.session.cliSessions[opus.id], undefined);
+  await api('runner/complete', { runId: job.runId, status: 'done', routeUsed: opus.id, content: 'ok',
+    cliSessionUpdate: { route: old, sessionId: 'wrong-route' } });
+  const { session } = await api('state');
+  assert.equal(session.messages[0].routeSource, undefined);
+  assert.equal(session.cliSessions[old].sessionId, 'previous');
+  assert.deepEqual(session.messages.at(-1).routeSource, { cli: 'claude', model: 'opus', effort: 'high' });
+  await api('messages', { content: 'follow' }, 201);
+  const follow = (await poll(routes)).job;
+  assert.equal(follow.route, opus.id);
+  await api('runner/complete', { runId: follow.runId, status: 'error', error: 'not started' });
+  assert.equal((await api('state')).session.messages.at(-1).routeUnknown, true);
 });

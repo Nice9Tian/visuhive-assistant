@@ -38,7 +38,7 @@ export const MAX_SCHEDULE_TITLE_CHARS = 120;
 export const MAX_SCHEDULE_PROMPT_CHARS = 4_000;
 export const MAX_SCHEDULE_LAST_RESULT_CHARS = 500;
 export const MAX_SCHEDULE_INTERVAL_MINUTES = 43_200;
-export const DEFAULT_ASSISTANT_ROUTE = 'opencode:deepseek/deepseek-flash';
+export const DEFAULT_ASSISTANT_ROUTE = 'opencode:deepseek/deepseek-flash#high';
 export const MAX_ASSISTANT_MESSAGES = 200;
 export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
 export const MAX_ASSISTANT_BOARD_CHARS = 8_000;
@@ -259,7 +259,13 @@ export interface MemoryItemPayload extends MemoryManifestItem {
   content: string;
 }
 
+// Until a runner reports, only queue the default. An explicit empty report overrides this too.
 export const DEFAULT_ASSISTANT_ROUTES = [
+  { id: DEFAULT_ASSISTANT_ROUTE, cli: 'opencode', model: 'deepseek/deepseek-flash', effort: 'high', label: 'DeepSeek V4 Flash · high (OpenCode)', provider: 'OpenCode', default: true, verified: true },
+] as const;
+
+// Read-only compatibility metadata, not a list of currently runnable models.
+export const LEGACY_ASSISTANT_ROUTES = [
   { id: 'opencode:deepseek/deepseek-flash', cli: 'opencode', model: 'deepseek/deepseek-flash', label: 'DeepSeek V4 Flash (OpenCode)', provider: 'OpenCode', default: true, verified: true },
   { id: 'opencode:deepseek/deepseek-v4-pro', cli: 'opencode', model: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro (OpenCode)', provider: 'OpenCode', default: false, verified: true },
   { id: 'agy:gemini-4-neon-medium', cli: 'agy', model: 'gemini-4-neon-medium', label: 'Gemini Neon (agy CLI)', provider: 'Antigravity', default: false, verified: true },
@@ -281,7 +287,20 @@ export interface AssistantRouteInfo {
   default?: boolean;
   verified?: boolean;
   available?: boolean;
+  unavailableReason?: string;
   effort?: string;
+}
+
+const legacyTargets = new Map([
+  ['opencode:deepseek/deepseek-flash', DEFAULT_ASSISTANT_ROUTE],
+  ['claude:sonnet', 'claude:sonnet#high'],
+  ['claude:opus', 'claude:opus#high'],
+  ['codex:default', 'codex:gpt-6.3-astra#high'],
+]);
+
+/** For saved preferences and schedules only. Never apply aliases to history or CLI handles. */
+export function matchSavedAssistantRoute(routes: readonly AssistantRouteInfo[], id: string) {
+  return routes.find(r => r.id === id) ?? routes.find(r => r.id === legacyTargets.get(id));
 }
 
 /** Selection policy only. Never discard legacy routes when reading history. */
@@ -861,7 +880,8 @@ export function getAssistantRouteLabel(
     const hit = routes.find((r) => r && r.id === clean);
     if (hit && typeof hit.label === 'string' && hit.label.trim()) return hit.label.trim();
   }
-  const builtin = DEFAULT_ASSISTANT_ROUTES.find((r) => r.id === clean);
+  const builtin = DEFAULT_ASSISTANT_ROUTES.find((r) => r.id === clean)
+    ?? LEGACY_ASSISTANT_ROUTES.find((r) => r.id === clean);
   if (builtin) return builtin.label;
   return clean;
 }
@@ -874,7 +894,7 @@ export function isKnownAssistantRoute(
   if (typeof routeId !== 'string') return false;
   const clean = routeId.trim();
   if (!clean || clean.length > 160) return false;
-  if (DEFAULT_ASSISTANT_ROUTES.some((r) => r.id === clean)) return true;
+  if (DEFAULT_ASSISTANT_ROUTES.some((r) => r.id === clean) || LEGACY_ASSISTANT_ROUTES.some((r) => r.id === clean)) return true;
   if (Array.isArray(routes) && routes.some((r) => r && r.id === clean)) return true;
   return false;
 }
@@ -935,7 +955,7 @@ export function normalizeAssistantMessage(
     const label = stringOrNull(m.routeLabel)?.trim();
     if (m.routeUnknown === true || (!stringOrNull(m.route)?.trim() && !label)) msg.routeUnknown = true;
     else if (m.routeLabelOnly === true || !stringOrNull(m.route)?.trim()) msg.routeLabelOnly = true;
-    msg.routeLabel = label || getAssistantRouteLabel(route);
+    msg.routeLabel = msg.routeUnknown ? '来源未记录' : label || getAssistantRouteLabel(route);
     const source = m.routeSource;
     if (!msg.routeUnknown && !msg.routeLabelOnly && isPlainObject(source)
         && typeof source.cli === 'string' && typeof source.model === 'string') {

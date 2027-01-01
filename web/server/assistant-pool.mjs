@@ -205,13 +205,18 @@ export function finishBackground(s, bg, live, body, now) {
   const status = body.status;
   const tools = normalizeAssistantToolCalls(body.toolCalls || live?.toolCalls);
   bg.toolSteps = (bg.toolSteps || 0) + tools.length;
-  bg.route = body.routeUsed || bg.route;
+  if (body.routeUsed && body.routeUsed !== bg.route) {
+    bg.route = body.routeUsed;
+    delete bg.cliSession;
+  }
   if (bg.followups?.length && (status !== 'canceled' || bg.interrupt)) {
     // Fence this step before polling a new one. Even late duplicate completes
     // can no longer publish the intermediate answer or consume another steer.
     bg.status = 'pending';
     bg.runId = newId('run');
-    bg.cliSession = body.cliSessionUpdate?.sessionId ? body.cliSessionUpdate : bg.cliSession;
+    if (body.cliSessionUpdate?.sessionId && body.cliSessionUpdate.route === bg.route) {
+      bg.cliSession = body.cliSessionUpdate;
+    }
     bg.interrupt = false;
     bg.previousOutput = content;
     bg.step = bg.followups.join('\n\n');
@@ -226,10 +231,14 @@ export function finishBackground(s, bg, live, body, now) {
   s.recentBackgrounds = [...(s.recentBackgrounds || []), recent].slice(-20);
   const message = {
     id: bg.messageId, role: 'assistant', runId: bg.sourceRunId || bg.runId, route: bg.route,
-    routeLabel: body.routeLabel || getAssistantRouteLabel(bg.route), status, statusDetail: '',
+    routeLabel: body.routeLabel || getAssistantRouteLabel(bg.route), routeSource: body.routeSource, status, statusDetail: '',
     createdAt: now, completedAt: now, content, error: body.error || null,
     triggerSource: 'handoff', handoffFromBgId: bg.bgId,
   };
+  if (!body.routeUsed) {
+    if (body.routeLabel) message.routeLabelOnly = true;
+    else message.routeUnknown = true;
+  }
   if (tools.length) message.toolCalls = tools;
   if (Array.isArray(bg.steerRecords) && bg.steerRecords.length) {
     message.steerRecords = bg.steerRecords.slice(-20);
