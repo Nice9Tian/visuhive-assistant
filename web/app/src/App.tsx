@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_AIDESK_BASE_PATH,
   DEFAULT_MEMORY_CATEGORY,
@@ -14,12 +14,14 @@ import {
   plainTextToItemPayload,
   sortMemoryManifestItems,
   type NotebookGroup,
+  type NotebookKind,
 } from '@visuhive/assistant';
 import {
   ApiError,
   NotLoggedInError,
   createMemory,
-  createNotebookGroup,
+  saveNotebookGroup,
+  createNotebookItem,
   deleteFile,
   deleteItem,
   deleteMemory,
@@ -35,6 +37,7 @@ import {
   transferFiles,
   updateMemory,
 } from './api.ts';
+import { useUploadQueue } from './useUploadQueue.ts';
 import { AssistantView } from './components/AssistantView.tsx';
 import { BottomNav } from './components/BottomNav.tsx';
 import { FileView } from './components/FileView.tsx';
@@ -148,6 +151,7 @@ export function App() {
     initialRouteRef.current.view === 'memory' ? initialRouteRef.current.memoryId : null,
   );
 
+  const [chatDraft, setChatDraft] = useState('');
   const [bootstrapped, setBootstrapped] = useState(false);
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [csrfToken, setCsrfToken] = useState<string>('');
@@ -376,6 +380,28 @@ export function App() {
     }
   }, []);
 
+  const entry = useRef({ path: initialRouteRef.current.canonicalPath, section: listSection, reader: false, chatDepth: 0 });
+  const locationId = useRef(0);
+  const writeRoute = useCallback((path: string, section: ListSection, reader = false, chatDepth = 0, replace = false) => {
+    entry.current = { path, section, reader, chatDepth };
+    window.history[replace ? 'replaceState' : 'pushState']({ section, reader, chatDepth }, '', path);
+    locationId.current++;
+  }, []);
+
+  // Give even direct reader links a real back target. No queries, drafts or
+  // credentials are serialized into history.state.
+  useLayoutEffect(() => {
+    const r = initialRouteRef.current;
+    const reader = r.view === 'file' || r.view === 'item' || r.view === 'memory';
+    const section = entry.current.section;
+    if (reader && !history.state?.reader) {
+      writeRoute(section === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH, section, false, 0, true);
+      writeRoute(r.canonicalPath, section, true);
+    } else {
+      writeRoute(r.canonicalPath, section, reader, 0, true);
+    }
+  }, [writeRoute]);
+
   // 启动加载：并发 bootstrap + （若深链直达）单条目内容或文件列表
   useEffect(() => {
     let cancelled = false;
@@ -393,9 +419,7 @@ export function App() {
         setGroups(res.groups);
         setItems(res.items);
         setBootstrapped(true);
-        if (initRoute.needsNormalize) {
-          window.history.replaceState(null, '', initRoute.canonicalPath);
-        }
+
       } catch (err) {
         if (err instanceof NotLoggedInError || cancelled) return;
         setListError(err instanceof ApiError ? err.message : '加载清单失败，请重试。');
@@ -488,7 +512,10 @@ export function App() {
     setMemorySaving(false);
   }, []);
 
+  const savingRef = useRef(false);
+  savingRef.current = saving || memorySaving;
   const guardUnsavedLeave = useCallback((action: () => void) => {
+    if (savingRef.current) return;
     if (isDirtyRef.current) {
       setPendingLeaveAction(() => action);
       return;
@@ -499,7 +526,17 @@ export function App() {
 
   // 响应浏览器前进/后退
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = (event: PopStateEvent) => {
+      const previous = entry.current;
+      if (isDirtyRef.current || savingRef.current) {
+        writeRoute(previous.path, previous.section, previous.reader, previous.chatDepth);
+        guardUnsavedLeave(() => { isDirtyRef.current = false; history.back(); });
+        return;
+      }
+      setPendingLeaveAction(null);
+      locationId.current++;
+      entry.current = { path: location.pathname, section: event.state?.section ?? 'notebook',
+        reader: Boolean(event.state?.reader), chatDepth: event.state?.chatDepth ?? 0 };
       const route = parseAiDeskRoute(window.location.pathname, window.location.search);
       resetEditState();
       setFileActionError(null);
@@ -510,6 +547,7 @@ export function App() {
         setActiveTab('assistant');
         setAssistantSubView('chat');
       } else if (route.view === 'memory' && route.memoryId) {
+        setLoadedMemory(prev => prev?.id === route.memoryId ? prev : null);
         setSelectedMemoryId(route.memoryId);
         setListSection('memory');
         setViewMode('memory');
@@ -522,6 +560,7 @@ export function App() {
         setActiveTab('view');
         void loadFilesList({ silent: filesLoaded });
       } else if (route.view === 'item' && route.itemId) {
+        setLoadedItem(prev => prev?.id === route.itemId ? prev : null);
         setSelectedItemId(route.itemId);
         setListSection('notebook');
         setViewMode('item');
@@ -531,20 +570,21 @@ export function App() {
         if (route.view === 'list' && route.section === 'memory') {
           setListSection('memory');
           if (!memoriesLoaded) void loadMemoriesList();
-        }
+        } else if (event.state?.section === 'files') {
+          setListSection('files');
+          if (!filesLoaded) void loadFilesList();
+        } else setListSection('notebook');
         setActiveTab('list');
       }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [filesLoaded, loadFilesList, loadItemById, loadMemoriesList, loadMemoryById, memoriesLoaded, resetEditState]);
+  }, [filesLoaded, loadFilesList, loadItemById, loadMemoriesList, loadMemoryById, memoriesLoaded, resetEditState, guardUnsavedLeave, writeRoute]);
 
   const handleSelectListSection = useCallback((section: ListSection) => {
     setListSection(section);
     const targetPath = section === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH;
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
+    if (section !== entry.current.section) writeRoute(targetPath, section);
     if (section === 'files' && !filesLoaded && !filesLoading) {
       void loadFilesList();
     } else if (section === 'memory' && !memoriesLoaded && !memoriesLoading) {
@@ -579,11 +619,19 @@ export function App() {
     }
   }, [flashStatus, listSection, loadFilesList, loadMemoriesList]);
 
+  const openReader = useCallback((path: string, section: ListSection) => {
+    if (activeTabRef.current !== 'list') {
+      writeRoute(section === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH, section);
+    }
+    writeRoute(path, section, true);
+    setListSection(section);
+    setActiveTab('view');
+    setPendingLeaveAction(null);
+  }, [writeRoute]);
+
   const handleOpenItem = useCallback((summary: ManifestItemSummary) => {
     const targetPath = buildAiDeskItemPath(summary.id);
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
+    openReader(targetPath, 'notebook');
     resetEditState();
     setSelectedItemId(summary.id);
     setViewMode('item');
@@ -596,9 +644,7 @@ export function App() {
 
   const handleOpenFile = useCallback((file: FileManifestItem) => {
     const targetPath = buildAiDeskFilePath(file.id);
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
+    openReader(targetPath, 'files');
     resetEditState();
     setFileActionError(null);
     setSelectedFileId(file.id);
@@ -628,6 +674,8 @@ export function App() {
     setFilesLoading(false);
   }, []);
 
+  const chatQueue = useUploadQueue({ csrfToken, onUploaded: invalidateChatFiles });
+
   const handleOpenFileById = useCallback((fileId: string) => {
     if (!files.some((f) => f.id === fileId) && !filesLoading) {
       void loadFilesList();
@@ -637,9 +685,7 @@ export function App() {
 
   const handleOpenMemory = useCallback((summary: MemoryManifestItem) => {
     const targetPath = buildAiDeskMemoryPath(summary.id);
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
+    openReader(targetPath, 'memory');
     resetEditState();
     setSelectedMemoryId(summary.id);
     setListSection('memory');
@@ -653,9 +699,7 @@ export function App() {
   }, [loadMemoryById, loadedMemory?.id, resetEditState]);
 
   const handleStartCreateMemory = useCallback(() => {
-    if (window.location.pathname !== MEMORY_LIST_CANONICAL_PATH) {
-      window.history.pushState(null, '', MEMORY_LIST_CANONICAL_PATH);
-    }
+    openReader(MEMORY_LIST_CANONICAL_PATH, 'memory');
     resetEditState();
     setMemoryCreating(true);
     setOriginalMemoryDraft(EMPTY_MEMORY_DRAFT);
@@ -668,9 +712,7 @@ export function App() {
   const navigateToList = useCallback((targetSection?: ListSection) => {
     const effective = targetSection ?? listSection;
     const targetPath = effective === 'memory' ? MEMORY_LIST_CANONICAL_PATH : LIST_CANONICAL_PATH;
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
+    writeRoute(targetPath, effective, false, 0, true);
     if (targetSection) {
       setListSection(targetSection);
     }
@@ -683,92 +725,42 @@ export function App() {
   }, [filesLoaded, filesLoading, listSection, loadFilesList, loadMemoriesList, memoriesLoaded, memoriesLoading]);
 
   const handleBackToList = useCallback(() => {
-    guardUnsavedLeave(() => navigateToList('notebook'));
+    guardUnsavedLeave(() => history.back());
   }, [guardUnsavedLeave, navigateToList]);
 
   const handleBackToFilesList = useCallback(() => {
     setFileActionError(null);
-    navigateToList('files');
-  }, [navigateToList]);
+    history.back();
+  }, []);
 
   const handleBackToMemoryList = useCallback(() => {
-    guardUnsavedLeave(() => navigateToList('memory'));
+    guardUnsavedLeave(() => history.back());
   }, [guardUnsavedLeave, navigateToList]);
 
   const handleChangeAssistantSubView = useCallback((next: AssistantSubView) => {
     setAssistantSubView(next);
-    const targetPath = next === 'schedules' ? SCHEDULES_CANONICAL_PATH : ASSISTANT_CANONICAL_PATH;
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
+    const target = next === 'schedules' ? SCHEDULES_CANONICAL_PATH : ASSISTANT_CANONICAL_PATH;
+    if (window.location.pathname !== target) {
+      writeRoute(target, listSection, false, entry.current.chatDepth ? entry.current.chatDepth + 1 : 0);
     }
-  }, []);
+  }, [listSection, writeRoute]);
 
-  const handleSelectTab = useCallback((tab: ActiveTab) => {
-    if (tab === activeTab) {
-      if (tab === 'assistant' && assistantSubView === 'schedules') {
-        handleChangeAssistantSubView('chat');
-      }
-      return;
-    }
+  const handleSelectTab = (tab: ActiveTab) => {
     if (tab === 'assistant') {
+      if (activeTab === 'assistant') {
+        if (assistantSubView === 'schedules') handleChangeAssistantSubView('chat');
+        return;
+      }
       guardUnsavedLeave(() => {
         setAssistantSubView('chat');
-        if (window.location.pathname !== ASSISTANT_CANONICAL_PATH) {
-          window.history.pushState(null, '', ASSISTANT_CANONICAL_PATH);
-        }
+        writeRoute(ASSISTANT_CANONICAL_PATH, listSection, false, 1);
         setActiveTab('assistant');
       });
-      return;
+    } else if (activeTab === 'assistant') {
+      if (entry.current.chatDepth) history.go(-entry.current.chatDepth);
+      else navigateToList();
     }
-    if (tab === 'list') {
-      guardUnsavedLeave(() => navigateToList());
-      return;
-    }
-    // 切到「查看」页：恢复最近打开的条目、文件或记忆
-    if (viewMode === 'memory' && selectedMemoryId) {
-      const targetPath = buildAiDeskMemoryPath(selectedMemoryId);
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState(null, '', targetPath);
-      }
-      if (!loadedMemory || loadedMemory.id !== selectedMemoryId) {
-        void loadMemoryById(selectedMemoryId);
-      }
-    } else if (viewMode === 'file' && selectedFileId) {
-      const targetPath = buildAiDeskFilePath(selectedFileId);
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState(null, '', targetPath);
-      }
-      if (!filesLoaded && !filesLoading) {
-        void loadFilesList();
-      }
-    } else if (selectedItemId) {
-      const targetPath = buildAiDeskItemPath(selectedItemId);
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState(null, '', targetPath);
-      }
-      if (!loadedItem || loadedItem.id !== selectedItemId) {
-        void loadItemById(selectedItemId);
-      }
-    }
-    setActiveTab('view');
-  }, [
-    activeTab,
-    assistantSubView,
-    filesLoaded,
-    filesLoading,
-    guardUnsavedLeave,
-    handleChangeAssistantSubView,
-    loadFilesList,
-    loadItemById,
-    loadMemoryById,
-    loadedItem,
-    loadedMemory,
-    navigateToList,
-    selectedFileId,
-    selectedItemId,
-    selectedMemoryId,
-    viewMode,
-  ]);
+  };
 
   const handlePatchFile = useCallback(async (
     id: string,
@@ -847,6 +839,7 @@ export function App() {
 
   const handleEnterEdit = useCallback(() => {
     if (!loadedItem) return;
+    itemLoadSeqRef.current++;
     const plain = itemPayloadToPlainText(loadedItem.kind, loadedItem.payload);
     setOriginalEditText(plain);
     setDraftText(plain);
@@ -856,8 +849,8 @@ export function App() {
   }, [loadedItem]);
 
   const handleCancelEdit = useCallback(() => {
-    resetEditState();
-  }, [resetEditState]);
+    guardUnsavedLeave(resetEditState);
+  }, [guardUnsavedLeave, resetEditState]);
 
   const handleChangeDraft = useCallback((text: string) => {
     setDraftText(text);
@@ -948,6 +941,7 @@ export function App() {
 
   const handleEnterMemoryEdit = useCallback(() => {
     if (!loadedMemory) return;
+    memoryDetailSeqRef.current++;
     const initial = memoryToDraft(loadedMemory);
     setOriginalMemoryDraft(initial);
     setMemoryDraft(initial);
@@ -958,12 +952,8 @@ export function App() {
   }, [loadedMemory]);
 
   const handleCancelMemoryEdit = useCallback(() => {
-    const wasCreating = memoryCreating;
-    resetEditState();
-    if (wasCreating) {
-      navigateToList('memory');
-    }
-  }, [memoryCreating, navigateToList, resetEditState]);
+    guardUnsavedLeave(() => { if (memoryCreating) history.back(); });
+  }, [memoryCreating, guardUnsavedLeave]);
 
   const handleChangeMemoryDraft = useCallback((patch: Partial<MemoryDraft>) => {
     setMemoryDraft((prev) => ({ ...prev, ...patch }));
@@ -1006,9 +996,7 @@ export function App() {
         setLoadedMemory(res.memory);
         setLoadedMemoryVersion(res.version);
         const targetPath = buildAiDeskMemoryPath(res.memory.id);
-        if (window.location.pathname !== targetPath) {
-          window.history.pushState(null, '', targetPath);
-        }
+        writeRoute(targetPath, 'memory', true, 0, true);
         resetEditState();
         flashStatus('已新建记忆');
       } catch (err) {
@@ -1139,17 +1127,45 @@ export function App() {
     }
   }, [csrfToken, flashStatus]);
 
-  const handleCreateGroup = useCallback(async (
-    title: string,
-  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+  const handleCreateItem = async (kind: NotebookKind, group: string, title: string) => {
+    const start = locationId.current;
     setItemMetaBusy(true);
     try {
-      const res = await createNotebookGroup({ title, csrfToken });
+      const res = await createNotebookItem(kind, group, title, csrfToken);
+      setHead(prev => Math.max(prev, res.head));
+      setGroups(res.groups);
+      setItems(res.items);
+      if (start === locationId.current) {
+        itemLoadSeqRef.current++;
+        setItemLoading(false);
+        setItemLoadError(null);
+        setSelectedItemId(res.item.id);
+        setLoadedItem(res.item);
+        setViewMode('item');
+        resetEditState();
+        openReader(buildAiDeskItemPath(res.item.id), 'notebook');
+        const text = itemPayloadToPlainText(kind, res.item.payload);
+        setOriginalEditText(text);
+        setDraftText(text);
+        setIsEditing(true);
+      }
+      return { ok: true as const, id: res.item.id };
+    } catch (e) {
+      return { ok: false as const, error: e instanceof ApiError ? e.message : '创建失败，请刷新后重试。' };
+    } finally { setItemMetaBusy(false); }
+  };
+
+  const handleCreateGroup = useCallback(async (
+    title: string, previous?: NotebookGroup,
+  ): Promise<{ ok: true; id: string } | { ok: false; error: string }> => {
+    setItemMetaBusy(true);
+    try {
+      const res = await saveNotebookGroup({ title, previous, csrfToken });
       setHead((prev) => Math.max(prev, res.head));
       setGroups(res.groups);
       setItems(res.items);
-      flashStatus(`已新建分组「${res.group.title}」`);
-      return { ok: true };
+      flashStatus(`已${previous ? '重命名' : '新建'}分组「${res.group.title}」`);
+      return { ok: true, id: res.group.id };
     } catch (err) {
       if (err instanceof NotLoggedInError) return { ok: false, error: '请先登录。' };
       return { ok: false, error: err instanceof ApiError ? err.message : '新建分组失败，请重试。' };
@@ -1190,6 +1206,7 @@ export function App() {
   const handleConfirmLeave = useCallback(() => {
     const action = pendingLeaveAction;
     setPendingLeaveAction(null);
+    isDirtyRef.current = false;
     resetEditState();
     action?.();
   }, [pendingLeaveAction, resetEditState]);
@@ -1200,24 +1217,14 @@ export function App() {
         bootstrapped={bootstrapped}
         csrfToken={csrfToken}
         items={items}
-        onOpenItem={handleOpenItem}
-        onOpenFileById={handleOpenFileById}
+        onOpenItem={item => guardUnsavedLeave(() => handleOpenItem(item))}
+        onOpenFileById={id => guardUnsavedLeave(() => handleOpenFileById(id))}
         onNotify={flashStatus}
       />
       <main className="app-main">
-        {activeTab === 'assistant' ? (
-          <AssistantView
-            account={account}
-            csrfToken={csrfToken}
-            statusMessage={statusMessage}
-            onFilesChanged={invalidateChatFiles}
-            onOpenFileById={handleOpenFileById}
-            subView={assistantSubView}
-            onChangeSubView={handleChangeAssistantSubView}
-            onFlashStatus={flashStatus}
-          />
-        ) : activeTab === 'list' ? (
           <ListView
+            active={activeTab === 'list'}
+            onCreateItem={handleCreateItem}
             account={account}
             listSection={listSection}
             groups={groups}
@@ -1259,8 +1266,24 @@ export function App() {
             onOpenMemory={handleOpenMemory}
             onCreateMemory={handleStartCreateMemory}
           />
-        ) : viewMode === 'memory' ? (
-          <MemoryView
+        {activeTab === 'assistant' && (
+          <AssistantView
+            inputText={chatDraft}
+            setInputText={setChatDraft}
+            uploadQueue={chatQueue}
+            account={account}
+            csrfToken={csrfToken}
+            statusMessage={statusMessage}
+            onFilesChanged={invalidateChatFiles}
+            onOpenFileById={handleOpenFileById}
+            subView={assistantSubView}
+            onChangeSubView={handleChangeAssistantSubView}
+            onFlashStatus={flashStatus}
+          />
+        )}
+        {activeTab === 'view' && (
+          viewMode === 'memory' ? (
+          <MemoryView key={selectedMemoryId}
             memory={loadedMemory}
             version={loadedMemoryVersion}
             requestedMemoryId={selectedMemoryId}
@@ -1286,7 +1309,7 @@ export function App() {
             onDelete={handleDeleteMemory}
           />
         ) : viewMode === 'file' ? (
-          <FileView
+          <FileView key={selectedFileId}
             file={selectedFile}
             requestedFileId={selectedFileId}
             necoDrive={necoDrive}
@@ -1304,7 +1327,7 @@ export function App() {
             onDeleteFile={handleDeleteFile}
           />
         ) : (
-          <ItemView
+          <ItemView key={selectedItemId}
             item={loadedItem}
             groups={groups}
             csrfToken={csrfToken}
@@ -1332,8 +1355,9 @@ export function App() {
             onPatchItemMeta={handlePatchItemMeta}
             onDeleteItem={handleDeleteItem}
           />
-        )}
+        ))}
       </main>
+      {statusMessage && <div className="desk-notice" role="status">{statusMessage}</div>}
 
       <BottomNav
         activeTab={activeTab}

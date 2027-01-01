@@ -1,3 +1,4 @@
+import { Action, Icon, Menu, ReaderHeader } from './Desk.tsx';
 import { useState } from 'react';
 import { formatUpdatedAt } from '../api.ts';
 import type { MemoryDraft, MemoryItemPayload } from '../types.ts';
@@ -118,82 +119,21 @@ export function MemoryView({
 
   return (
     <div className={`page-shell${inFormMode ? ' page-shell--editing' : ''}`}>
-      <header className="top-bar top-bar--item">
-        <div className="top-bar__left">
-          <button
-            type="button"
-            className="icon-btn icon-btn--back"
-            onClick={onBackToList}
-            aria-label="返回记忆列表"
-            title="返回记忆列表"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="15 18 9 12 15 6" />
-            </svg>
-          </button>
+      <ReaderHeader location="AI 记忆" backLabel="返回记忆列表" onBack={onBackToList} busy={busy}>
+        {inFormMode ? <>
+          <button className="plain" onClick={onCancelEdit} disabled={busy}>取消</button>
+          <button className="new" onClick={onSave} disabled={busy}><Icon name="check"/>{saving ? '保存中…' : '保存'}</button>
+        </> : memory && <>
+          <button className="neutral" onClick={onEnterEdit} disabled={busy || loading}><Icon name="editIcon"/>编辑</button>
+          <Menu label="更多操作" disabled={busy || loading}>
+            <Action icon="trash" tone="danger" onClick={() => setDeleteOpen(true)}>删除</Action>
+          </Menu>
+        </>}
+      </ReaderHeader>
 
-          <div className="top-bar__title-group">
-            <h1 className="top-bar__title" title={isCreating ? '新建记忆' : (memory?.title || requestedMemoryId || '')}>
-              {isCreating
-                ? '新建记忆'
-                : (isEditing ? '编辑记忆' : (memory ? memory.title : (loading ? '加载中…' : requestedMemoryId)))}
-            </h1>
-            <div className="top-bar__sub">
-              {!isCreating && memory && version > 0 && (
-                <span className="version-pill">v{version}</span>
-              )}
-              {!inFormMode && memory?.pinned && (
-                <span className="memory-pin-badge">置顶</span>
-              )}
-              {statusMessage && <span className="status-pill">{statusMessage}</span>}
-            </div>
-          </div>
-        </div>
-
-        <div className="top-bar__actions">
-          {inFormMode ? (
-            <>
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={onCancelEdit}
-                disabled={busy}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn--primary btn--compact"
-                onClick={onSave}
-                disabled={busy}
-              >
-                {saving ? '保存中…' : '保存'}
-              </button>
-            </>
-          ) : memory ? (
-            <>
-              <button
-                type="button"
-                className="btn btn--primary btn--compact"
-                onClick={onEnterEdit}
-                disabled={loading || busy}
-              >
-                编辑
-              </button>
-              <button
-                type="button"
-                className="btn btn--danger-outline btn--compact"
-                onClick={() => setDeleteOpen(true)}
-                disabled={loading || busy}
-              >
-                删除
-              </button>
-            </>
-          ) : null}
-        </div>
-      </header>
-
-      <div className={`page-content${inFormMode ? ' page-content--editor' : ''}`}>
+      <div className="reader-scroll">
+      <div className={"page-content"}>
+        <h2 className="reader-title">{isCreating ? '新建记忆' : memory?.title}</h2>
         {!isCreating && loading && !memory ? (
           <div className="skeleton-list" aria-busy="true" aria-label="正在加载记忆内容">
             <div className="skeleton-card skeleton-card--tall" />
@@ -335,7 +275,8 @@ export function MemoryView({
               </div>
             )}
 
-            <div className="item-meta-strip">
+            <div className="byline">
+              <span className="version-pill">v{version}</span>
               {memory.pinned && (
                 <span className="memory-pin-badge">置顶</span>
               )}
@@ -357,6 +298,7 @@ export function MemoryView({
             />
           </div>
         ) : null}
+      </div>
       </div>
 
       {deleteOpen && memory && (

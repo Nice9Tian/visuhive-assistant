@@ -7,7 +7,7 @@ import {
   userInput, interactContext, compactContext, backgroundView, settle, demote, completedOutput,
   freezeDraft, finishBackground,
 } from './assistant-pool.mjs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   ASSISTANT_BOARD_KEY,
   ASSISTANT_TOPICS, projectAssistantMessages, projectSessionForRunner, secretPlaceholder,
@@ -39,6 +39,7 @@ import {
   isAssistantScheduleStatus,
   isAssistantScheduleTriggerType,
   isKnownAssistantRoute,
+  isRetiredAssistantRoute,
   isValidIanaTimeZone,
   isValidScheduleId,
   normalizeAssistantAttachment,
@@ -55,6 +56,7 @@ import { VaultConflictError, VaultUnreadableError } from './vault-client.mjs';
 
 export const MAX_ASSISTANT_AGENT_BUCKETS = 32;
 const BUCKET_IDLE_MS = 10 * 60_000;
+const PREVIEW_MS = 5 * 60_000;
 const RUNNER_ONLINE_WINDOW_MS = 45_000;
 const ORPHAN_CLAIM_TIMEOUT_MS = 90_000;
 const CANCEL_FALLBACK_MS = 10_000;
@@ -126,7 +128,7 @@ function isPlainObject(value) {
 }
 
 function sanitizeRunnerRoutes(rawRoutes) {
-  if (!Array.isArray(rawRoutes) || rawRoutes.length === 0) return null;
+  if (!Array.isArray(rawRoutes)) return null;
   const out = [];
   const seen = new Set();
   for (const r of rawRoutes) {
@@ -143,10 +145,20 @@ function sanitizeRunnerRoutes(rawRoutes) {
       provider: typeof r.provider === 'string' && r.provider.trim() ? r.provider.trim() : (builtin?.provider ?? 'Custom'),
       default: r.default !== undefined ? Boolean(r.default) : Boolean(builtin?.default),
       verified: r.verified !== undefined ? Boolean(r.verified) : Boolean(builtin?.verified),
-      ...(r.available !== undefined ? { available: Boolean(r.available) } : {}),
+      ...(r.available !== undefined ? { available: r.available === true } : {}),
+      ...(typeof r.effort === 'string' && r.effort.trim() ? { effort: r.effort.trim().slice(0, 40) } : {}),
     });
   }
-  return out.length > 0 ? out : null;
+  return out;
+}
+
+// Poll replaces the catalog on every new report. Keep the matching poll's
+// metadata for the effective route, even if another poll races completion.
+function routeSource(catalog, route) {
+  const source = catalog?.find(r => r.id === route);
+  if (!source) return undefined;
+  const { cli, model, effort } = source;
+  return { cli, model, ...(effort ? { effort } : {}) };
 }
 
 export function createAssistantService({
@@ -243,6 +255,7 @@ export function createAssistantService({
         liveRuns: new Map(),
         pendingForceNewSession: new Map(),
         pendingPostRollbacks: new Set(),
+        previews: new Map(),
         schedulesRevision: 0,
         cacheRevision: 0,
         boardLocks: {
@@ -264,10 +277,26 @@ export function createAssistantService({
   }
 
   function getEffectiveRoutes(bucket) {
-    if (bucket.runnerState.routes && bucket.runnerState.routes.length > 0) {
+    if (bucket.runnerState.routes) {
       return bucket.runnerState.routes;
     }
     return DEFAULT_ASSISTANT_ROUTES.map((r) => ({ ...r }));
+  }
+
+  function selectableRoutes(bucket) {
+    return getEffectiveRoutes(bucket).filter(r => !isRetiredAssistantRoute(r) && r.available !== false);
+  }
+
+  function canSelect(bucket, id) {
+    return typeof id === 'string' && selectableRoutes(bucket).some(r => r.id === id.trim());
+  }
+
+  function newTurnRoute(bucket, preferred) {
+    if (canSelect(bucket, preferred)) return preferred.trim();
+    const routes = selectableRoutes(bucket);
+    const next = routes.find(r => r.default) ?? routes[0];
+    if (!next) throw new HttpError(409, 'no-route', '运行器没有可用模型。');
+    return next.id;
   }
 
   function buildRunnerPayload(bucket) {
@@ -277,6 +306,7 @@ export function createAssistantService({
     const activeRunId = [...bucket.liveRuns.values()].find(l => l.kind === 'turn' && !l.bgId)?.runId ?? null;
     return {
       online,
+      routesReported: bucket.runnerState.routes !== null,
       lastSeenAt: lastSeenAt > 0 ? lastSeenAt : null,
       quotas: bucket.runnerState.quotas ?? null,
       activeRunId,
@@ -875,6 +905,7 @@ export function createAssistantService({
         }
         if (live.route) {
           msg.route = live.route;
+          msg.routeSource = live.routeSource;
         }
         if (live.routeLabel) {
           msg.routeLabel = live.routeLabel;
@@ -989,7 +1020,11 @@ export function createAssistantService({
           if (auth.keyTier !== 'internal') throw new HttpError(403, 'forbidden-tier', '私密任务须由内部 Runner 处理。');
           session.cliSessions = {};
         }
-        const fields = await jobBoard(auth, bucket, session, { includeSecret: isSecret });
+        // Confidential storage/output is independent of the privilege to read
+        // previous secrets. A one-shot job gets its own input via userMessage
+        // and an ordinary history projection (including on retry/restart).
+        const oneShot = isSecret && Boolean(candidate.oneShot || userMsg?.oneShot);
+        const fields = await jobBoard(auth, bucket, session, { includeSecret: isSecret && !oneShot });
         const schedules = await readActiveSchedulesForRunner(auth);
         candidate.status = 'running';
         candidate.claimedAt = nowIso;
@@ -1006,6 +1041,7 @@ export function createAssistantService({
           scheduleId: candidate.scheduleId || userMsg?.scheduleId || null,
           scheduleTitle: candidate.scheduleTitle || userMsg?.scheduleTitle || null,
           secret: isSecret,
+          oneShot,
           userMessage: userInput(session, candidate.runId),
         };
         return { claimedTurn, fields, schedules, ...inbox };
@@ -1027,7 +1063,7 @@ export function createAssistantService({
         clearLiveRun(bucket, claimedTurn.runId);
         bucket.liveRuns.set(claimedTurn.runId, {
           boardVersion: sessionOutcome.fields.board.version,
-          ...(claimedTurn.secret && sessionOutcome.fields.secretBoard
+          ...(claimedTurn.secret && !claimedTurn.oneShot && sessionOutcome.fields.secretBoard
             ? { secretBoardVersion: sessionOutcome.fields.secretBoard.version }
             : {}),
           runId: claimedTurn.runId,
@@ -1039,9 +1075,12 @@ export function createAssistantService({
           assistantMessageId: claimedTurn.assistantMessageId,
           route: claimedTurn.route,
           routeLabel: claimedTurn.routeLabel,
+          catalog: routes,
+          routeSource: routeSource(routes, claimedTurn.route),
           scheduleId: claimedTurn.scheduleId,
           scheduleTitle: claimedTurn.scheduleTitle,
           secret: Boolean(claimedTurn.secret),
+          oneShot: claimedTurn.oneShot,
           // Only the runner staging this live turn may read its locked file chunks.
           attachmentGrant: claimedTurn.secret && claimedTurn.userMessage.attachments?.length
             ? randomBytes(32).toString('hex') : null,
@@ -1067,6 +1106,7 @@ export function createAssistantService({
           detail: claimedTurn.statusDetail,
           route: claimedTurn.route,
           routeLabel: claimedTurn.routeLabel,
+          routeSource: routeSource(routes, claimedTurn.route),
         });
 
         const job = {
@@ -1081,7 +1121,7 @@ export function createAssistantService({
           secret: claimedTurn.secret,
           ...(claimedTurn.secret ? { attachmentGrant: bucket.liveRuns.get(claimedTurn.runId).attachmentGrant } : {}),
           userMessage: claimedTurn.userMessage,
-          session: interactContext(sessionOutcome.session, bucket, { includeSecret: claimedTurn.secret }),
+          session: interactContext(sessionOutcome.session, bucket, { includeSecret: claimedTurn.secret && !claimedTurn.oneShot }),
           interactEpoch: sessionOutcome.session.interactEpoch,
           runGrant: bucket.liveRuns.get(claimedTurn.runId).grant,
           ...sessionOutcome.fields,
@@ -1158,7 +1198,7 @@ export function createAssistantService({
           online: runnerPayload.online,
           quotas: runnerPayload.quotas,
           activeRuns: runnerPayload.activeRuns,
-          routeIds: effectiveRoutes.map((r) => `${r.id}:${r.available ?? ''}`),
+          reportedRoutes: bucket.runnerState.routes,
         });
         if (broadcastKey !== bucket.runnerState.lastBroadcastKey) {
           bucket.runnerState.lastBroadcastKey = broadcastKey;
@@ -1262,6 +1302,8 @@ export function createAssistantService({
           live.lastEventAt = nowMs;
           if (typeof body.routeUsed === 'string' && body.routeUsed.trim()) {
             live.route = body.routeUsed.trim();
+            live.routeReported = true;
+            live.routeSource = routeSource(live.catalog, live.route);
             live.routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
               ? body.routeLabel.trim()
               : getAssistantRouteLabel(live.route, bucket.runnerState.routes);
@@ -1281,6 +1323,7 @@ export function createAssistantService({
               content: live.streamedText,
               route: live.route,
               routeLabel: live.routeLabel,
+              routeSource: live.routeSource,
             });
             if (live.bgId && nowMs - (live.lastProgressAt || 0) >= 250) {
               live.lastProgressAt = nowMs;
@@ -1322,6 +1365,7 @@ export function createAssistantService({
               detail,
               route: live.route,
               routeLabel: live.routeLabel,
+              routeSource: live.routeSource,
               ...(Array.isArray(live.toolCalls) && live.toolCalls.length > 0 ? { toolCalls: live.toolCalls } : {}),
             });
           }
@@ -1449,7 +1493,8 @@ export function createAssistantService({
         // Only acknowledge what this job actually received, never a more recent Web edit.
         const acknowledged = status === 'done' ? live?.boardVersion : undefined;
         const hasUpdate = status === 'done' && typeof body.boardUpdate === 'string' && body.boardUpdate.trim();
-        if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
+        if (hasUpdate && live?.oneShot) boardSkipped = 'private-turn';
+        else if (hasUpdate && acknowledged === undefined) boardSkipped = 'unconfirmed-version';
         else if (hasUpdate && body.boardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) boardSkipped = 'board-too-large';
         else if (hasUpdate) {
           const { agentId } = auth;
@@ -1467,7 +1512,7 @@ export function createAssistantService({
             boardSkipped = err.code;
           }
         }
-        const acknowledgedSecret = sensitive && status === 'done' ? live?.secretBoardVersion : undefined;
+        const acknowledgedSecret = sensitive && !live?.oneShot && status === 'done' ? live?.secretBoardVersion : undefined;
         const hasSecretUpdate = sensitive && status === 'done' && typeof body.secretBoardUpdate === 'string' && body.secretBoardUpdate.trim();
         if (hasSecretUpdate && acknowledgedSecret === undefined) secretBoardSkipped = 'unconfirmed-version';
         else if (hasSecretUpdate && body.secretBoardUpdate.length > MAX_ASSISTANT_SHAREBOARD_CHARS) secretBoardSkipped = 'board-too-large';
@@ -1517,10 +1562,15 @@ export function createAssistantService({
               msg.status = status;
               msg.statusDetail = '';
               msg.error = body.error == null ? null : String(body.error);
-              if (routeUsed) {
-                msg.route = routeUsed;
-                msg.routeLabel = routeLabel || getAssistantRouteLabel(routeUsed, bucket.runnerState.routes);
+              if (routeUsed || live?.routeReported) {
+                delete msg.routeUnknown;
+                delete msg.routeLabelOnly;
+                msg.route = routeUsed || live.route;
+                msg.routeSource = routeSource(live?.catalog, msg.route);
+                msg.routeLabel = routeLabel || (msg.route === live?.route && live.routeLabel)
+                  || getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
               } else if (routeLabel) {
+                msg.routeLabelOnly = true;
                 msg.routeLabel = routeLabel;
               } else if (!msg.routeLabel) {
                 msg.routeLabel = getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
@@ -1662,7 +1712,7 @@ export function createAssistantService({
         const runGrant = typeof body.runGrant === 'string' ? body.runGrant : '';
         const live = runId ? bucket.liveRuns.get(runId) : null;
         if (!runId || !runGrant || !live || live.kind !== 'turn' || live.bgId
-          || live.secret !== true || !live.grant || live.grant !== runGrant || live.cancelRequested) {
+          || live.secret !== true || live.oneShot || !live.grant || live.grant !== runGrant || live.cancelRequested) {
           throw new HttpError(403, 'forbidden-run-grant', '无权解密历史或本轮已结束。');
         }
         let targetAgentId = auth.agentId;
@@ -2320,6 +2370,70 @@ export function createAssistantService({
     invalidateCache(bucket);
   }
 
+  // The capability never appears in a URL, Vault, SSE or runner job. This map
+  // contains only IDs, deadlines and a session binding, never message text.
+  const sessionBinding = token => createHash('sha256').update(token).digest('hex');
+  function dropPreview(bucket, grant) {
+    clearTimeout(grant.timer);
+    bucket.previews.delete(grant.key);
+  }
+
+  function issuePreview(bucket, sessionToken, user, reply, until) {
+    const binding = sessionBinding(sessionToken);
+    for (const grant of bucket.previews.values()) {
+      if (grant.binding === binding || grant.until <= now()) dropPreview(bucket, grant);
+    }
+    if (until <= now() || bucket.previews.size >= 32) return undefined;
+    const key = randomBytes(32).toString('hex');
+    const grant = { key, binding, until, runId: user.runId, userId: user.id, replyId: reply.id };
+    bucket.previews.set(key, grant);
+    grant.timer = setTimeout(() => dropPreview(bucket, grant), until - now());
+    grant.timer.unref();
+    return { token: key, remainingMs: until - now() };
+  }
+
+  function requirePreview(bucket, token, key) {
+    const grant = bucket.previews.get(key);
+    if (!grant || grant.until <= now() || grant.binding !== sessionBinding(token)) {
+      throw new HttpError(403, 'preview-ended', '临时查看已结束。');
+    }
+    return grant;
+  }
+
+  function inPreview(grant, m) {
+    return m.runId === grant.runId && (m.role === 'assistant' ? m.id === grant.replyId : m.id === grant.userId);
+  }
+
+  async function handlePreview(req, res) {
+    const token = requireSessionAndCsrf(req);
+    const body = await readJsonBodyWithLimit(req, 1024);
+    if (!isPlainObject(body) || typeof body.token !== 'string') throw new HttpError(400, 'bad-preview', '缺少临时凭证。');
+    const result = await withVaultAuth(token, async base => {
+      const auth = scopedAuth(base, req, body);
+      const bucket = getBucket(auth);
+      const grant = requirePreview(bucket, token, body.token);
+      if (body.hide === true) {
+        dropPreview(bucket, grant);
+        return { ok: true };
+      }
+      // Only the reply is needed. The submitting tab already has the question.
+      // Do not forward statusDetail/tool calls, files, board or error payloads.
+      const live = bucket.liveRuns.get(grant.runId);
+      let reply;
+      if (live?.secret && live.oneShot && live.assistantMessageId === grant.replyId) {
+        reply = { content: live.streamedText, route: live.route, routeLabel: live.routeLabel, routeSource: live.routeSource, status: 'running' };
+      } else {
+        const { session } = await readSessionSafe(auth);
+        requirePreview(bucket, token, body.token);
+        reply = session.messages.find(m => m.secret && m.oneShot && m.role === 'assistant' && inPreview(grant, m));
+        if (!reply) throw new HttpError(403, 'preview-ended', '临时查看已结束。');
+      }
+      const { content, route, routeLabel, routeSource, routeLabelOnly, status } = reply;
+      return { ok: true, runId: grant.runId, id: grant.replyId, content, route, routeLabel, routeSource, routeLabelOnly, status, remainingMs: grant.until - now() };
+    });
+    sendJson(res, 200, result);
+  }
+
   async function handleSecret(req, res) {
     const token = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 16384);
@@ -2327,7 +2441,7 @@ export function createAssistantService({
       throw new HttpError(400, 'bad-secret-flag', 'secret 必须是布尔值。');
     }
     const reveal = body.includeSecret === true || getRequestSearchParams(req).get('includeSecret') === '1';
-    if (!body.secret && !reveal) throw new HttpError(403, 'secret-view-required', '请先开启私密模式。');
+    if (!body.secret && !reveal && !body.previewToken) throw new HttpError(403, 'secret-view-required', '请先开启私密模式。');
     const selectors = ['messageId', 'messageIds', 'runId'].filter(key => Object.hasOwn(body, key));
     const ids = Array.isArray(body.messageIds) ? [...new Set(body.messageIds)] : [];
     const valid = s => typeof s === 'string' && s.trim();
@@ -2345,6 +2459,12 @@ export function createAssistantService({
           if (!targets.length || ids.length && targets.length !== ids.length) {
             throw new HttpError(404, 'message-not-found', '未找到指定消息。');
           }
+          // A one-shot preview can declassify only the exact pair it owns.
+          // Keep the ordinary projection even for a successful declassification.
+          if (!body.secret && !reveal) {
+            const grant = requirePreview(bucket, token, body.previewToken);
+            if (!targets.every(m => inPreview(grant, m))) throw new HttpError(403, 'preview-scope', '仅限本轮消息。');
+          }
           // Only mutate the targets and their locks. Both views need whole turns so a
           // private sibling also suppresses stale attachments, summaries and tool calls.
           const affectedRuns = new Set(targets.map(m => m.runId));
@@ -2361,6 +2481,7 @@ export function createAssistantService({
             if (body.secret) markSecret(msg);
             else {
               delete msg.secret;
+              delete msg.oneShot;
               delete msg.redactedContent;
               delete msg.desensitizeStatus;
               delete msg.desensitizeClaim;
@@ -2373,6 +2494,12 @@ export function createAssistantService({
           for (const live of bucket.liveRuns.values()) {
             if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
           }
+          for (const grant of bucket.previews.values()) {
+            if (result.affected.some(m => inPreview(grant, m)) &&
+                !result.affected.some(m => inPreview(grant, m) && m.oneShot && m.secret)) {
+              dropPreview(bucket, grant);
+            }
+          }
           secretChanged(bucket, result.session, result.affected);
         }
         if (!body.secret) await updateTempAttachmentLocks(auth, tempAttachmentRefs(result.targets), 'unlock');
@@ -2383,6 +2510,7 @@ export function createAssistantService({
   }
 
   async function handlePostMessage(req, res) {
+    const deadline = now() + PREVIEW_MS;
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 512 * 1024);
     if (!isPlainObject(body)) {
@@ -2414,6 +2542,9 @@ export function createAssistantService({
     if (body.secret !== undefined && typeof body.secret !== 'boolean') {
       throw new HttpError(400, 'bad-secret-flag', 'secret 必须是布尔值。');
     }
+    if (body.oneShot !== undefined && (body.oneShot !== true || !body.secret || getRequestSearchParams(req).get('includeSecret') === '1')) {
+      throw new HttpError(400, 'bad-preview', '单轮私密必须以私密消息发送，且不能同时开启全局私密。');
+    }
     const forceNewSession = Boolean(body.forceNewSession || body.secret);
     const requestedRoute = body.route !== undefined && body.route !== null && body.route !== ''
       ? body.route
@@ -2430,7 +2561,7 @@ export function createAssistantService({
       await finalizeTimedOutCancellations(auth, bucket);
       const effectiveRoutes = getEffectiveRoutes(bucket);
 
-      if (requestedRoute !== null && !isKnownAssistantRoute(requestedRoute, effectiveRoutes)) {
+      if (requestedRoute !== null && !canSelect(bucket, requestedRoute)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${String(requestedRoute)}`);
       }
 
@@ -2478,11 +2609,7 @@ export function createAssistantService({
           throw new HttpError(409, 'run-in-progress', '请等待私密回合或旧版 Runner 完成。');
         }
 
-        const route = requestedRoute
-          ? String(requestedRoute).trim()
-          : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
-              ? session.selectedRoute
-              : DEFAULT_ASSISTANT_ROUTE);
+        const route = newTurnRoute(bucket, requestedRoute ?? session.selectedRoute);
         const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
 
         const userMessage = {
@@ -2512,6 +2639,10 @@ export function createAssistantService({
         if (body.secret) {
           markSecret(userMessage);
           markSecret(assistantMessage);
+          if (body.oneShot) {
+            userMessage.oneShot = true;
+            assistantMessage.oneShot = true;
+          }
           session.cliSessions = {};
           if (!lockRefs) {
             lockRefs = tempAttachmentRefs([userMessage]);
@@ -2525,6 +2656,7 @@ export function createAssistantService({
         const restart = !pending && live && !live.cancelRequested && batchable(active)
           && !live.usedTool && !live.streamedText;
         const batch = pending || (restart && active);
+        if (batch && (batch.secret || body.secret)) throw new HttpError(409, 'run-in-progress', '请等待当前回合结束。');
         let bg;
         if (batch) {
           const oldId = batch.runId;
@@ -2589,6 +2721,7 @@ export function createAssistantService({
       return {
         ok: true,
         runId: accepted,
+        ...(body.oneShot ? { preview: issuePreview(bucket, sessionToken, userMessage, assistantMessage, deadline) } : {}),
         merged: updated.merged,
         ...(updated.revoked ? { replacesRunId: updated.revoked } : {}),
         userMessage,
@@ -2653,7 +2786,7 @@ export function createAssistantService({
             if (pool.length >= maxBackgrounds) throw new HttpError(409, 'pool-full', '后台任务已满。');
             const instruction = typeof body.instruction === 'string' && body.instruction.trim();
             const route = body.route ?? session.selectedRoute;
-            if (!instruction || instruction.length > MAX_ASSISTANT_MESSAGE_CHARS || !isKnownAssistantRoute(route, routes)
+            if (!instruction || instruction.length > MAX_ASSISTANT_MESSAGE_CHARS || !(fromRunner ? isKnownAssistantRoute(route, routes) : canSelect(bucket, route))
               || (body.subdir !== undefined && (typeof body.subdir !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.subdir)))) {
               throw new HttpError(400, 'bad-task', '请检查指令、模型路线和工作子目录。');
             }
@@ -2844,7 +2977,7 @@ export function createAssistantService({
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
       const effectiveRoutes = getEffectiveRoutes(bucket);
-      if (!isKnownAssistantRoute(route, effectiveRoutes)) {
+      if (!canSelect(bucket, route)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${route || '(空)'}`);
       }
 
@@ -2908,6 +3041,7 @@ export function createAssistantService({
 
         for (const live of bucket.liveRuns.values()) if (live.kind === 'compact') clearLiveRun(bucket, live.runId);
         invalidateCache(bucket);
+        for (const grant of bucket.previews.values()) dropPreview(bucket, grant);
         broadcastSse(bucket, 'session_cleared', {
           session: updated.session,
         });
@@ -3034,7 +3168,7 @@ export function createAssistantService({
       const auth = scopedAuth(baseAuth, req, body);
       const bucket = getBucket(auth);
       const effectiveRoutes = getEffectiveRoutes(bucket);
-      if (requestedRoute !== null && !isKnownAssistantRoute(requestedRoute, effectiveRoutes)) {
+      if (requestedRoute !== null && !canSelect(bucket, requestedRoute)) {
         throw new HttpError(400, 'bad-route', `未知的模型路由：${String(requestedRoute)}`);
       }
 
@@ -3144,7 +3278,7 @@ export function createAssistantService({
         if (body.route !== undefined) {
           if (body.route === null || body.route === '') {
             route = null;
-          } else if (isKnownAssistantRoute(body.route, effectiveRoutes)) {
+          } else if (body.route === cur.route || canSelect(bucket, body.route)) {
             route = String(body.route).trim();
           } else {
             throw new HttpError(400, 'bad-route', `未知的模型路由：${String(body.route)}`);
@@ -3450,6 +3584,11 @@ export function createAssistantService({
       }
       return true;
     }
+    if (pathname === '/api/ai-desk/assistant/preview') {
+      if (req.method !== 'POST') throw new HttpError(405, 'method-not-allowed', '仅支持 POST。');
+      await handlePreview(req, res);
+      return true;
+    }
     if (pathname === '/api/ai-desk/assistant/messages') {
       if (req.method === 'GET') {
         await handleGetMessages(req, res);
@@ -3560,6 +3699,7 @@ export function createAssistantService({
   }
 
   function closeBucket(bucket) {
+    for (const grant of bucket.previews.values()) dropPreview(bucket, grant);
     for (const waiter of [...bucket.pollWaiters]) {
       waiter.close();
     }

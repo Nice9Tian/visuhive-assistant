@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
-import type { NotebookGroup, NotebookKind } from '@visuhive/assistant';
-import { formatFileSize, formatUpdatedAt, formatWriter } from '../api.ts';
+import { useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
+import { getFileGroups, type NotebookGroup, type NotebookKind } from '@visuhive/assistant';
+import { Action, DeskHeader, Icon, Menu } from './Desk.tsx';
+import { formatFileSize, formatUpdatedAt, formatWriter, redirectToLogin } from '../api.ts';
 import {
   buildDirectoryLevel,
   clampValidFolderPath,
@@ -69,7 +70,9 @@ interface ListViewProps {
     id: string,
     patch: { archived?: boolean; group?: string; title?: string },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
-  onCreateGroup: (title: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  active: boolean;
+  onCreateItem: (kind: NotebookKind, group: string, title: string) => Promise<{ ok: true; id: string } | { ok: false; error: string }>;
+  onCreateGroup: (title: string, previous?: NotebookGroup) => Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   onDeleteItem: (id: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   onOpenFile: (file: FileManifestItem) => void;
   onOpenMemory: (memory: MemoryManifestItem) => void;
@@ -83,6 +86,16 @@ const KIND_LABELS: Record<NotebookKind, string> = {
 };
 
 const DEFAULT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
+const sorts = ['最近更新', '名称排序', '最早更新'];
+function timestamp(value: string | number | null | undefined) {
+  if (!value) return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(String(value)) || 0;
+}
+function compare(mode: number, a: {title: string; updatedAt?: string | number | null}, b: typeof a) {
+  if (mode === 1) return a.title.localeCompare(b.title, 'zh-CN');
+  return (mode === 0 ? -1 : 1) * (timestamp(a.updatedAt) - timestamp(b.updatedAt));
+}
 const FILTER_ALL = '__all__';
 const FILTER_UNGROUPED = '__ungrouped__';
 
@@ -122,7 +135,7 @@ export function ListView({
   onRefresh,
   onOpenItem,
   onPatchItemMeta,
-  onCreateGroup,
+  active, onCreateItem, onCreateGroup,
   onDeleteItem,
   onOpenFile,
   onOpenMemory,
@@ -144,6 +157,36 @@ export function ListView({
   const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFileUploaded });
   const [memoryQuery, setMemoryQuery] = useState('');
 
+  const [ordering, setOrdering] = useState({ notebook: 0, files: 0, memory: 0 });
+  const [kindFilter, setKindFilter] = useState('');
+  const [fileType, setFileType] = useState('');
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const [renaming, setRenaming] = useState<NotebookGroup>();
+  const [newItem, setNewItem] = useState<{ kind: NotebookKind; group: string; folder: string }>();
+  const [locate, setLocate] = useState<string>();
+  const library = useRef<HTMLDivElement>(null);
+  const scroll = useRef({ notebook: 0, memory: 0, files: 0 });
+  useLayoutEffect(() => {
+    if (!active || !library.current) return;
+    library.current.scrollTop = scroll.current[listSection];
+    if (locate && listSection === 'notebook') {
+      library.current.querySelector<HTMLElement>(locate)?.scrollIntoView({ block: 'center' });
+      // Clearing locate reruns this effect before the browser dispatches scroll.
+      scroll.current[listSection] = library.current.scrollTop;
+      setLocate(undefined);
+    }
+  }, [active, listSection, locate]);
+  const toggle = (id: string) => setCollapsed(old => {
+    const next = new Set(old);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const sort = ordering[listSection];
+  const [query, setQuery, label, placeholder] = listSection === 'notebook'
+    ? [notebookQuery, setNotebookQuery, '搜索表格或文档', '搜索记事本'] as const
+    : listSection === 'memory' ? [memoryQuery, setMemoryQuery, '搜索记忆', '搜索记忆'] as const
+    : [fileQuery, setFileQuery, '搜索文件', '搜索云盘'] as const;
+
   // 新建分组弹窗
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [newGroupTitle, setNewGroupTitle] = useState('');
@@ -162,7 +205,8 @@ export function ListView({
 
   const itemBusy = itemMetaBusy || itemDeleting;
 
-  const activeItems = useMemo(() => items.filter((item) => !item.archived), [items]);
+  const activeItems = useMemo(() => items.filter(item => !item.archived && (!kindFilter || item.kind === kindFilter))
+    .sort((a, b) => compare(ordering.notebook, a, b)), [items, kindFilter, ordering]);
   const archivedItems = useMemo(() => items.filter((item) => Boolean(item.archived)), [items]);
 
   const filteredSections = useMemo(() => {
@@ -190,9 +234,9 @@ export function ListView({
 
     const ordered: Array<{ id: string; title: string; items: ManifestItemSummary[]; builtin?: boolean }> = [];
     const usedGroupIds = new Set<string>();
-    for (const g of groups) {
+    for (const g of groups.length ? groups : getFileGroups(null)) {
       const list = buckets.get(g.id) ?? [];
-      if (list.length > 0 || (!q && !g.builtin)) {
+      if (list.length > 0 || (!q && !kindFilter)) {
         ordered.push({ id: g.id, title: g.title, items: list, builtin: g.builtin });
         usedGroupIds.add(g.id);
       }
@@ -203,7 +247,7 @@ export function ListView({
       }
     }
     return ordered;
-  }, [groups, activeItems, notebookQuery]);
+  }, [groups, activeItems, notebookQuery, kindFilter]);
 
   const filteredArchivedItems = useMemo(() => {
     const q = archiveQuery.trim().toLowerCase();
@@ -228,16 +272,32 @@ export function ListView({
     setManageError(null);
   };
 
+  const askName = (item?: typeof newItem, folder?: NotebookGroup) => {
+    setNewGroupTitle(folder?.title ?? '');
+    setRenaming(folder);
+    setNewItem(item);
+    setGroupModalError(null);
+    setGroupModalOpen(true);
+  };
   const handleSubmitNewGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (itemBusy) return;
     const clean = newGroupTitle.trim();
     if (!clean) {
-      setGroupModalError('分组名称不能为空。');
+      setGroupModalError('名称不能为空。');
       return;
     }
     setGroupModalError(null);
-    const res = await onCreateGroup(clean);
+    const res = newItem ? await onCreateItem(newItem.kind, newItem.group, clean) : await onCreateGroup(clean, renaming);
     if (res.ok) {
+      setNotebookQuery('');
+      setKindFilter('');
+      setCollapsed(old => {
+        const next = new Set(old);
+        next.delete(newItem?.group ?? res.id);
+        return next;
+      });
+      setLocate(`[${newItem ? 'data-record' : 'data-group-id'}="${CSS.escape(res.id)}"]`);
       setNewGroupTitle('');
       setGroupModalOpen(false);
     } else {
@@ -333,10 +393,13 @@ export function ListView({
     [fileFolderPath, files],
   );
 
-  const directoryLevel = useMemo(
-    () => buildDirectoryLevel(files, effectiveFolderPath),
-    [effectiveFolderPath, files],
-  );
+  const visibleFiles = useMemo(() => files.filter(file => !fileType || getFileTypeBadge(file).label === fileType)
+    .sort((a, b) => compare(ordering.files, a, b)), [files, fileType, ordering]);
+  const directoryLevel = useMemo(() => {
+    const level = buildDirectoryLevel(visibleFiles, effectiveFolderPath);
+    level.directFiles.sort((a, b) => compare(ordering.files, a.file, b.file));
+    return level;
+  }, [effectiveFolderPath, visibleFiles, ordering]);
 
   const isTreeMode = fileViewMode === 'tree';
   const trimmedFileQuery = fileQuery.trim();
@@ -398,14 +461,14 @@ export function ListView({
   const filteredFiles = useMemo(() => {
     const q = trimmedFileQuery.toLowerCase();
     const byGroup = effectiveGroupFilter === FILTER_ALL
-      ? files
-      : files.filter((file) => {
+      ? visibleFiles
+      : visibleFiles.filter((file) => {
           const g = (file.group || '').trim();
           return effectiveGroupFilter === FILTER_UNGROUPED ? !g : g === effectiveGroupFilter;
         });
     if (!q) return byGroup;
     return byGroup.filter((file) => matchesFileQuery(file, q));
-  }, [effectiveGroupFilter, files, trimmedFileQuery]);
+  }, [effectiveGroupFilter, visibleFiles, trimmedFileQuery]);
 
   const treeSearchResult = useMemo(() => {
     if (!isTreeSearching) {
@@ -416,7 +479,7 @@ export function ListView({
     }
     const q = trimmedFileQuery.toLowerCase();
     const allMatches: Array<{ file: FileManifestItem; resolved: ReturnType<typeof resolveFileHierarchyPath> }> = [];
-    for (const file of files) {
+    for (const file of visibleFiles) {
       if (matchesFileQuery(file, q)) {
         allMatches.push({ file, resolved: resolveFileHierarchyPath(file) });
       }
@@ -428,7 +491,7 @@ export function ListView({
       isPathPrefix(entry.resolved.folderSegments, effectiveFolderPath),
     );
     return { scopedMatches, allMatchCount: allMatches.length };
-  }, [effectiveFolderPath, files, isTreeSearching, trimmedFileQuery]);
+  }, [effectiveFolderPath, visibleFiles, isTreeSearching, trimmedFileQuery]);
 
   const validSelectedTransferIds = useMemo(() => {
     if (selectedTransferIds.length === 0) return [];
@@ -496,6 +559,7 @@ export function ListView({
       <>
         <div className="item-card__main">
           <div className="item-card__top">
+            <span className={`fileTile ${badge.tone}Tile`}><Icon name={badge.tone === 'image' ? 'photo' : 'doc'}/></span>
             <span className={`kind-badge file-badge--${badge.tone}`}>
               {badge.label}
             </span>
@@ -514,7 +578,7 @@ export function ListView({
               </span>
             )}
             {file.protected && (
-              <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
+              <span className="file-flag-badge file-flag-badge--protected"><Icon name="lockIcon"/> 已保护</span>
             )}
             {file.access === 'secret' && (
               <span className="access-tag access-tag--secret">保密</span>
@@ -530,7 +594,7 @@ export function ListView({
                   onChangeFileFolderPath(opts.pathSegmentsForChip!);
                 }}
               >
-                <span aria-hidden="true">📁 </span>
+                <span aria-hidden="true"><Icon name="folder"/> </span>
                 {opts.pathSegmentsForChip.join(' / ')}
               </button>
             )}
@@ -597,8 +661,9 @@ export function ListView({
 
   const filteredMemories = useMemo(() => {
     const q = memoryQuery.trim().toLowerCase();
-    if (!q) return memories;
-    return memories.filter((mem) => {
+    const sorted = memories.slice().sort((a, b) => Number(b.pinned) - Number(a.pinned) || compare(ordering.memory, a, b));
+    if (!q) return sorted;
+    return sorted.filter((mem) => {
       const hay = [
         mem.title,
         mem.category,
@@ -610,7 +675,7 @@ export function ListView({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [memories, memoryQuery]);
+  }, [memories, memoryQuery, ordering]);
 
   const usedBytes = filesUsage?.usedBytes ?? 0;
   const limitBytes = filesUsage?.limitBytes || DEFAULT_LIMIT_BYTES;
@@ -618,110 +683,55 @@ export function ListView({
   const quotaTone = quotaPercent >= 95 ? 'danger' : (quotaPercent >= 80 ? 'warn' : 'normal');
 
   return (
-    <div className="page-shell">
-      <header className="top-bar top-bar--list">
-        <div className="brand-block">
-          <span className="brand-mark" aria-hidden="true">AD</span>
-          <div className="brand-text">
-            <h1 className="brand-title">AI Desk</h1>
-            {account && <span className="account-pill">{account.name}</span>}
-          </div>
+    <div className="page-shell" hidden={!active}>
+      <DeskHeader>
+        <div className="wrap" id="categories" role="tablist" aria-label="内容类型">
+          {(['notebook', 'files', 'memory'] as const).map((tab, index) => (
+            <button key={tab} role="tab" aria-selected={listSection === tab}
+              onClick={() => listSection === tab ? library.current?.scrollTo(0, 0) : onSelectListSection(tab)}>
+              <Icon name={tab === 'files' ? 'cloud' : tab}/>{['记事本', '云盘', 'AI 记忆'][index]}
+            </button>
+          ))}
         </div>
-
-        <div className="top-bar__actions">
-          {statusMessage && <span className="status-pill">{statusMessage}</span>}
-          <button
-            type="button"
-            className={`icon-btn${refreshing ? ' is-spinning' : ''}`}
-            onClick={onRefresh}
-            disabled={refreshing}
-            aria-label="刷新列表"
-            title="刷新列表"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="23 4 23 10 17 10" />
-              <polyline points="1 20 1 14 7 14" />
-              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-            </svg>
-          </button>
-        </div>
-      </header>
-
-      <div className="page-content">
-        <div className="segmented-control" role="tablist" aria-label="内容类型">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={listSection === 'notebook'}
-            className={`segmented-control__btn${listSection === 'notebook' ? ' is-active' : ''}`}
-            onClick={() => onSelectListSection('notebook')}
-          >
-            记事本
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={listSection === 'files'}
-            className={`segmented-control__btn${listSection === 'files' ? ' is-active' : ''}`}
-            onClick={() => onSelectListSection('files')}
-          >
-            文件
-            {files.length > 0 && <span className="segmented-control__badge">{files.length}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={listSection === 'memory'}
-            className={`segmented-control__btn${listSection === 'memory' ? ' is-active' : ''}`}
-            onClick={() => onSelectListSection('memory')}
-          >
-            记忆
-            {memories.length > 0 && <span className="segmented-control__badge">{memories.length}</span>}
-          </button>
-        </div>
-
-        {listSection === 'notebook' ? (
-          <>
-            <div className="memory-toolbar notebook-toolbar">
-              <div className="search-wrap memory-toolbar__search">
-                <svg className="search-wrap__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="8" />
-                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                </svg>
-                <input
-                  type="search"
-                  className="search-input"
-                  value={notebookQuery}
-                  onChange={(e) => setNotebookQuery(e.target.value)}
-                  placeholder="搜索表格、计划表或文档…"
-                  aria-label="搜索表格或文档"
-                />
-                {notebookQuery && (
-                  <button
-                    type="button"
-                    className="search-clear"
-                    onClick={() => setNotebookQuery('')}
-                    aria-label="清空搜索"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className="btn btn--secondary btn--compact memory-toolbar__create"
-                onClick={() => {
-                  setNewGroupTitle('');
-                  setGroupModalError(null);
-                  setGroupModalOpen(true);
-                }}
-                disabled={itemMetaBusy || (loading && items.length === 0)}
-              >
-                新建分组
-              </button>
+      </DeskHeader>
+      <div id="library" ref={library} onScroll={e => {
+        if (active) scroll.current[listSection] = e.currentTarget.scrollTop;
+      }}>
+        <div className="wrap" id="listing">
+          <div id="toolbar">
+            <div className="find"><Icon name="searchIcon"/>
+              <input type="search" autoComplete="off" value={query} onChange={e => setQuery(e.target.value)}
+                aria-label={label} placeholder={placeholder}/>
+              {query && <button id="clear" aria-label="清空搜索" onClick={() => setQuery('')}><Icon name="x"/></button>}
             </div>
-
+            <Menu label="排序与筛选" id="order" icon="sortIcon" className={`neutral${sort || (listSection === 'notebook' ? kindFilter : listSection === 'files' && fileType) ? ' filtered' : ''}`}
+              trigger={<span>{sorts[sort]}</span>}>
+              <div className="menuTitle">排序方式</div>
+              {sorts.map((name, i) => <Action key={name} selected={i === sort}
+                onClick={() => setOrdering({ ...ordering, [listSection]: i })}>{name}</Action>)}
+              {listSection === 'notebook' && <><hr/>{['', 'doc', 'sheet', 'plan'].map(k =>
+                <Action key={k} icon={k} onClick={() => setKindFilter(k)} selected={kindFilter === k}>
+                  {KIND_LABELS[k as NotebookKind] || '全部类型'}
+                </Action>)}</>}
+              {listSection === 'files' && <><hr/>{['', ...new Set(files.map(f => getFileTypeBadge(f).label))].map(k =>
+                <Action key={k} onClick={() => setFileType(k)} selected={fileType === k}>{k || '全部类型'}</Action>)}</>}
+              <hr/><div className="menuTitle">{account?.name}</div>
+              <Action icon="refresh" disabled={refreshing} onClick={onRefresh}>刷新列表</Action>
+              <Action icon="lockIcon" onClick={redirectToLogin}>登录 / 切换账号</Action>
+            </Menu>
+            {listSection === 'notebook' ? (
+              <button className="neutral addHere folderAdd" aria-label="新建文件夹" title="新建文件夹"
+                disabled={loading || itemBusy || !csrfToken} onClick={() => askName()}><Icon name="folderPlus"/></button>
+            ) : listSection === 'files' ? (
+              <button className="neutral addHere" id="files-upload-btn" aria-label="上传文件" title="上传文件"
+                disabled={!csrfToken} onClick={() => fileInputRef.current?.click()}><Icon name="upload"/></button>
+            ) : <button className="neutral addHere" aria-label="新建记忆" title="新建记忆" disabled={!csrfToken}
+              onClick={onCreateMemory}><Icon name="plus"/></button>}
+          </div>
+          {listSection === 'files' && fileType && <button className="plain" onClick={() => setFileType('')}>{fileType}<Icon name="x"/></button>}
+          {listSection === 'notebook' && kindFilter && <button className="plain" onClick={() => setKindFilter('')}>{KIND_LABELS[kindFilter as NotebookKind]}<Icon name="x"/></button>}
+          {listSection === 'notebook' ? (
+            <>
             {error && (
               <div className="alert-banner alert-banner--error" role="alert">
                 <span>{error}</span>
@@ -746,11 +756,11 @@ export function ListView({
                 <div className="skeleton-card" />
                 <div className="skeleton-card" />
               </div>
-            ) : items.length === 0 ? (
+            ) : !csrfToken ? (
               <div className="empty-card">
-                <p className="empty-card__title">还没有同步的表格或文档</p>
+                <p className="empty-card__title">记事本尚未加载</p>
                 <p className="empty-card__desc">
-                  请先在桌面端 WinAuto 登录同一个 VisuHive 账号完成首次同步，随后即可在手机随时查看与编辑。
+                  请刷新页面后重试。
                 </p>
               </div>
             ) : (
@@ -772,100 +782,66 @@ export function ListView({
                   <div className="group-list">
                     {filteredSections.map((section) => (
                       <section key={section.id} className="group-section" data-group-id={section.id}>
-                        <div className="group-section__header">
-                          <h2 className="group-section__title">{section.title}</h2>
-                          <span className="group-section__count">{section.items.length}</span>
-                        </div>
-
-                        {section.items.length === 0 ? (
-                          <p className="group-section__empty">暂无活跃条目，可在条目「管理」中移入此分组</p>
-                        ) : (
-                          <div className="item-card-list">
-                            {section.items.map((item) => {
-                              const timeStr = formatUpdatedAt(item.updatedAt);
-                              const writerStr = formatWriter(item.writer);
-                              const isSelected = selectedItemId === item.id;
-                              return (
-                                <div key={item.id} className={`item-card-row${isSelected ? ' is-selected' : ''}`}>
-                                  <button
-                                    type="button"
-                                    className={`item-card${isSelected ? ' is-selected' : ''}`}
-                                    onClick={() => onOpenItem(item)}
-                                  >
-                                    <div className="item-card__main">
-                                      <div className="item-card__top">
-                                        <span className={`kind-badge kind-badge--${item.kind}`}>
-                                          {KIND_LABELS[item.kind]}
-                                        </span>
-                                        <span className="item-card__title">{item.title || item.id}</span>
-                                      </div>
-
-                                      <div className="item-card__meta">
-                                        {item.access === 'read' && (
-                                          <span className="access-tag access-tag--read">AI 只读</span>
-                                        )}
-                                        {item.access === 'secret' && (
-                                          <span className="access-tag access-tag--secret">仅自己可见</span>
-                                        )}
-                                        {item.version > 0 && (
-                                          <span className="meta-chip">v{item.version}</span>
-                                        )}
-                                        {writerStr && <span className="meta-text">{writerStr}</span>}
-                                        {timeStr && <span className="meta-text">{timeStr}</span>}
-                                      </div>
-                                    </div>
-
-                                    <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                      <polyline points="9 18 15 12 9 6" />
-                                    </svg>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    className="item-card-more"
-                                    data-manage-item={item.id}
-                                    onClick={() => openManageModal(item)}
-                                    disabled={itemMetaBusy}
-                                    aria-label="更多操作"
-                                    title="重命名、移动分组或归档"
-                                  >
-                                    ···
-                                  </button>
-                                </div>
-                              );
-                            })}
+                        <div className="sectionHead">
+                          <button aria-expanded={!collapsed.has(section.id)} onClick={() => toggle(section.id)}>
+                            <Icon name="down"/><span className="ell">{section.title}</span>
+                            <span className="total">{section.items.length}</span>
+                          </button>
+                          <div className="folderTools">
+                            <button className="addNote" aria-label={`在「${section.title}」中新建笔记`} title="新建笔记"
+                              disabled={itemBusy} onClick={() => askName({ kind: 'doc', group: section.id, folder: section.title })}>
+                              <Icon name="plus"/>
+                            </button>
+                            <Menu label={`管理文件夹 ${section.title}`} icon="verticalDots" disabled={itemBusy}>
+                              {(['sheet', 'plan'] as const).map(kind => (
+                                <Action key={kind} icon={kind} onClick={() => askName({ kind, group: section.id, folder: section.title })}>
+                                  新建{KIND_LABELS[kind]}
+                                </Action>
+                              ))}
+                              <hr/><Action icon="editIcon" onClick={() => askName(undefined, { id: section.id, title: section.title, builtin: !!section.builtin })}>
+                                重命名文件夹
+                              </Action>
+                            </Menu>
                           </div>
-                        )}
+                        </div>
+                        {!collapsed.has(section.id) && <div className="groupBody">
+                          {!section.items.length && <div className="blank">这个文件夹还是空的</div>}
+                          {section.items.map(item => {
+                            const time = formatUpdatedAt(item.updatedAt);
+                            return <div className="record" key={item.id} data-record={item.id}>
+                              <button className="fileInfo" title={[item.title, formatWriter(item.writer), time].filter(Boolean).join(' · ')}
+                                onClick={() => onOpenItem(item)}>
+                                <span className={`fileTile ${item.kind}Tile`}><Icon name={item.kind}/></span>
+                                <span className="fileText">
+                                  <span className="fileName"><span className="ell">{item.title || item.id}</span>
+                                    {item.access === 'secret' && <Icon name="lockIcon" className="confidential"/>}
+                                  </span>
+                                  <span className="subtitle">
+                                    <span className="ell">{KIND_LABELS[item.kind]}
+                                      {item.access !== 'write' && <span>{item.access === 'read' ? ' · AI 只读' : ' · 仅自己可见'}</span>}
+                                      {item.version > 0 && ` · v${item.version}`}
+                                    </span>
+                                    {time && <span className="tinyDate">· {time}</span>}
+                                  </span>
+                                </span>
+                                <span className="when">{time}</span>
+                              </button>
+                              <button className="more" data-manage-item={item.id} disabled={itemBusy} aria-label="更多操作"
+                                title="重命名、移动分组或归档" onClick={() => openManageModal(item)}><Icon name="dots"/></button>
+                            </div>;
+                          })}
+                        </div>}
                       </section>
                     ))}
                   </div>
                 )}
 
                 <section className="archive-box" aria-label="归档箱">
-                  <button
-                    type="button"
-                    className="archive-box__toggle"
-                    aria-expanded={archiveOpen}
-                    onClick={() => setArchiveOpen((prev) => !prev)}
-                  >
-                    <span className="archive-box__title-wrap">
-                      <svg
-                        className={`archive-box__chevron${archiveOpen ? ' is-open' : ''}`}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <polyline points="9 18 15 12 9 6" />
-                      </svg>
-                      <span className="archive-box__title">归档箱</span>
-                    </span>
-                    <span className="group-section__count archive-box__badge">{archivedItems.length}</span>
-                  </button>
-
+                  <div className="sectionHead">
+                    <button className="archive-box__toggle" aria-expanded={archiveOpen} onClick={() => setArchiveOpen(prev => !prev)}>
+                      <Icon name="down"/><Icon name="archive"/>归档箱 <span className="total archive-box__badge">{archivedItems.length}</span>
+                    </button>
+                  </div>
                   {archiveOpen && (
                     <div className="archive-box__body">
                       {archivedItems.length === 0 ? (
@@ -981,10 +957,10 @@ export function ListView({
             {groupModalOpen && (
               <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="new-group-dialog-title">
                 <form className="modal-card" onSubmit={(e) => void handleSubmitNewGroup(e)}>
-                  <h2 id="new-group-dialog-title" className="modal-card__title">新建自定义分组</h2>
-                  <p className="modal-card__desc">用于整理记事本中的文档与表格，同步到桌面端与在线 MCP。</p>
+                  <h2 id="new-group-dialog-title" className="modal-card__title">{newItem ? `新建${newItem.kind === 'doc' ? '笔记' : KIND_LABELS[newItem.kind]}` : renaming ? '重命名文件夹' : '新建文件夹'}</h2>
+                  <p className="modal-card__desc">{newItem ? `所在文件夹：「${newItem.folder}」 · 默认允许 AI 读写${newItem.kind === 'plan' ? ' · 计划表不可删除或归档' : ''}` : '记事本分组，同步到桌面端与在线 MCP。'}</p>
                   <label className="modal-field">
-                    <span className="modal-field__label">分组名称</span>
+                    <span className="modal-field__label">{newItem ? (newItem.kind === 'doc' ? '笔记名称' : '名称') : '文件夹名称'}</span>
                     <input
                       id="new-group-title-input"
                       type="text"
@@ -1014,7 +990,7 @@ export function ListView({
                       取消
                     </button>
                     <button type="submit" className="btn btn--primary" disabled={itemMetaBusy}>
-                      {itemMetaBusy ? '创建中…' : '创建'}
+                      {itemMetaBusy ? '保存中…' : renaming ? '保存' : '创建'}
                     </button>
                   </div>
                 </form>
@@ -1195,31 +1171,6 @@ export function ListView({
               </div>
             </div>
 
-            <div className="search-wrap">
-              <svg className="search-wrap__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="8" />
-                <line x1="21" y1="21" x2="16.65" y2="16.65" />
-              </svg>
-              <input
-                type="search"
-                className="search-input"
-                value={fileQuery}
-                onChange={(e) => setFileQuery(e.target.value)}
-                placeholder="搜索文件名、标题或类型…"
-                aria-label="搜索文件"
-              />
-              {fileQuery && (
-                <button
-                  type="button"
-                  className="search-clear"
-                  onClick={() => setFileQuery('')}
-                  aria-label="清空搜索"
-                >
-                  ×
-                </button>
-              )}
-            </div>
-
             <div className="files-upload-bar">
               <input
                 id="files-upload-group-input"
@@ -1247,14 +1198,6 @@ export function ListView({
                       <option key={g.name} value={g.name} />
                     ))}
               </datalist>
-              <button
-                type="button"
-                id="files-upload-btn"
-                className="btn btn--primary btn--compact"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                上传文件
-              </button>
               {files.length > 0 && (
                 <button
                   type="button"
@@ -1407,7 +1350,7 @@ export function ListView({
                         aria-current={effectiveFolderPath.length === 0 ? 'location' : undefined}
                         onClick={() => onChangeFileFolderPath([])}
                       >
-                        <span aria-hidden="true">📁 </span>
+                        <span aria-hidden="true"><Icon name="folder"/> </span>
                         全部文件
                       </button>
                       {effectiveFolderPath.map((seg, idx) => {
@@ -1485,7 +1428,7 @@ export function ListView({
                     aria-pressed={effectiveGroupFilter === g.name}
                     onClick={() => setFileGroupFilter(g.name)}
                   >
-                    <span aria-hidden="true">📁 </span>
+                    <span aria-hidden="true"><Icon name="folder"/> </span>
                     {g.name}
                     <span className="file-group-chip__count">{g.count}</span>
                   </button>
@@ -1523,7 +1466,7 @@ export function ListView({
               <div className="empty-card">
                 <p className="empty-card__title">还没有上传的文件</p>
                 <p className="empty-card__desc">
-                  点击上方「上传文件」或把文件拖进来即可上传（单文件最大 512 MB，端到端加密保存）；也可通过本机 MCP 工具 visuhive_file_upload 上传 PPT、PDF、图片或数据包，随后在此预览与下载。
+                  点击上方「上传文件」或把文件拖进来即可上传（单文件最大 512 MB，加密保存）；也可通过本机 MCP 工具 visuhive_file_upload 上传 PPT、PDF、图片或数据包，随后在此预览与下载。
                 </p>
               </div>
             ) : isTreeSearching ? (
@@ -1627,11 +1570,7 @@ export function ListView({
                       >
                         <div className="item-card__main">
                           <div className="item-card__top file-folder-card__top">
-                            <span className="file-folder-card__icon" aria-hidden="true">
-                              <svg viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z" />
-                              </svg>
-                            </span>
+                            <span className="fileTile folderTile"><Icon name="folder"/></span>
                             <span className="kind-badge file-folder-badge">文件夹</span>
                             <span className="item-card__title file-folder-card__name" title={folder.name}>
                               {folder.name}
@@ -1650,7 +1589,7 @@ export function ListView({
                               <span className="meta-chip">{folder.subfolderCount} 个子目录</span>
                             )}
                             {folder.hasProtected && (
-                              <span className="file-flag-badge file-flag-badge--protected">🔒 含受保护</span>
+                              <span className="file-flag-badge file-flag-badge--protected"><Icon name="lockIcon"/> 含受保护</span>
                             )}
                             {folder.hasSecret && (
                               <span className="access-tag access-tag--secret">含保密</span>
@@ -1748,41 +1687,6 @@ export function ListView({
           </div>
         ) : (
           <>
-            <div className="memory-toolbar">
-              <div className="search-wrap memory-toolbar__search">
-                <svg className="search-wrap__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="8" />
-                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                </svg>
-                <input
-                  type="search"
-                  className="search-input"
-                  value={memoryQuery}
-                  onChange={(e) => setMemoryQuery(e.target.value)}
-                  placeholder="搜索标题、分类、标签或摘要…"
-                  aria-label="搜索记忆"
-                />
-                {memoryQuery && (
-                  <button
-                    type="button"
-                    className="search-clear"
-                    onClick={() => setMemoryQuery('')}
-                    aria-label="清空搜索"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className="btn btn--primary btn--compact memory-toolbar__create"
-                onClick={onCreateMemory}
-              >
-                新建记忆
-              </button>
-            </div>
-
             {memoriesError && (
               <div className="alert-banner alert-banner--error" role="alert">
                 <span>{memoriesError}</span>
@@ -1815,50 +1719,39 @@ export function ListView({
                 </button>
               </div>
             ) : (
-              <div className="item-card-list memory-card-list">
-                {filteredMemories.map((mem) => {
-                  const timeStr = formatUpdatedAt(mem.updatedAt || mem.createdAt);
-                  const isSelected = selectedMemoryId === mem.id;
-                  return (
-                    <button
-                      key={mem.id}
-                      type="button"
-                      className={`item-card memory-card${isSelected ? ' is-selected' : ''}`}
-                      onClick={() => onOpenMemory(mem)}
-                    >
-                      <div className="item-card__main">
-                        <div className="item-card__top">
-                          {mem.pinned && (
-                            <span className="memory-pin-badge">置顶</span>
-                          )}
-                          <span className="kind-badge memory-cat-badge">
-                            {mem.category}
+              <div className="memory-card-list">
+                {[true, false].map(pinned => {
+                  const subset = filteredMemories.filter(mem => Boolean(mem.pinned) === pinned);
+                  if (!subset.length) return null;
+                  const id = `memory:${pinned}`;
+                  return <section key={id}>
+                    <div className="sectionHead">
+                      <button aria-expanded={!collapsed.has(id)} onClick={() => toggle(id)}>
+                        <Icon name="down"/>{pinned ? '核心记忆' : '其他记忆'}<span className="total">{subset.length}</span>
+                      </button>
+                    </div>
+                    {!collapsed.has(id) && <div className="groupBody">
+                      {subset.map(mem => <div className="record" key={mem.id}>
+                        <button className="fileInfo memory-card" onClick={() => onOpenMemory(mem)}>
+                          <span className="fileTile memoryTile"><Icon name="memory"/></span>
+                          <span className="fileText">
+                            <span className="fileName"><span className="ell">{mem.title}</span>{mem.pinned && <Icon name="tack"/>}</span>
+                            {mem.summary && <span className="summary ell">{mem.summary}</span>}
+                            <span className="subtitle"><span className="ell memTag">{[mem.category, ...mem.tags.map(t => '#' + t)].join(' · ')}</span>
+                              <span className="tinyDate">· {formatUpdatedAt(mem.updatedAt)}</span>
+                            </span>
                           </span>
-                          <span className="item-card__title">{mem.title}</span>
-                        </div>
-
-                        <div className="item-card__meta">
-                          {mem.tags.map((tag) => (
-                            <span key={tag} className="meta-chip memory-tag-chip">#{tag}</span>
-                          ))}
-                          {timeStr && <span className="meta-text">{timeStr}</span>}
-                        </div>
-
-                        {mem.summary && (
-                          <p className="file-card__summary">{mem.summary}</p>
-                        )}
-                      </div>
-
-                      <svg className="item-card__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polyline points="9 18 15 12 9 6" />
-                      </svg>
-                    </button>
-                  );
+                          <span className="when">{formatUpdatedAt(mem.updatedAt)}</span>
+                        </button>
+                      </div>)}
+                    </div>}
+                  </section>;
                 })}
               </div>
             )}
           </>
         )}
+        </div>
       </div>
     </div>
   );

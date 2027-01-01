@@ -29,6 +29,7 @@ interface SchedulesViewProps {
   schedules: AssistantScheduleItem[];
   loading: boolean;
   csrfToken: string;
+  header: React.ReactNode;
   routes: AssistantRouteInfo[];
   statusMessage: string | null;
   onBackToChat: () => void;
@@ -240,7 +241,7 @@ export function SchedulesView({
   schedules,
   loading,
   csrfToken,
-  routes,
+  header, routes,
   statusMessage,
   onBackToChat,
   onRefresh,
@@ -448,7 +449,8 @@ export function SchedulesView({
 
   return (
     <div className="page-shell assistant-shell schedules-shell" data-testid="schedules-view">
-      <header className="top-bar schedules-topbar">
+      {header}
+      <div className="schedules-topbar">
         <div className="schedules-topbar__row">
           <div className="schedules-topbar__left">
             <button
@@ -508,7 +510,7 @@ export function SchedulesView({
             })}
           </div>
         )}
-      </header>
+      </div>
 
       <div className="schedules-body">
         <div className="schedules-body__inner">
@@ -849,6 +851,9 @@ export function SchedulesView({
                 onChange={(e) => setForm((f) => ({ ...f, route: e.target.value }))}
               >
                 <option value="">跟随当前会话路由</option>
+                {form.route && !routes.some(r => r.id === form.route) && (
+                  <option value={form.route} disabled>{form.route}（原设置，当前不可选）</option>
+                )}
                 {routes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.label}
