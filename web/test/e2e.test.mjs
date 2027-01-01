@@ -1,3 +1,4 @@
+import { DEFAULT_ASSISTANT_ROUTES } from '../../assistant/src/protocol/index.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -123,11 +124,11 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
     // --- 旅程 2：Gemini 深链直达查看与纯文本 CSV 改表 ---
     await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'networkidle' });
 
-    // 底部导航栏包含「列表」「查看」「Assistant」三项，且当前直接激活「查看」
-    const navButtons = page.locator('nav.bottom-nav button');
-    assert.equal(await navButtons.count(), 3);
-    assert.deepEqual(await navButtons.allInnerTexts(), ['列表', '查看', 'Assistant']);
-    assert.equal(await navButtons.nth(1).getAttribute('aria-current'), 'page');
+    // 底部导航栏包含「空间」「助手」两项，且查看属于「空间」
+    const navButtons = page.locator('nav.desk-nav button');
+    assert.equal(await navButtons.count(), 2);
+    assert.deepEqual(await navButtons.allInnerTexts(), ['空间', '助手']);
+    assert.equal(await navButtons.nth(0).getAttribute('aria-current'), 'page');
 
     // 直接渲染完整计划表与状态胶囊
     await page.locator('table.data-table').waitFor({ state: 'visible' });
@@ -136,13 +137,13 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
     assert.equal(await statusBadges.nth(0).innerText(), '待办');
     assert.equal(await statusBadges.nth(1).innerText(), '完成');
 
-    // 右上角按钮严格为「切换到编辑模式」
-    const editBtn = page.getByRole('button', { name: '切换到编辑模式' });
+    // 右上角按钮严格为「编辑」
+    const editBtn = page.getByRole('button', { name: '编辑' });
     await editBtn.waitFor({ state: 'visible' });
     await editBtn.click();
 
-    // 进入编辑模式：右上角变为「查看模式」，且 textarea font-size 为 16px 防 iOS 放大
-    const viewBtn = page.getByRole('button', { name: '查看模式', exact: true });
+    // 进入编辑模式：右上角变为「保存」，且 textarea font-size 为 16px 防 iOS 放大
+    const viewBtn = page.getByRole('button', { name: '保存', exact: true });
     await viewBtn.waitFor({ state: 'visible' });
     const textarea = page.locator('textarea.editor-textarea');
     await textarea.waitFor({ state: 'visible' });
@@ -165,10 +166,10 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
     assert.deepEqual(vaultPlan.rows[2], ['进行中', '联调手机网页', '15:30, 线上', '测试逗号转义']);
 
     // --- 旅程 3：计划表误删/改坏表头防呆 + 取消恢复 ---
-    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    await page.getByRole('button', { name: '编辑' }).click();
     const brokenCsv = (await textarea.inputValue()).replace('状态,任务,时间,备注', '状态,名称,时间,备注');
     await textarea.fill(brokenCsv);
-    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
 
     // 停留在编辑模式，显示中文校验报错且草稿不丢失
     const alertBox = page.locator('[role="alert"]');
@@ -178,11 +179,12 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
 
     // 点「取消」恢复查看模式，原数据完好
     await page.getByRole('button', { name: '取消' }).click();
+    await page.getByRole('button', { name: '放弃修改' }).click();
     await page.locator('table.data-table').waitFor({ state: 'visible' });
     await page.getByText('15:30, 线上').waitFor({ state: 'visible' });
 
-    // --- 旅程 4：底栏切「列表」+ 本人可见只读/保密项 + Markdown 离线 KaTeX 渲染与编辑 ---
-    await navButtons.nth(0).click();
+    // --- 旅程 4：返回「空间」+ 本人可见只读/保密项 + Markdown 离线 KaTeX 渲染与编辑 ---
+    await page.getByRole('button', { name: '返回列表' }).click();
     await page.locator('.group-list').waitFor({ state: 'visible' });
 
     // 确认 AI 只读与仅自己可见条目本人均可看到
@@ -201,12 +203,12 @@ test('E2E-2 & E2E-3 & E2E-4: 深链直达查看/CSV编辑、计划表表头防�
     assert.ok(katexCount >= 2, `期望至少渲染 2 个 KaTeX 公式，实际 ${katexCount}`);
     assert.ok(await page.locator('.markdown-body .md-math-block .katex').count() >= 1);
 
-    // 切编辑模式追加一段文字再点「查看模式」保存
-    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    // 切编辑模式追加一段文字再点「保存」保存
+    await page.getByRole('button', { name: '编辑' }).click();
     const docTa = page.locator('textarea.editor-textarea');
     const origMd = await docTa.inputValue();
     await docTa.fill(`${origMd}\n\n## 手机端保存验证\n\n纯文本编辑保存顺滑。`);
-    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
 
     await page.getByRole('heading', { name: '手机端保存验证' }).waitFor({ state: 'visible' });
     assert.equal(world.vault.getMeta('notebook.md').version, 2);
@@ -250,7 +252,7 @@ test('E2E-5: 兼容 ?item= 深链规范化、visibilitychange 自动同步与 40
     await page.getByText('已同步最新内容').waitFor({ state: 'visible' });
 
     // 3. 409 并发冲突保护：保留用户草稿，提供复制草稿与加载云端最新版按钮
-    await page.getByRole('button', { name: '切换到编辑模式' }).click();
+    await page.getByRole('button', { name: '编辑' }).click();
     const ta = page.locator('textarea.editor-textarea');
     const myDraft = `${await ta.inputValue()}\n零食,黑巧,3,手机本地草稿`;
     await ta.fill(myDraft);
@@ -266,7 +268,7 @@ test('E2E-5: 兼容 ?item= 深链规范化、visibilitychange 自动同步与 40
       ],
     });
 
-    await page.getByRole('button', { name: '查看模式', exact: true }).click();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
 
     // 停留在编辑模式且保留本地草稿
     const conflictBanner = page.locator('.alert-banner--conflict');
@@ -346,7 +348,7 @@ test('E2E-6: 手机视口切换「文件」列表、存储配额、深链 /ai-de
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
 
     // 分段控件切到「文件」并切至平铺视图以校验平铺模式无退化
-    const filesTab = page.getByRole('tab', { name: /文件/ });
+    const filesTab = page.getByRole('tab', { name: /云盘/ });
     await filesTab.waitFor({ state: 'visible' });
     await filesTab.click();
     await page.getByTestId('files-view-mode-flat').click();
@@ -372,6 +374,7 @@ test('E2E-6: 手机视口切换「文件」列表、存储配额、深链 /ai-de
     });
 
     // 重命名文件
+    await page.locator('.reader-actions .more').click();
     await page.getByRole('button', { name: '重命名' }).click();
     const titleInput = page.locator('#file-title-input');
     await titleInput.waitFor({ state: 'visible' });
@@ -399,6 +402,7 @@ test('E2E-6: 手机视口切换「文件」列表、存储配额、深链 /ai-de
     );
 
     // 4. 删除 PPTX 文件 -> 跳回「文件」列表且彻底删除 Vault 中的 blob
+    await page.locator('.reader-actions .more').click();
     await page.getByRole('button', { name: '删除' }).click();
     await page.getByRole('button', { name: '确认删除' }).click();
     await page.locator('.quota-card').waitFor({ state: 'visible' });
@@ -463,7 +467,7 @@ test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、�
 
     // 验证初始记忆显示且 390px 视口无水平溢出
     await page.getByText('初始核心画像').waitFor({ state: 'visible' });
-    await page.locator('.memory-pin-badge', { hasText: '置顶' }).first().waitFor({ state: 'visible' });
+    await page.locator('.memory-card').filter({ hasText: '初始核心画像' }).locator('use[href="#vh-tack"]').first().waitFor({ state: 'visible' });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
     assert.equal(overflow, false, '390x844 视口记忆列表不应出现水平溢出');
 
@@ -482,7 +486,7 @@ test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、�
     assert.ok(createdId && createdId.startsWith('mem_'));
     await page.getByRole('heading', { name: '评审清单' }).waitFor({ state: 'visible' });
     await page.locator('.markdown-body .katex').first().waitFor({ state: 'visible' });
-    await page.getByText('#CodeReview').waitFor({ state: 'visible' });
+    await page.locator('.byline').getByText('#CodeReview').waitFor({ state: 'visible' });
 
     // 编辑并置顶该记忆，先验证未保存离开弹窗，再继续编辑保存
     await page.getByRole('button', { name: '编辑' }).click();
@@ -496,7 +500,7 @@ test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、�
 
     // 正常保存
     await page.getByRole('button', { name: '保存', exact: true }).click();
-    await page.getByText('已置顶的核心评审标准').waitFor({ state: 'visible' });
+    await page.locator('.reader-scroll').getByText('已置顶的核心评审标准').waitFor({ state: 'visible' });
     await page.locator('.version-pill', { hasText: 'v2' }).waitFor({ state: 'visible' });
     assert.equal(world.vault.readDecrypted(createdId).pinned, true);
 
@@ -519,6 +523,7 @@ test('E2E-7: 手机视口「记忆」分栏、新建、Markdown/KaTeX 查看、�
     await page.getByText('AI 刚刚写入的云端最新版').waitFor({ state: 'visible' });
 
     // 删除该记忆（二次确认）-> 返回 /ai-desk/memory 列表
+    await page.locator('.reader-actions .more').click();
     await page.getByRole('button', { name: '删除' }).click();
     await page.getByRole('button', { name: '确认删除' }).click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/memory');
@@ -552,10 +557,10 @@ test('E2E-8: 手机视口记事本新建分组、移动分组、重命名、归�
     await page.locator('.group-list').waitFor({ state: 'visible' });
 
     // 1. 新建自定义分组「研究专题」
-    await page.getByRole('button', { name: '新建分组' }).click();
+    await page.getByRole('button', { name: '新建文件夹' }).click();
     await page.locator('#new-group-title-input').fill('研究专题');
     await page.getByRole('button', { name: '创建', exact: true }).click();
-    await page.getByRole('heading', { name: '研究专题' }).waitFor({ state: 'visible' });
+    await page.locator('.sectionHead').getByText('研究专题', { exact: true }).waitFor({ state: 'visible' });
 
     // 2. 通过条目「管理」弹窗重命名、移动到「研究专题」并归档「团队规范」
     await page.locator('[data-manage-item="doc_readonly"]').click();
@@ -595,8 +600,9 @@ test('E2E-8: 手机视口记事本新建分组、移动分组、重命名、归�
     // 4. 验证 plan 详情页不提供归档按钮，普通文档详情页提供归档/恢复按钮
     await page.getByRole('button', { name: /计划表/ }).first().click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/item/plan');
-    await page.locator('.item-meta-strip').waitFor({ state: 'visible' });
-    assert.equal(await page.locator('.item-meta-actions').getByRole('button', { name: '归档' }).count(), 0);
+    await page.locator('.byline').waitFor({ state: 'visible' });
+    await page.locator('.reader-actions .more').click();
+    assert.equal(await page.locator('.desk-menu').getByRole('button', { name: '归档' }).count(), 0);
 
     // 390px 视口无水平溢出
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
@@ -663,6 +669,7 @@ test('E2E-9: 手机视口（390×844）打开条目历史抽屉、查看文档/�
     // 2. 在 390×844 视口打开文档详情页并点击「历史」按钮
     await page.goto(`${world.bffOrigin}/ai-desk/item/notebook.md`, { waitUntil: 'networkidle' });
     await page.getByText('第二版追加内容：新增移动端历史对比').waitFor({ state: 'visible' });
+    await page.locator('.reader-actions .more').click();
     await page.getByRole('button', { name: '历史', exact: true }).click();
 
     const drawer = page.getByTestId('history-drawer');
@@ -693,6 +700,7 @@ test('E2E-9: 手机视口（390×844）打开条目历史抽屉、查看文档/�
 
     // 3. 验证表格历史单元格 Diff 高亮对比
     await page.goto(`${world.bffOrigin}/ai-desk/item/plan`, { waitUntil: 'networkidle' });
+    await page.locator('.reader-actions .more').click();
     await page.getByRole('button', { name: '历史', exact: true }).click();
     await drawer.waitFor({ state: 'visible' });
     const tableDiff = drawer.getByTestId('table-diff-view');
@@ -786,7 +794,8 @@ test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）
     // 5. 打开已归档条目「采购清单」详情页 -> 点击「永久删除」 -> 确认后跳回列表页且彻底删除
     await page.locator('.archive-box').getByRole('button', { name: /采购清单/ }).click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/item/table');
-    await page.locator('.item-meta-actions').getByRole('button', { name: '永久删除' }).click();
+    await page.locator('.reader-actions .more').click();
+    await page.locator('.desk-menu').getByRole('button', { name: '永久删除' }).click();
     await page.getByRole('heading', { name: /永久删除「采购清单」/ }).waitFor({ state: 'visible' });
     await page.getByRole('button', { name: '确认永久删除' }).click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/');
@@ -801,8 +810,9 @@ test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）
 
     await page.getByRole('button', { name: /本周计划表/ }).click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/item/plan');
-    await page.locator('.item-meta-strip').waitFor({ state: 'visible' });
-    assert.equal(await page.locator('.item-meta-actions').getByRole('button', { name: /删除/ }).count(), 0);
+    await page.locator('.byline').waitFor({ state: 'visible' });
+    await page.locator('.reader-actions .more').click();
+    assert.equal(await page.locator('.desk-menu').getByRole('button', { name: /删除/ }).count(), 0);
 
     assert.deepEqual(externalRequests, []);
     assert.deepEqual(consoleErrors, []);
@@ -812,6 +822,12 @@ test('E2E-10: 归档箱永久删除二次确认（取消保留、确认删除）
     await world.close();
   }
 });
+
+async function settings(page) {
+  const gear = page.locator('#settings');
+  if (await gear.getAttribute('aria-expanded') !== 'true') await gear.click();
+  await page.locator('.desk-menu').waitFor();
+}
 
 test('Assistant 态势板在初始加载和失败时禁止编辑，重试后使用真实版本与正文', async () => {
   const world = await startAiDeskWorld({ staticDir: DIST_DIR });
@@ -828,6 +844,7 @@ test('Assistant 态势板在初始加载和失败时禁止编辑，重试后使�
       await route.fulfill({ status: 503, json: { ok: false, message: '加载失败' } });
     }, { times: 1 });
     await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
+    await settings(page);
     const open = page.getByRole('button', { name: '态势板 (Board)' });
     await open.waitFor({ state: 'visible' });
     assert.ok(await open.isDisabled());
@@ -835,7 +852,9 @@ test('Assistant 态势板在初始加载和失败时禁止编辑，重试后使�
     const retry = page.getByRole('button', { name: '重试', exact: true });
     await retry.waitFor({ state: 'visible' });
     assert.ok(await open.isDisabled());
+    await page.keyboard.press('Escape');
     await retry.click();
+    await settings(page);
     await open.click();
     const input = page.locator('#assistant-board-input');
     assert.equal(await input.inputValue(), '第二版');
@@ -887,7 +906,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
 
     // 点击底部导航「Assistant」按钮，地址栏同步为 /ai-desk/assistant
-    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    const assistantNavBtn = page.locator('nav.desk-nav button', { hasText: '助手' });
     await assistantNavBtn.waitFor({ state: 'visible' });
     await assistantNavBtn.click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
@@ -895,8 +914,9 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
 
     // 初始显示 Runner 离线 & 默认选中 DeepSeek V4 Flash (OpenCode)
     await page.locator('.runner-badge.is-offline', { hasText: 'Runner 离线' }).waitFor({ state: 'visible' });
-    const routeSelect = page.locator('#assistant-route-select');
-    assert.equal(await routeSelect.inputValue(), 'opencode:deepseek/deepseek-flash');
+    const routeSelect = page.locator('.controls');
+    assert.ok(await page.locator('#model').isDisabled());
+    assert.equal(await routeSelect.getAttribute('data-route'), 'opencode:deepseek/deepseek-flash');
 
     // 390px 视口无水平溢出
     const overflow = await page.evaluate(
@@ -908,6 +928,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     const poll1Promise = runnerPost('runner/poll', {
       timeoutMs: 15_000,
       runnerInfo: {
+        routes: DEFAULT_ASSISTANT_ROUTES,
         quotas: { gemini: { weeklyPct: 32, fiveHourPct: 72 } },
         activeRunId: null,
       },
@@ -916,7 +937,8 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await page.locator('.quota-pill', { hasText: 'Gemini 周 32% · 5h 72%' }).waitFor({ state: 'visible' });
 
     // 切换模型至 Antigravity agy CLI (Gemini Neon)
-    await routeSelect.selectOption('agy:gemini-4-neon-medium');
+    await page.locator('#cli').click();
+    await page.getByRole('button', { name: 'agy', exact: true }).click();
     await page.getByText(/已切换至 Gemini Neon/).waitFor({ state: 'visible' });
 
     // 校验 IME 组合输入期间按 Enter 不误触发送
@@ -957,7 +979,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
       text: '## 质能方程\n\n爱因斯坦公式为 $E=mc^2$。',
     });
     await page.locator('.assistant-bubble--assistant .katex').first().waitFor({ state: 'visible' });
-    await page.locator('.assistant-model-tag', { hasText: 'Gemini Neon (agy CLI)' }).waitFor({ state: 'visible' });
+    await page.locator('.assistant-model-tag', { hasText: /agy.*Gemini Neon.*中/ }).waitFor({ state: 'visible' });
 
     // Runner 完结并附带态势板更新
     await runnerPost('runner/complete', {
@@ -972,6 +994,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await page.locator('.assistant-state-tag--running').waitFor({ state: 'hidden' });
 
     // 打开态势板弹窗：能看到 Runner 更新的 Board，手动编辑保存并验证密文落盘
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     const boardTextarea = page.locator('#assistant-board-input');
     await boardTextarea.waitFor({ state: 'visible' });
@@ -1004,7 +1027,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
     await page.locator('.assistant-bubble--assistant .katex').first().waitFor({ state: 'visible' });
-    assert.equal(await page.locator('#assistant-route-select').inputValue(), 'agy:gemini-4-neon-medium');
+    assert.equal(await routeSelect.getAttribute('data-route'), 'agy:gemini-4-neon-medium');
     await page.getByText('正在推导度规张量…').waitFor({ state: 'visible' });
 
     assert.deepEqual(externalRequests, []);
@@ -1261,7 +1284,7 @@ test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授�
             requestAnimationFrame(() => {
               const timeline = document.querySelector('.assistant-timeline');
               const composer = document.querySelector('.assistant-composer');
-              const nav = document.querySelector('.bottom-nav');
+              const nav = document.querySelector('.desk-nav');
               const assistantBubbles = document.querySelectorAll('.assistant-bubble--assistant');
               const lastBubble = assistantBubbles[assistantBubbles.length - 1] ?? null;
 
@@ -1328,12 +1351,13 @@ test('E2E-13: Assistant 超长对话 + 工具调用 + 流式输出 + 顶栏授�
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
     await page.getByText('长列表条目 20').waitFor({ state: 'visible' });
     const listScrollY = await page.evaluate(() => {
-      window.scrollTo(0, 600);
-      return window.scrollY;
+      const library = document.querySelector('#library');
+      library.scrollTo(0, 600);
+      return library.scrollTop;
     });
     assert.ok(listScrollY > 200, `列表页应可真实向下滚动，当前 scrollY=${listScrollY}`);
 
-    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    const assistantNavBtn = page.locator('nav.desk-nav button', { hasText: '助手' });
     await assistantNavBtn.click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
     await page.locator('.assistant-msg').nth(19).waitFor({ state: 'visible' });
@@ -1691,7 +1715,7 @@ test('E2E-14: Assistant 消息分页加载、顶部“加载更多”图标按�
             requestAnimationFrame(() => {
               const timeline = document.querySelector('.assistant-timeline');
               const composer = document.querySelector('.assistant-composer');
-              const nav = document.querySelector('.bottom-nav');
+              const nav = document.querySelector('.desk-nav');
               resolve({
                 scrollY: window.scrollY,
                 msgCount: document.querySelectorAll('.assistant-msg').length,
@@ -2004,6 +2028,7 @@ test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切�
     const { page, consoleErrors, pageErrors, externalRequests } = mobile;
     // 1. 从 /ai-desk/assistant 顶栏进入「计划任务 (0)」并同步 URL 为 /ai-desk/schedules
     await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+    await settings(page);
     const schedBtn = page.getByTestId('assistant-schedules-btn');
     await schedBtn.waitFor({ state: 'visible' });
     assert.match((await schedBtn.textContent()) || '', /计划任务\s*\(0\)/);
@@ -2041,7 +2066,9 @@ test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切�
     await page.getByTestId('schedules-back-btn').click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
     await page.getByTestId('schedule-msg-badge').first().waitFor({ state: 'visible' });
-    assert.match((await page.getByTestId('schedule-msg-badge').first().textContent()) || '', /⏰\s*计划任务：每日晨会提醒/);
+    assert.equal(await page.getByTestId('schedule-msg-badge').first().locator('use[href="#vh-calendar"]').count(), 1);
+    assert.match((await page.getByTestId('schedule-msg-badge').first().textContent()) || '', /计划任务：每日晨会提醒/);
+    await settings(page);
     assert.match((await page.getByTestId('assistant-schedules-btn').textContent()) || '', /计划任务\s*\(1\)/);
 
     // 5. 直接刷新 /ai-desk/schedules 直达计划任务页，创建跨时区 once 任务并暂停验证不偏移，随后清理
@@ -2073,6 +2100,7 @@ test('E2E-16: 计划任务表格视图（/ai-desk/schedules 直达与顶栏切�
     await page.locator('#assistant-message-input').waitFor({ state: 'visible' });
 
     // 返回计划任务页删除两条任务
+    await settings(page);
     await page.getByTestId('assistant-schedules-btn').click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/schedules');
     for (const title of ['每日晨会提醒', '纽约一次性提醒']) {
@@ -2114,7 +2142,7 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
   async function composerGeometry() {
     return page.evaluate(() => {
       const composer = document.querySelector('.assistant-composer')?.getBoundingClientRect();
-      const nav = document.querySelector('nav.bottom-nav')?.getBoundingClientRect();
+      const nav = document.querySelector('nav.desk-nav')?.getBoundingClientRect();
       return {
         scrollY: window.scrollY,
         innerHeight: window.innerHeight,
@@ -2130,7 +2158,7 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
 
     // ---- 入口一：「文件」页切至平铺视图点击上传（指定分组 docs），跨 4 MiB 多块文件校验浏览器端流式 SHA-256 ----
-    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByRole('tab', { name: /云盘/ }).click();
     await page.getByTestId('files-view-mode-flat').click();
     await page.locator('#files-upload-btn').waitFor({ state: 'visible' });
     await page.locator('#files-upload-group-input').fill('docs');
@@ -2167,7 +2195,7 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
     assert.equal(await page.locator('.file-card').count(), 2);
 
     // ---- 入口二：Assistant 聊天上传 ----
-    const assistantNavBtn = page.locator('nav.bottom-nav button', { hasText: 'Assistant' });
+    const assistantNavBtn = page.locator('nav.desk-nav button', { hasText: '助手' });
     await assistantNavBtn.click();
     await page.waitForURL((u) => u.pathname === '/ai-desk/assistant');
     await page.locator('#assistant-attach-btn').waitFor({ state: 'visible' });
@@ -2286,8 +2314,8 @@ test('E2E-17: 文件页点击上传与分组筛选 + Assistant 聊天上传（�
     await page.locator('img').first().waitFor({ state: 'attached' });
 
     // 切回「文件」页：temp 文件夹组立即可见（含 3 个聊天上传文件），筛选后只剩这 3 个
-    await page.locator('nav.bottom-nav button', { hasText: '列表' }).click();
-    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByRole('button', { name: '返回文件列表' }).click();
+    await page.getByRole('tab', { name: /云盘/ }).click();
     const tempChip = page.locator('[data-group-chip="temp"]');
     await tempChip.waitFor({ state: 'visible' });
     assert.match(await tempChip.innerText(), /temp\s*3/);
@@ -2361,7 +2389,7 @@ test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防
     assert.equal(allowedRes.status, 200);
 
     // 2. 切到「文件」页（平铺视图）：核验 neco-linux 状态指示点、后端徽标、本地源、🔒已保护与保密徽标
-    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByRole('tab', { name: /云盘/ }).click();
     await page.getByTestId('files-view-mode-flat').click();
     await page.getByTestId('neco-drive-status').waitFor({ state: 'visible' });
     assert.match(await page.getByTestId('neco-drive-status').innerText(), /neco-linux 离线/);
@@ -2369,7 +2397,8 @@ test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防
     const secCard = page.locator('.file-card', { hasText: '成绩单扫描件' });
     await secCard.waitFor({ state: 'visible' });
     assert.match(await secCard.innerText(), /VisuHive/);
-    assert.match(await secCard.innerText(), /🔒 已保护/);
+    assert.match(await secCard.innerText(), /已保护/);
+    assert.equal(await secCard.locator('use[href="#vh-lockIcon"]').count(), 1);
     assert.match(await secCard.innerText(), /保密/);
 
     const necoCard = page.locator('.file-card', { hasText: '实验数据备份' });
@@ -2392,14 +2421,17 @@ test('E2E-18: File Hub v2 前端面板：后端/缓存/保护/保密徽标、防
     await secCard.click();
     await page.waitForURL((u) => u.pathname === `/ai-desk/file/${secFile.id}`);
     await page.getByTestId('file-protected-hint').waitFor({ state: 'visible' });
+    await page.locator('.reader-actions .more').click();
     assert.equal(await page.getByRole('button', { name: '删除' }).isDisabled(), true);
     assert.equal(await page.getByTestId('file-replace-btn').isDisabled(), true);
 
+    await page.keyboard.press("Escape");
     await page.getByTestId('file-protected-toggle').click();
     await page.waitForFunction(() => {
       const btn = document.querySelector('[data-testid="file-replace-btn"]');
       return Boolean(btn && !btn.hasAttribute('disabled'));
     });
+    await page.locator('.reader-actions .more').click();
     assert.equal(await page.getByRole('button', { name: '删除' }).isDisabled(), false);
 
     // 验证点击 necoFile 不会报错
@@ -2465,7 +2497,7 @@ test('E2E-19: 文件页默认目录树层级卡片、面包屑与详情返回保
   });
   try {
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
-    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByRole('tab', { name: /云盘/ }).click();
 
     // 1. 默认处于「目录」视图：展示一级文件夹卡片与未分组直属文件卡片，不展示平铺芯片栏
     const treeModeBtn = page.getByTestId('files-view-mode-tree');
@@ -2479,7 +2511,8 @@ test('E2E-19: 文件页默认目录树层级卡片、面包屑与详情返回保
     const archiveText = await archiveFolder.innerText();
     assert.match(archiveText, /4 个文件/);
     assert.match(archiveText, /2 个子目录/);
-    assert.match(archiveText, /🔒 含受保护/);
+    assert.match(archiveText, /含受保护/);
+    assert.equal(await archiveFolder.locator('use[href="#vh-lockIcon"]').count(), 1);
     assert.match(archiveText, /含保密/);
 
     // 根目录直属文件可见，深层文件不直接平铺在根目录
@@ -2518,7 +2551,7 @@ test('E2E-19: 文件页默认目录树层级卡片、面包屑与详情返回保
     await page.waitForURL((u) => u.pathname === '/ai-desk/file/file_tree_01');
     await page.getByTestId('file-detail-folder-path').waitFor({ state: 'visible' });
     assert.match(await page.getByTestId('file-detail-folder-path').innerText(), /作品帰档 \/ 高中作品 \/ 作品/);
-    assert.equal(await page.locator('.top-bar__title').innerText(), '2014-10-01 155735.jpg');
+    assert.equal(await page.locator('.reader-title').innerText(), '2014-10-01 155735.jpg');
 
     await page.getByRole('button', { name: '返回文件列表' }).click();
     await page.locator('.file-card', { hasText: '2014-10-01 155735.jpg' }).waitFor({ state: 'visible' });
@@ -2671,6 +2704,7 @@ test('E2E: Assistant 详细模式（390×844）默认隐藏、开关持久化、
     await page.locator('.assistant-bubble__markdown', { hasText: '已完成检查。' }).waitFor({ state: 'visible' });
 
     // 1. 默认关闭详细模式：不显示工具调用与 fileSummaries
+    await settings(page);
     const toggle = page.getByTestId('assistant-detail-mode-toggle');
     await toggle.waitFor({ state: 'visible' });
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
@@ -2678,7 +2712,9 @@ test('E2E: Assistant 详细模式（390×844）默认隐藏、开关持久化、
 
     // 2. 开启详细模式并展开明细块
     await toggle.click();
+    await settings(page);
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Escape');
     const panel = page.getByTestId('assistant-detail-panel').first();
     await panel.waitFor({ state: 'visible' });
     await panel.locator('summary').click();
@@ -2706,10 +2742,12 @@ test('E2E: Assistant 详细模式（390×844）默认隐藏、开关持久化、
 
     // 4. 刷新页面验证 localStorage 持久化
     await page.reload({ waitUntil: 'networkidle' });
+    await settings(page);
     assert.equal(await page.getByTestId('assistant-detail-mode-toggle').getAttribute('aria-pressed'), 'true');
     await page.getByTestId('assistant-detail-panel').first().waitFor({ state: 'visible' });
 
     // 5. 再次关闭恢复极简聊天视图
+    await settings(page);
     await page.getByTestId('assistant-detail-mode-toggle').click();
     assert.equal(await page.getByTestId('assistant-detail-panel').count(), 0);
 
@@ -2746,26 +2784,38 @@ test('P4 保密模式 390×844：全保密分页连续、切换双视图、XSS �
     assert.equal(await loadedRun.getAttribute('data-secret-count'), '20');
     assert.equal(await loadedRun.getAttribute('data-secret-rounds'), '10');
     const turn = page.locator('[data-msg-id="m40"]');
-    await turn.getByText('设为私密', { exact: true }).click();
+    await turn.locator('.more').click();
+    await page.locator('.desk-menu').getByText('整轮设为私密', { exact: true }).click();
     await page.locator('button[data-msg-id="m40"][data-secret-count="2"]').waitFor();
     assert.doesNotMatch(await turn.innerText(), /secret-value/);
     assert.equal(await page.locator('button[data-msg-id="m41"]').count(), 0);
     await turn.click();
-    await turn.getByText('解除私密', { exact: true }).waitFor();
+    await turn.locator('.more').click();
+    await page.locator('.desk-menu').getByText('解除私密', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
     // The mode toggles before the private state fetch replaces its placeholder.
     await turn.getByText(/secret-value/).waitFor();
     assert.match(await turn.innerText(), /secret-value/);
+    await settings(page);
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Escape');
     await page.evaluate(() => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await page.locator('button[data-msg-id="m40"]').waitFor();
+    await settings(page);
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'false');
+    await page.keyboard.press('Escape');
     await page.evaluate(() => { delete document.visibilityState; });
+    await settings(page);
     await page.getByTestId('secret-mode').click();
-    await turn.getByText('解除私密', { exact: true }).click();
-    await turn.getByText('设为私密', { exact: true }).waitFor();
+    await turn.locator('.more').click();
+    await page.locator('.desk-menu').getByText('整轮解除私密', { exact: true }).click();
+    await page.locator('[data-msg-id="m40"]:not([data-secret]) .more').click();
+    await page.locator('.desk-menu').getByText('设为私密', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await settings(page);
     await page.getByTestId('secret-mode').click();
     assert.match(await turn.innerText(), /secret-value/);
     assert.equal(await page.evaluate(() => window.__privateXss), undefined);
@@ -2803,12 +2853,13 @@ test('普通模式 390×844：连续私密消息折叠为单行、普通消息�
     assert.equal(await first.getAttribute('data-msg-id'), 'a0');
     assert.equal(await first.getAttribute('data-secret-count'), '6');
     assert.equal(await first.getAttribute('data-secret-rounds'), '3');
-    assert.match(await first.textContent(), /^🔒 咨询医疗建议、个人财务咨询 等（3 轮 · 6 条） · 开启私密模式$/);
+    assert.match(await first.textContent(), /^咨询医疗建议、个人财务咨询 等（3 轮 · 6 条） · 开启私密模式$/);
     assert.equal(await second.getAttribute('data-msg-id'), 'd0');
     assert.equal(await second.getAttribute('data-secret-count'), '4');
     assert.equal(await second.getAttribute('data-secret-rounds'), '2');
-    assert.equal(await second.textContent(), '🔒 已隐藏 2 轮私密对话（4 条） · 开启私密模式');
+    assert.equal(await second.textContent(), '已隐藏 2 轮私密对话（4 条） · 开启私密模式');
     for (const card of [first, second]) {
+      assert.equal(await card.locator('use[href="#vh-lockIcon"]').count(), 1);
       const box = await card.evaluate(el => {
         const cs = getComputedStyle(el);
         const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
@@ -2839,12 +2890,15 @@ test('普通模式 390×844：连续私密消息折叠为单行、普通消息�
     for (const id of secretIds) {
       await page.locator(`.assistant-msg[data-msg-id="${id}"]`).getByText(`secret-plain-${id}`).waitFor();
     }
+    await settings(page);
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Escape');
     assert.equal(await cards.count(), 0);
     const order = await page.locator('.assistant-messages > [data-msg-id]').evaluateAll(els => els.map(el => el.getAttribute('data-msg-id')));
     assert.deepEqual(order, messages.map(m => m.id));
 
     // Leaving private mode folds them back into one row per run.
+    await settings(page);
     await page.getByTestId('secret-mode').click();
     await assertFolded();
     assert.deepEqual(pageErrors, []);
@@ -2871,6 +2925,7 @@ for (const status of ['running', 'done']) {
       page.setDefaultTimeout(5000);
       await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
       const subscribed = page.waitForResponse(r => r.url().includes('/assistant/stream?includeSecret=1'));
+      await settings(page);
       await page.getByTestId('secret-mode').click();
       await subscribed;
       // Keep the real request and SSE connection. Delay only the delivery of the 201 to React.
@@ -2908,6 +2963,7 @@ for (const status of ['running', 'done']) {
         const url = new URL(r.url());
         return url.pathname.endsWith(`/assistant/${path}`) && !url.searchParams.has('includeSecret');
       })));
+      await settings(page);
       await page.getByTestId('secret-mode').click();
       await relocked;
       await page.locator('button.assistant-private-card').first().waitFor();
@@ -2936,15 +2992,16 @@ test('P4 清空后回到已缓存的文件页可管理原保密附件', async ()
     page.setDefaultTimeout(5000);
     await page.goto(`${world.bffOrigin}/ai-desk/`, { waitUntil: 'networkidle' });
     const list = page.waitForResponse(r => r.url().endsWith('/api/ai-desk/files'));
-    await page.getByRole('tab', { name: /文件/ }).click();
+    await page.getByRole('tab', { name: /云盘/ }).click();
     assert.equal((await (await list).json()).files.some(f => f.id === file.id), false);
     await page.getByTestId('files-view-mode-flat').click();
-    await page.locator('nav.bottom-nav button', { hasText: 'Assistant' }).click();
+    await page.locator('nav.desk-nav button', { hasText: '助手' }).click();
     await page.locator('button.assistant-private-card').waitFor();
+    await settings(page);
     await page.getByRole('button', { name: '清空', exact: true }).click();
     await page.getByRole('button', { name: '确认清空' }).click();
     await page.getByText('已清空对话（态势板已保留）').waitFor();
-    await page.locator('nav.bottom-nav button', { hasText: '列表' }).click();
+    await page.locator('nav.desk-nav button', { hasText: '空间' }).click();
     const card = page.locator('.file-card', { hasText: file.fileName });
     assert.match(await card.innerText(), /保密/);
     assert.deepEqual(pageErrors, []);
@@ -3016,6 +3073,7 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
 
     // 等 turn_demoted 清理掉未吐字的旧空气泡，仅剩 M2 的前台气泡
     await page.waitForFunction(() => document.querySelectorAll('.assistant-msg--assistant').length === 1);
+    await settings(page);
     const bgBtn = page.getByTestId('assistant-bg-drawer-btn');
     await page.waitForFunction(() => {
       const btn = document.querySelector('[data-testid="assistant-bg-drawer-btn"]');
@@ -3023,6 +3081,7 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     });
 
     // 3. 在后台抽屉向降级任务发送 bg_steer(followup)，包含 XSS 载荷验证纯文本转义
+    await settings(page);
     await bgBtn.click();
     const drawer = page.getByTestId('assistant-bg-drawer');
     await drawer.waitFor({ state: 'visible' });
@@ -3054,6 +3113,7 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     assert.deepEqual(allReplies.map((s) => s.trim()), ['M2 的快速回复', '后台直出最终成品']);
 
     // 5. 开启 #29 详细模式查看 handoffFromBgId 与 bg_steer 记录，并确认无 XSS 执行
+    await settings(page);
     await page.getByTestId('assistant-detail-mode-toggle').click();
     const lastDetail = page.getByTestId('assistant-detail-panel').last();
     await lastDetail.locator('summary').click();
@@ -3068,8 +3128,10 @@ test('E2E P6-1: 非阻塞连发短窗合批、工具态降级无幽灵气泡、b
     const finalBgMsg = page.locator('.assistant-msg--assistant').last();
     const finalBgMsgId = await finalBgMsg.getAttribute('data-msg-id');
     assert.ok(finalBgMsgId);
-    await finalBgMsg.getByRole('button', { name: '设为私密', exact: true }).click();
+    await finalBgMsg.locator('.more').click();
+    await page.locator('.desk-menu').getByText('设为私密', { exact: true }).click();
     await page.locator(`button.assistant-private-card[data-msg-id="${finalBgMsgId}"]`).waitFor({ state: 'visible' });
+    await settings(page);
     await bgBtn.click();
     const drawerAfterSecret = page.getByTestId('assistant-bg-drawer');
     await drawerAfterSecret.waitFor({ state: 'visible' });
@@ -3104,7 +3166,9 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
     await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
 
     // 1. 普通模式按钮文案统一为「🔓 私密模式」，弹窗无私密态势板 Tab 且不含私密内容
+    await settings(page);
     assert.match(await page.getByTestId('secret-mode').innerText(), /私密模式/);
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.locator('.assistant-board-modal').waitFor();
     assert.equal(await page.getByTestId('board-tab-secret').count(), 0);
@@ -3114,11 +3178,14 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
 
     // 2. 开启私密模式 -> 弹窗默认激活「🔒 私密态势板」，可切换双 Tab 分别编辑保存
     const subscribed = page.waitForResponse(r => r.url().includes('/assistant/stream?includeSecret=1'));
+    await settings(page);
     await page.getByTestId('secret-mode').click();
     await subscribed;
+    await settings(page);
     assert.match(await page.getByTestId('secret-mode').innerText(), /退出私密模式/);
     await page.locator('[data-msg-id="s1"]').getByText('top-secret-msg').waitFor();
 
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.getByTestId('board-tab-secret').waitFor();
     assert.equal(await page.getByTestId('board-tab-secret').getAttribute('aria-selected'), 'true');
@@ -3133,6 +3200,7 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
     assert.equal(world.vault.readDecrypted('assistant_shareboard_cloud-main.json').text, 'public-board-initial-leaked');
 
     // 再切到普通态势板 Tab 手动清理泄露内容并保存
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.getByTestId('board-tab-normal').click();
     assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-initial-leaked');
@@ -3144,6 +3212,7 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
     assert.equal(world.vault.readDecrypted('assistant_secretboard_cloud-main.json').text, 'secret-board-updated');
 
     // 3. 在私密态势板编辑框打开时触发 visibilitychange hidden -> 自动锁回并关闭弹窗、清空草稿与私密消息
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.getByTestId('board-tab-secret').waitFor();
     await page.locator('#assistant-board-input').fill('draft-never-leak');
@@ -3153,10 +3222,13 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
     });
     await page.locator('button.assistant-private-card[data-msg-id="s1"]').waitFor();
     assert.equal(await page.locator('.assistant-board-modal').count(), 0);
+    await settings(page);
     assert.equal(await page.getByTestId('secret-mode').getAttribute('aria-pressed'), 'false');
+    await page.keyboard.press('Escape');
     assert.doesNotMatch(await page.content(), /secret-board-updated|draft-never-leak|top-secret-msg/);
 
     await page.evaluate(() => { delete document.visibilityState; });
+    await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     assert.equal(await page.getByTestId('board-tab-secret').count(), 0);
     assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-cleaned');
@@ -3249,6 +3321,7 @@ test('E2E P6-3: 后台任务抽屉查看实时进度、bg_steer(interrupt) 纠�
     await runner.event(job, 'delta', { text: '初步草稿内容…' });
 
     // 打开抽屉核验实时卡片、XSS 转义与 390px 无横向溢出
+    await settings(page);
     await page.getByTestId('assistant-bg-drawer-btn').click();
     const drawer = page.getByTestId('assistant-bg-drawer');
     const card = drawer.locator(`[data-bg-id="${spawned.bgId}"]`);
@@ -3341,14 +3414,17 @@ test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班�
     const compactJob = (await runner.poll()).job;
     assert.equal(compactJob.kind, 'compact');
     // 打开后台抽屉并手动刷新，确认进行中的 compact 压缩任务不会被 bg_list 覆盖隐藏
+    await settings(page);
     await page.getByTestId('assistant-bg-drawer-btn').click();
     const drawer = page.getByTestId('assistant-bg-drawer');
     const compactCard = drawer.locator('[data-bg-kind="compact"]');
     await compactCard.waitFor({ state: 'visible' });
     await drawer.getByRole('button', { name: '刷新' }).click();
     await compactCard.waitFor({ state: 'visible' });
-    assert.match(await page.getByTestId('assistant-bg-drawer-btn').innerText(), /压缩中/);
     await drawer.getByRole('button', { name: '关闭' }).click();
+    await settings(page);
+    assert.match(await page.getByTestId('assistant-bg-drawer-btn').innerText(), /压缩中/);
+    await page.keyboard.press('Escape');
     await runner.complete(compactJob, '', {
       compactUpdate: { compactSummary: '无感压缩摘要', snapshotMsgId: 'hist_17' },
     });
@@ -3372,6 +3448,7 @@ test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班�
     await page.getByTestId('assistant-scroll-bottom-btn').waitFor({ state: 'visible' });
 
     // 3. 开启 #29 详细模式确认 compactSnapshotMsgId 无感接班标记存在且不强拉滚动条
+    await settings(page);
     await page.getByTestId('assistant-detail-mode-toggle').click();
     const anchor = page.getByTestId('assistant-compact-snapshot-marker');
     await anchor.waitFor({ state: 'attached' });
@@ -3436,4 +3513,241 @@ test('E2E P6-4: 上翻阅读滚动锚定零抖动、无感 Compact 底座接班�
     await context.close();
     await world.close();
   }
+});
+
+test('单轮私密 320px：隔离旧轮、流式预览、立即隐藏、过期、离开、刷新和下一次普通发送', async t => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  t.after(() => world.close());
+  const runner = await createP6Runner(world);
+  world.vault.seed('assistant_session_cloud-main.json', { messages: [
+    { id: 'earlier', role: 'user', runId: 'previous', content: 'EARLIER-PRIVATE', secret: true },
+  ] });
+  const { page, context, pageErrors } = await createMobileContext(world);
+  t.after(() => context.close());
+  page.setDefaultTimeout(6000);
+  await page.setViewportSize({ width: 320, height: 680 });
+  const leaks = [];
+  page.on('request', req => {
+    if (req.url().includes('includeSecret=1') || req.postDataJSON?.()?.includeSecret) leaks.push(req.url());
+  });
+  const address = `${world.bffOrigin}/ai-desk/assistant`;
+  await page.goto(address);
+  await page.locator('.assistant-private-card').waitFor();
+  const send = async (text, oneShot) => {
+    if (oneShot) await page.locator('#lock').click();
+    await page.locator('.chat-input').fill(text);
+    const sent = page.waitForResponse(r => r.url().endsWith('/assistant/messages') && r.request().method() === 'POST');
+    await page.locator('.assistant-send-btn').click();
+    const response = await sent;
+    assert.equal(response.status(), 201);
+    const post = response.request().postDataJSON();
+    assert.equal(Boolean(post.oneShot), oneShot);
+    assert.equal(Boolean(post.secret), oneShot);
+    await page.getByText(text, { exact: true }).first().waitFor();
+    assert.equal(await page.locator('#lock').getAttribute('aria-pressed'), 'false');
+    let { job } = await runner.poll();
+    if (job.kind === 'desensitize') {
+      await runner.complete(job, '', { kind: job.kind, targetRunId: job.targetRunId,
+        desensitizeUpdate: { items: job.targetIds.map(id => ({ id, redactedContent: '日常交流' })) } });
+      ({ job } = await runner.poll());
+    }
+    assert.equal(job.userMessage.content, text);
+    assert.equal(job.secret, oneShot);
+    assert.doesNotMatch(JSON.stringify(job), /EARLIER-PRIVATE/);
+    return job;
+  };
+  const checkHidden = async () => {
+    await page.locator('.lock-status').waitFor({ state: 'detached' });
+    assert.doesNotMatch(await page.locator('body').textContent(), /EARLIER-PRIVATE|TEMP-/);
+    assert.equal(await page.locator('.chat-input').inputValue(), '');
+    assert.doesNotMatch(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])), /TEMP-/);
+    assert.deepEqual(leaks, []);
+  };
+  const first = await send('TEMP-question', true);
+  await runner.event(first, 'delta', { text: 'TEMP-stream' });
+  await page.getByText('TEMP-stream').waitFor();
+  assert.equal(await page.getByText('EARLIER-PRIVATE').count(), 0);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByText('立即隐藏').click();
+  await runner.complete(first, 'TEMP-late-finish');
+  await checkHidden();
+  const next = await send('public-question', false);
+  await runner.complete(next, 'public-reply');
+  await page.getByText('public-reply').waitFor();
+  for (const action of ['expire', 'leave', 'reload']) {
+    const job = await send(`TEMP-${action}`, true);
+    await runner.complete(job, 'TEMP-answer');
+    await page.getByText('TEMP-answer').waitFor();
+    if (action === 'expire') {
+      await page.evaluate(() => { const now = Date.now(); Date.now = () => now + 300_001; });
+    } else if (action === 'leave') {
+      await page.locator('.desk-nav button', { hasText: '空间' }).click();
+      await page.locator('.desk-nav button', { hasText: '助手' }).click();
+    } else await page.reload();
+    await page.getByText('public-reply').waitFor();
+    await checkHidden();
+  }
+  assert.deepEqual(pageErrors, []);
+});
+
+test('空间 320px：文件夹直建定位、编辑、主题偏好、目录与聊天草稿随导航保持', async t => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  t.after(() => world.close());
+  const manifest = createSampleManifest();
+  for (let i = 0; i < 16; i++) manifest.items.push({ id: `old_${i}`, kind: 'doc', group: 'doc', title: `资料 ${i}` });
+  world.vault.seed('notebook.json', manifest);
+  const { page, context, pageErrors } = await createMobileContext(world);
+  t.after(() => context.close());
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto(`${world.bffOrigin}/ai-desk/`);
+  await page.locator('.addNote').first().waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await page.locator('.theme:visible').click();
+  const submitName = async name => {
+    await page.locator('#new-group-title-input').fill(name);
+    await page.getByRole('button', { name: '创建', exact: true }).click();
+  };
+  await page.getByRole('button', { name: '新建文件夹' }).click();
+  await submitName('实验分组');
+  const add = page.getByRole('button', { name: '在「实验分组」中新建笔记' });
+  await add.waitFor();
+  const located = el => {
+    const box = el.getBoundingClientRect();
+    return box.top >= document.querySelector('.desk-head').getBoundingClientRect().bottom &&
+      box.bottom <= document.querySelector('.desk-nav').getBoundingClientRect().top;
+  };
+  assert.ok(await add.evaluate(located), 'new folder should be in view');
+  await add.click();
+  await submitName('第一份记录');
+  const editor = page.locator('.editor-textarea');
+  await editor.fill('来自浏览器的正文');
+  assert.equal(await page.locator('.location:visible').innerText(), '实验分组');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByText('来自浏览器的正文').first().waitFor();
+  const id = new URL(page.url()).pathname.split('/').at(-1);
+  assert.equal(world.vault.readDecrypted(id).text, '来自浏览器的正文');
+  const nav = name => page.locator('nav.desk-nav button', { hasText: name }).click();
+  await nav('助手');
+  await page.locator('.chat-input').fill('尚未发送的草稿');
+  await nav('空间');
+  await page.getByText('来自浏览器的正文').first().waitFor();
+  await page.locator('.desk-back').click();
+  const row = page.getByText('第一份记录', { exact: true });
+  await row.waitFor();
+  assert.ok(await row.evaluate(located), 'new item should be in view');
+  await page.getByRole('button', { name: '管理文件夹 实验分组' }).click();
+  await page.getByText('新建计划表', { exact: true }).click();
+  await submitName('计划');
+  assert.match(await editor.inputValue(), /状态,任务,时间,备注/);
+  await page.goBack();
+  const search = page.locator('input[placeholder="搜索记事本"]');
+  await search.fill('资料');
+  const library = page.locator('#library');
+  await library.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  const offset = await library.evaluate(el => el.scrollTop);
+  assert.ok(offset > 0);
+  await page.locator('.record .fileInfo').last().click();
+  await page.locator('.desk-back').waitFor();
+  await page.goBack();
+  await search.waitFor();
+  assert.equal(await search.inputValue(), '资料');
+  assert.equal(await library.evaluate(el => el.scrollTop), offset);
+  await nav('助手');
+  assert.equal(await page.locator('.chat-input').inputValue(), '尚未发送的草稿');
+  await page.reload();
+  await page.locator('.chat-input').waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  assert.equal(await page.locator('.chat-input').inputValue(), '');
+  assert.deepEqual(pageErrors, []);
+});
+
+test('助手：模型、强度联动和消息菜单单条/整轮作用域，空上报不回落到默认列表', async t => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  t.after(() => world.close());
+  const report = routes => fetch(`${world.bffOrigin}/api/ai-desk/assistant/runner/poll`, {
+    method: 'POST', headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ timeoutMs: 0, runnerInfo: { routes } }),
+  });
+  world.vault.seed('assistant_session_cloud-main.json', { messages: [
+    { id: 'question', role: 'user', runId: 'both', content: 'public question' },
+    { id: 'answer', role: 'assistant', runId: 'both', content: 'public answer', status: 'done' },
+  ] });
+  const { page, context, pageErrors } = await createMobileContext(world);
+  t.after(() => context.close());
+  page.setDefaultTimeout(4000);
+  await report(DEFAULT_ASSISTANT_ROUTES);
+  await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
+  await page.locator('.assistant-model-tag', { hasText: '来源未记录' }).waitFor();
+  assert.ok(await page.locator('#effort').isDisabled());
+  const options = page.locator('.desk-menu button');
+  await page.locator('#model').click();
+  assert.equal(await options.count(), 1);
+  assert.doesNotMatch(await page.locator('.desk-menu').innerText(), /V4 Pro/);
+  await page.keyboard.press('Escape');
+  const choose = async (id, name, route) => {
+    await page.locator(`#${id}`).click();
+    await page.locator('.desk-menu').getByText(name, { exact: true }).click();
+    await page.locator(`.controls[data-route="agy:gemini-4-${route}"]`).waitFor();
+  };
+  await choose('cli', 'agy', 'neon-medium');
+  await choose('effort', '高', 'neon-high');
+  await choose('model', 'Gemini Carbon', 'carbon-high');
+  assert.match(await page.locator('.assistant-model-tag').innerText(), /来源未记录/);
+  await report([]);
+  await page.getByText('没有可用模型').waitFor();
+  assert.ok(await page.locator('#model').isDisabled());
+  const user = page.locator('[data-msg-id="question"]');
+  const reply = page.locator('[data-msg-id="answer"]');
+  await reply.locator('.more').click();
+  assert.match(await options.nth(0).innerText(), /^设为私密/);
+  assert.match(await options.nth(1).innerText(), /^整轮设为私密/);
+  await options.first().click();
+  await page.locator('[data-secret-count="1"]').waitFor();
+  assert.match(await user.innerText(), /public question/);
+  assert.doesNotMatch(await reply.innerText(), /public answer/);
+  await reply.click();
+  await reply.getByText('public answer').waitFor();
+  await reply.locator('.more').click();
+  assert.match(await options.first().innerText(), /^解除私密/);
+  await options.first().click();
+  await page.locator('[data-msg-id="answer"]:not([data-secret])').waitFor();
+  await page.locator('#lock').click();
+  await reply.getByText('public answer').waitFor();
+  assert.deepEqual(pageErrors, []);
+});
+
+test('单轮私密：延迟 201 在立即隐藏后到达，不恢复明文或启动预览', { timeout: 15000 }, async t => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  t.after(() => world.close());
+  const { page, context, pageErrors } = await createMobileContext(world);
+  t.after(() => context.close());
+  page.setDefaultTimeout(5000);
+  const delayed = Promise.withResolvers();
+  const accepted = Promise.withResolvers();
+  t.after(() => delayed.resolve());
+  const calls = [];
+  page.on('request', req => { if (req.url().endsWith('/assistant/preview')) calls.push(req.postDataJSON().hide); });
+  await page.route('**/assistant/messages', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const response = await route.fetch();
+    accepted.resolve(response.status());
+    await delayed.promise;
+    await route.fulfill({ response });
+  });
+  await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
+  await page.locator('#lock').click();
+  await page.locator('.chat-input').fill('hidden-before-201');
+  await page.locator('.assistant-send-btn').click();
+  assert.equal(await accepted.promise, 201);
+  await page.getByText('立即隐藏').click();
+  assert.equal(await page.locator('.chat-input').inputValue(), '');
+  const revoked = page.waitForResponse(r => r.url().endsWith('/assistant/preview'));
+  delayed.resolve();
+  assert.equal((await revoked).status(), 200);
+  assert.deepEqual(calls, [true]);
+  await page.locator('.assistant-private-card').waitFor();
+  assert.doesNotMatch(await page.locator('body').textContent(), /hidden-before-201/);
+  assert.deepEqual(pageErrors, []);
 });

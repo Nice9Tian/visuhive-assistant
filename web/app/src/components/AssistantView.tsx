@@ -1,3 +1,7 @@
+import { Fragment } from 'react';
+import { Action, DeskHeader, Icon, Menu } from './Desk.tsx';
+import { RoutePickers, Source, selectable } from './RoutePickers.tsx';
+import { useTurnPreview } from '../useTurnPreview.ts';
 import {
   useCallback,
   useEffect,
@@ -21,6 +25,7 @@ import {
 } from '@visuhive/assistant';
 import {
   ApiError,
+  redirectToLogin,
   NotLoggedInError,
   buildFileContentUrl,
   cancelAssistantBackground,
@@ -59,6 +64,9 @@ import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { SchedulesView } from './SchedulesView.tsx';
 
 interface AssistantViewProps {
+  inputText: string;
+  setInputText: React.Dispatch<React.SetStateAction<string>>;
+  uploadQueue: ReturnType<typeof useUploadQueue>;
   detailMode?: boolean;
   account: AccountInfo | null;
   csrfToken: string;
@@ -184,40 +192,14 @@ function AttachmentItem({
   );
 }
 
-interface RouteGroup {
-  label: string;
-  routes: AssistantRouteInfo[];
-}
-
-function groupAssistantRoutes(routes: readonly AssistantRouteInfo[]): RouteGroup[] {
-  const openCode: AssistantRouteInfo[] = [];
-  const antigravity: AssistantRouteInfo[] = [];
-  const claudeCodex: AssistantRouteInfo[] = [];
-  const otherMap = new Map<string, AssistantRouteInfo[]>();
-
-  for (const r of routes) {
-    if (r.cli === 'opencode') {
-      openCode.push(r);
-    } else if (r.cli === 'agy') {
-      antigravity.push(r);
-    } else if (r.cli === 'claude' || r.cli === 'codex') {
-      claudeCodex.push(r);
-    } else {
-      const key = r.provider || r.cli || '其他';
-      const list = otherMap.get(key) ?? [];
-      list.push(r);
-      otherMap.set(key, list);
-    }
-  }
-
-  const groups: RouteGroup[] = [];
-  if (openCode.length > 0) groups.push({ label: 'OpenCode (默认)', routes: openCode });
-  if (antigravity.length > 0) groups.push({ label: 'Antigravity (agy CLI)', routes: antigravity });
-  if (claudeCodex.length > 0) groups.push({ label: 'Claude Code / Codex', routes: claudeCodex });
-  for (const [label, list] of otherMap.entries()) {
-    groups.push({ label, routes: list });
-  }
-  return groups;
+function dayLabel(iso: string) {
+  const day = new Date(iso);
+  if (Number.isNaN(day.valueOf())) return '';
+  const now = new Date();
+  if (day.toDateString() === now.toDateString()) return '今天';
+  now.setDate(now.getDate() - 1);
+  if (day.toDateString() === now.toDateString()) return '昨天';
+  return day.toLocaleDateString('zh-CN', { dateStyle: 'medium' });
 }
 
 function formatPct(val: unknown): string | null {
@@ -369,10 +351,20 @@ type TimelineItem =
  * Normal view only: fold adjacent private messages into one row so long private runs do not
  * flood the timeline. A public message ends the run. Private view keeps every message.
  */
-function buildTimelineItems(messages: AssistantMessage[], includeSecret: boolean): TimelineItem[] {
+function buildTimelineItems(messages: AssistantMessage[], includeSecret: boolean, pair: ReturnType<typeof useTurnPreview>['pair']): TimelineItem[] {
   if (includeSecret) return messages.map(msg => ({ kind: 'msg', msg }));
   const items: TimelineItem[] = [];
   for (const msg of messages) {
+    if (msg.secret && pair && msg.runId === pair.runId) {
+      if (msg.role === 'user' && msg.id === pair.userId) {
+        items.push({ kind: 'msg', msg: { ...msg, content: pair.question } });
+        continue;
+      }
+      if (msg.role === 'assistant' && msg.id === pair.replyId) {
+        items.push({ kind: 'msg', msg: { ...msg, content: '', ...pair.reply } });
+        continue;
+      }
+    }
     if (!msg.secret) { items.push({ kind: 'msg', msg }); continue; }
     const last = items[items.length - 1];
     if (last?.kind === 'secret') last.group.push(msg);
@@ -392,10 +384,10 @@ function describePrivateRun(group: [AssistantMessage, ...AssistantMessage[]]): {
     if (topic && !topics.includes(topic)) topics.push(topic);
   }
   const rounds = runs.size + unkeyed;
-  if (group.length === 1) return { label: `🔒 ${group[0].redactedContent || '[保密内容]'} · 开启私密模式查看原文`, rounds };
+  if (group.length === 1) return { label: `${group[0].redactedContent || '[保密内容]'} · 开启私密模式查看原文`, rounds };
   const label = topics.length
-    ? `🔒 ${topics.slice(0, 2).join('、')}${topics.length > 2 ? ' 等' : ''}（${rounds} 轮 · ${group.length} 条） · 开启私密模式`
-    : `🔒 已隐藏 ${rounds} 轮私密对话（${group.length} 条） · 开启私密模式`;
+    ? `${topics.slice(0, 2).join('、')}${topics.length > 2 ? ' 等' : ''}（${rounds} 轮 · ${group.length} 条） · 开启私密模式`
+    : `已隐藏 ${rounds} 轮私密对话（${group.length} 条） · 开启私密模式`;
   return { label, rounds };
 }
 
@@ -551,6 +543,7 @@ function readStoredDetailMode(): boolean {
 }
 
 export function AssistantView({
+  inputText, setInputText, uploadQueue,
   detailMode: detailModeProp,
   account,
   csrfToken,
@@ -614,7 +607,6 @@ export function AssistantView({
     activeRunId: null,
   });
 
-  const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
@@ -636,7 +628,6 @@ export function AssistantView({
   const [shellDragActive, setShellDragActive] = useState(false);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
   const shellDragDepthRef = useRef(0);
-  const uploadQueue = useUploadQueue({ csrfToken, onUploaded: onFilesChanged });
   const draftTasks = uploadQueue.tasks;
   const draftRef = useRef(draftTasks);
   draftRef.current = draftTasks;
@@ -656,7 +647,10 @@ export function AssistantView({
   const loadingMoreRef = useRef(false);
   const sessionEpochRef = useRef(0);
   const [includeSecret, setIncludeSecret] = useState(false);
-  const [menuId, setMenuId] = useState<string | null>(null);
+  const [armed, setArmed] = useState(false);
+  const armedRef = useRef(false);
+  armedRef.current = armed;
+  const { pair, begin, accept, hide, tokenFor, seconds } = useTurnPreview(csrfToken, subView === 'chat');
   const longPress = useRef<number | undefined>(undefined);
   const stopPress = useCallback(() => window.clearTimeout(longPress.current), []);
   const revealRef = useRef(false);
@@ -671,7 +665,8 @@ export function AssistantView({
     viewEpoch.current++;
     sessionEpochRef.current++;
     stopPress();
-    setMenuId(null);
+    setArmed(false);
+    hide();
     setIncludeSecret(reveal);
     if (!reveal) {
       // Erase immediately, even offline. Never merge these replacements over plaintext.
@@ -689,7 +684,23 @@ export function AssistantView({
       setInputText('');
       for (const task of draftRef.current) removeDraft(task.key);
     }
-  }, [stopPress, removeDraft]);
+  }, [stopPress, removeDraft, hide, setInputText]);
+
+  useLayoutEffect(() => {
+    // Never restore a formerly private draft in an ordinary composer.
+    return () => {
+      viewEpoch.current++;
+      sessionEpochRef.current++;
+      if (revealRef.current || armedRef.current) {
+        setInputText('');
+        for (const task of draftRef.current) removeDraft(task.key);
+      }
+    };
+  }, [removeDraft, setInputText]);
+
+  useLayoutEffect(() => {
+    if (subView !== 'chat') switchView(false);
+  }, [subView, switchView]);
 
   useEffect(() => {
     if (!includeSecret) return;
@@ -731,14 +742,13 @@ export function AssistantView({
     setCompactStatusText(null);
   }, [onFilesChanged]);
 
-  const changeSecret = async (msg: AssistantMessage, single = false, regenerate = false) => {
+  const changeSecret = async (msg: AssistantMessage, single: boolean, secret: boolean, regenerate = false) => {
     const epoch = sessionEpochRef.current;
-    setMenuId(null);
     setActionError(null);
     try {
       const result = await setAssistantSecret(csrfToken, {
         ...(single ? { messageIds: [msg.id] } : { runId: msg.runId }),
-        secret: regenerate || !msg.secret, regenerate, includeSecret,
+        secret, regenerate, includeSecret, previewToken: tokenFor(msg),
       });
       if (epoch === sessionEpochRef.current) replacePrivate(result.messages);
     } catch (err) {
@@ -776,11 +786,13 @@ export function AssistantView({
     [activeBackgrounds],
   );
   const isGenerating = Boolean(activeAssistantMsg);
-  const isPrivacyLockedTurn = Boolean(isGenerating && (includeSecret || activeAssistantMsg?.secret));
+  const isPrivacyLockedTurn = Boolean(isGenerating && (includeSecret || armed || activeAssistantMsg?.secret));
   const isSecretMutateBlocked = isGenerating || hasActiveDemoted;
   const isClearBlocked = isGenerating || activeWorkerCount > 0 || (messages.length === 0 && !compactSummary);
 
-  const routeGroups = useMemo(() => groupAssistantRoutes(routes), [routes]);
+  const choices = useMemo(() => selectable(routes), [routes]);
+  const selected = choices.find(r => r.id === selectedRoute) ?? choices.find(r => r.default) ?? choices[0];
+  const noChoices = !runner.routesReported || !runner.online;
   const quotaText = useMemo(() => formatRunnerQuota(runner.quotas), [runner.quotas]);
   const activeScheduleCount = useMemo(
     () => schedules.filter((s) => s.status === 'active').length,
@@ -841,7 +853,7 @@ export function AssistantView({
       if (Array.isArray(snap.schedules)) {
         setSchedules(snap.schedules);
       }
-      if (Array.isArray(snap.routes) && snap.routes.length > 0) {
+      if (Array.isArray(snap.routes)) {
         setRoutes(snap.routes);
       }
       if (snap.runner) {
@@ -962,6 +974,8 @@ export function AssistantView({
   }, [loadState]);
 
   const resetConversation = useCallback(() => {
+    hide();
+    setArmed(false);
     sessionEpochRef.current += 1;
     prependAnchorRef.current = null;
     setMessageState(EMPTY_MESSAGE_LIST_STATE);
@@ -977,7 +991,7 @@ export function AssistantView({
     setCancelingRunId(null);
     prevActiveBgCountRef.current = 0;
     onFilesChanged();
-  }, [onFilesChanged]);
+  }, [onFilesChanged, hide]);
 
   // 建立同域 SSE 实时推送订阅
   useEffect(() => {
@@ -1032,7 +1046,7 @@ export function AssistantView({
       if (data.runner && typeof data.runner === 'object') {
         setRunner(data.runner as AssistantRunnerStatus);
       }
-      if (Array.isArray(data.routes) && data.routes.length > 0) {
+      if (Array.isArray(data.routes)) {
         setRoutes(data.routes as AssistantRouteInfo[]);
       }
     };
@@ -1172,7 +1186,7 @@ export function AssistantView({
           ...m,
           status: 'running',
           content: fullContent !== null ? fullContent : `${m.content}${deltaText}`,
-          ...(route ? { route } : {}),
+          ...(route ? { route, routeSource: data.routeSource as AssistantMessage['routeSource'] } : {}),
           ...(routeLabel ? { routeLabel } : {}),
         })),
       }));
@@ -1203,7 +1217,7 @@ export function AssistantView({
           ...m,
           status: m.status === 'pending' ? 'running' : m.status,
           statusDetail: detail,
-          ...(route ? { route } : {}),
+          ...(route ? { route, routeSource: data.routeSource as AssistantMessage['routeSource'] } : {}),
           ...(routeLabel ? { routeLabel } : {}),
           ...(incomingToolCalls ? { toolCalls: incomingToolCalls } : {}),
         })),
@@ -1495,19 +1509,24 @@ export function AssistantView({
     }
   }, [hasMoreMessages, messages, includeSecret]);
 
-  const timelineItems = useMemo(() => buildTimelineItems(messages, includeSecret), [messages, includeSecret]);
+  const timelineItems = useMemo(() => buildTimelineItems(messages, includeSecret, pair), [messages, includeSecret, pair]);
+  useLayoutEffect(() => {
+    if (!pair) return;
+    if (!messages.some(m => m.secret && m.runId === pair.runId && (m.id === pair.userId || m.id === pair.replyId))) hide();
+  }, [messages, pair, hide]);
 
   // 输入框自适应高度
   const syncTextareaHeight = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(144, Math.max(42, ta.scrollHeight))}px`;
+    ta.style.height = `${Math.min(144, Math.max(28, ta.scrollHeight))}px`;
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (subView !== 'chat') return;
     syncTextareaHeight();
+    if (autoScrollRef.current) scrollTimelineToBottom();
   }, [subView, inputText, syncTextareaHeight]);
 
   const handleRouteChange = useCallback(
@@ -1562,11 +1581,13 @@ export function AssistantView({
     const submittedText = inputText;
     const trimmed = submittedText.trim();
     const attachmentRefs = readyAttachments.map((t) => ({ fileId: (t.file as FileManifestItem).id }));
-    if ((!trimmed && attachmentRefs.length === 0) || sending || isPrivacyLockedTurn || hasUploadingAttachment) return;
+    if (routeSaving || !selected || (!trimmed && attachmentRefs.length === 0) || sending || isPrivacyLockedTurn || hasUploadingAttachment) return;
     if (trimmed.length > MAX_ASSISTANT_MESSAGE_CHARS) {
       setActionError(`单条消息不能超过 ${MAX_ASSISTANT_MESSAGE_CHARS} 字符。`);
       return;
     }
+    const ticket = armed && !includeSecret ? begin() : null;
+    if (ticket) setInputText('');
     setSending(true);
     setActionError(null);
     autoScrollRef.current = true;
@@ -1575,14 +1596,19 @@ export function AssistantView({
     try {
       const epoch = sessionEpochRef.current;
       const res = await postAssistantMessage({
-        secret: includeSecret,
+        secret: includeSecret || !!ticket,
+        oneShot: !!ticket,
         content: trimmed,
-        route: selectedRoute,
+        route: selected.id,
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
         csrfToken,
       });
+      if (ticket) {
+        setArmed(false);
+        accept(ticket, res, trimmed, readyAttachments.map(task => task.name));
+      }
       setInputText((cur) => (cur === submittedText ? '' : cur));
-      uploadQueue.clearFinished();
+      for (const task of readyAttachments) removeDraft(task.key);
       if (epoch !== sessionEpochRef.current) return;
       setMessageState((prev) => {
         const nextMessages = applyTurnCreated(prev.messages, {
@@ -1600,11 +1626,16 @@ export function AssistantView({
       });
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
+      if (ticket) {
+        if (ticket.controller.signal.aborted) return;
+        setInputText(submittedText);
+        hide();
+      }
       setActionError(err instanceof ApiError ? err.message : '发送失败，请重试。');
     } finally {
       setSending(false);
     }
-  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selectedRoute, sending, uploadQueue]);
+  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selected, sending, armed, accept, begin, hide, routeSaving, removeDraft, setInputText]);
 
   const handleCancel = useCallback(async () => {
     const targetRunId = activeAssistantMsg?.runId;
@@ -1761,13 +1792,64 @@ export function AssistantView({
     [],
   );
 
+  const lockLabel = includeSecret ? '退出私密模式' : armed ? '取消单轮私密' : '仅下一轮设为私密';
+  const header = <DeskHeader settings={
+    <Menu id="settings" label="设置" className={`picker settings${includeSecret ? ' on' : ''}`} icon="gear">
+      <Action icon="lockIcon" tone="primary" pressed={includeSecret} testId="secret-mode" disabled={sending || subView !== 'chat'}
+        hint={includeSecret ? '退出后隐藏所有私密消息' : '查看全部私密消息'} onClick={() => switchView(!includeSecret)}>
+        {includeSecret ? '退出私密模式' : '私密模式'}
+      </Action>
+      <hr/>
+      <Action icon="workers" testId="assistant-bg-drawer-btn" disabled={subView !== 'chat'} onClick={handleOpenBgDrawer}>
+        后台{activeWorkerCount > 0 ? ` ${activeWorkerCount}` : (activeCompactBg ? ' 压缩中' : '')}
+      </Action>
+      <Action icon="detail" testId="assistant-detail-mode-toggle" pressed={detailMode} disabled={detailModeProp !== undefined}
+        onClick={toggleDetailMode}>详细模式</Action>
+      <Action icon="calendar" testId="assistant-schedules-btn" onClick={() => onChangeSubView(subView === 'chat' ? 'schedules' : 'chat')}>
+        {subView === 'chat' ? `计划任务 (${activeScheduleCount})` : '返回对话'}
+      </Action>
+      <Action icon="board" disabled={boardUnavailable || subView !== 'chat'} onClick={handleOpenBoard}>态势板 (Board)</Action>
+      <Action icon="compact" disabled={compacting || !messages.length || subView !== 'chat'} onClick={handleTriggerCompact}>
+        {compacting ? '压缩中…' : '压缩上下文'}
+      </Action>
+      <hr/>
+      <Action icon="trash" tone="danger" disabled={isClearBlocked || subView !== 'chat'} onClick={() => setClearDialogOpen(true)}>清空</Action>
+      <hr/>
+      <div className="menuTitle">{account?.name} · {runner.online ? 'Runner 在线' : 'Runner 离线'}
+        {!runner.routesReported && ' · 尚未上报模型'}{quotaText && <div>{quotaText}</div>}
+      </div>
+      <Action icon="refresh" onClick={() => loadState()}>刷新</Action>
+      <Action icon="lockIcon" onClick={redirectToLogin}>登录 / 切换账号</Action>
+    </Menu>
+  }>
+    <RoutePickers choices={choices} selected={selected} onChange={handleRouteChange} disabled={routeSaving || noChoices}/>
+  </DeskHeader>;
+
+  const privateActions = (msg: AssistantMessage) => {
+    const all = messages.filter(m => m.runId === msg.runId).every(m => m.secret);
+    return <Menu label={msg.role === 'user' ? '消息更多操作' : '回复更多操作'}>
+      <div className="menuTitle">{formatUpdatedAt(msg.completedAt || msg.createdAt)}</div>
+      <Action icon="single" hint={msg.role === 'user' ? '仅这条消息' : '仅这条回复'} disabled={isSecretMutateBlocked}
+        onClick={() => changeSecret(msg, true, !msg.secret)}>{msg.secret ? '解除私密' : '设为私密'}</Action>
+      <hr/>
+      <Action icon="pair" hint="本轮提问和回复" disabled={isSecretMutateBlocked}
+        onClick={() => changeSecret(msg, false, !all)}>{all ? '整轮解除私密' : '整轮设为私密'}</Action>
+      {msg.secret && <>
+        <hr/>
+        <div className="menuTitle">助手可见摘要：{msg.redactedContent}</div>
+        <Action icon="refresh" disabled={isSecretMutateBlocked} onClick={() => changeSecret(msg, false, true, true)}>重新脱敏</Action>
+      </>}
+    </Menu>;
+  };
+
   if (subView === 'schedules') {
     return (
       <SchedulesView
+        header={header}
         schedules={schedules}
         loading={loading}
         csrfToken={csrfToken}
-        routes={routes}
+        routes={noChoices ? [] : choices}
         statusMessage={statusMessage}
         onBackToChat={() => onChangeSubView('chat')}
         onRefresh={refreshSchedules}
@@ -1780,6 +1862,7 @@ export function AssistantView({
 
   return (
     <div
+      data-chat=""
       className={`page-shell assistant-shell${shellDragActive ? ' is-drag-active' : ''}`}
       onDragEnter={(e) => {
         if (!hasFilesInDrag(e)) return;
@@ -1805,122 +1888,14 @@ export function AssistantView({
         handleAddFiles(Array.from(e.dataTransfer.files));
       }}
     >
-      <header className="top-bar assistant-topbar">
-        <div className="assistant-topbar__row">
-          <div className="assistant-status-group">
-            <span
-              className={`runner-badge ${runner.online ? 'is-online' : 'is-offline'}`}
-              title={
-                runner.lastSeenAt
-                  ? `最近心跳：${formatUpdatedAt(runner.lastSeenAt)}`
-                  : '尚未检测到宿主机 Runner 连接'
-              }
-            >
-              <span className="runner-badge__dot" aria-hidden="true" />
-              <span>{runner.online ? 'Runner 在线' : 'Runner 离线'}</span>
-            </span>
-            {quotaText && (
-              <span className="quota-pill" aria-label="模型额度">
-                {quotaText}
-              </span>
-            )}
-            {statusMessage && <span className="status-pill">{statusMessage}</span>}
-          </div>
-
-          <div className="assistant-topbar__actions">
-            <button
-              type="button"
-              className={`btn btn--xs ${activeWorkerCount > 0 || activeCompactBg ? 'btn--primary bg-badge-btn' : 'btn--secondary'}`}
-              data-testid="assistant-bg-drawer-btn"
-              onClick={handleOpenBgDrawer}
-              title="查看并操控后台并发任务池（追加补充 / 纠偏 / 停止）"
-            >
-              后台{activeWorkerCount > 0 ? ` ${activeWorkerCount}` : (activeCompactBg ? ' 压缩中' : '')}
-            </button>
-            <button
-              type="button"
-              className={`btn btn--xs ${detailMode ? 'btn--primary' : 'btn--ghost'}`}
-              data-testid="assistant-detail-mode-toggle"
-              aria-pressed={detailMode}
-              disabled={detailModeProp !== undefined}
-              onClick={toggleDetailMode}
-              title="展开或隐藏工具调用轨迹、文件摘要与后台交接明细"
-            >
-              详细模式
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--xs"
-              data-testid="assistant-schedules-btn"
-              onClick={() => onChangeSubView('schedules')}
-            >
-              计划任务 ({activeScheduleCount})
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--xs"
-              disabled={boardUnavailable}
-              onClick={handleOpenBoard}
-            >
-              态势板 (Board)
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--xs"
-              disabled={compacting || messages.length === 0}
-              onClick={() => void handleTriggerCompact()}
-            >
-              {compacting ? '压缩中…' : '压缩上下文'}
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--xs"
-              disabled={isClearBlocked}
-              onClick={() => setClearDialogOpen(true)}
-            >
-              清空
-            </button>
-          </div>
-        </div>
-
-        <div className="assistant-topbar__route-row">
-          <label className="assistant-route-label" htmlFor="assistant-route-select">
-            模型
-          </label>
-          <select
-            id="assistant-route-select"
-            className="assistant-route-select"
-            aria-label="选择模型与运行器"
-            value={selectedRoute}
-            disabled={routeSaving}
-            onChange={(e) => void handleRouteChange(e.target.value)}
-          >
-            {routeGroups.map((group) => (
-              <optgroup key={group.label} label={group.label}>
-                {group.routes.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.label}
-                    {r.available === false ? ' (离线)' : ''}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
-          <button type="button" data-testid="secret-mode" aria-pressed={includeSecret}
-            className={`btn btn--xs ${includeSecret ? 'assistant-private' : 'btn--secondary'}`}
-            onClick={() => switchView(!includeSecret)}>
-            {includeSecret ? '退出私密模式' : '🔓 私密模式'}
-          </button>
-          {account && <span className="account-pill assistant-account-pill">{account.name}</span>}
-        </div>
-      </header>
+      {header}
 
       <div
         ref={timelineRef}
-        className="assistant-timeline"
+        className="assistant-timeline" aria-label="聊天记录"
         onScroll={handleTimelineScroll}
       >
-        <div ref={timelineInnerRef} className="assistant-timeline__inner">
+        <div ref={timelineInnerRef} id="feed" className="wrap assistant-timeline__inner">
           {loadError && (
             <div className="alert-banner alert-banner--error" role="alert">
               <span>{loadError}</span>
@@ -1959,11 +1934,10 @@ export function AssistantView({
               <div className="skeleton-card skeleton-card--tall" />
             </div>
           ) : messages.length === 0 ? (
-            <div className="empty-card empty-card--center assistant-empty">
-              <p className="empty-card__title">VisuHive Assistant 常驻对话</p>
-              <p className="empty-card__desc">
-                支持随时在 DeepSeek (OpenCode)、Gemini (agy CLI)、Claude Code 与 Codex 间无缝切换，所有对话与全局态势板（Board）均以端到端密文存放在你的个人保险箱中。
-              </p>
+            <div className="empty assistant-empty">
+              <span className="avatar"><Icon name="spark"/></span>
+              <b>今天想聊点什么？</b>
+              <p>在下方输入消息，开始新对话。</p>
               {board.content.trim() && (
                 <button
                   type="button"
@@ -2044,16 +2018,19 @@ export function AssistantView({
                   )}
                 </div>
               )}
-              <div className="assistant-messages">
-                {timelineItems.map((item) => {
+              <div className="day assistant-messages">
+                {timelineItems.map((item, index) => {
                   if (item.kind === 'secret') {
                     const { group } = item;
                     const { label, rounds } = describePrivateRun(group);
                     return <button type="button" key={group[0].id} className="assistant-private-card"
                       data-msg-id={group[0].id} data-secret-count={group.length} data-secret-rounds={rounds}
-                      onClick={() => switchView(true)} title={`${label}（私密内容，开启私密模式查看原文）`}>{label}</button>;
+                      onClick={() => switchView(true)} title={`${label}（私密内容，开启私密模式查看原文）`}><Icon name="lockIcon"/>{label}</button>;
                   }
                   const { msg } = item;
+                  const previous = timelineItems[index - 1];
+                  const date = dayLabel(msg.createdAt);
+                  const showDate = !previous || (previous.kind === 'msg' && date !== dayLabel(previous.msg.createdAt));
                   const isUser = msg.role === 'user';
                   const routeLabel = msg.routeLabel || getAssistantRouteLabel(msg.route, routes);
                   const isActive = !isUser && (msg.status === 'pending' || msg.status === 'running');
@@ -2061,37 +2038,45 @@ export function AssistantView({
                   const isBgDirectDone = !isUser && !isActive && (msg.triggerSource === 'handoff' || Boolean(msg.handoffFromBgId));
                   const isCompactAnchor = detailMode && Boolean(compactSnapshotMsgId && msg.id === compactSnapshotMsgId);
                   return (
+                    <Fragment key={msg.id}>
+                    {showDate && <div className="date">{date}</div>}
                     <div
-                      key={msg.id}
-                      className={`assistant-msg ${isUser ? 'assistant-msg--user' : 'assistant-msg--assistant'}`}
+                      className={`assistant-msg ${isUser ? 'assistant-msg--user me' : 'assistant-msg--assistant bot'}${msg.secret ? ' private' : ''}`}
                       data-msg-id={msg.id}
                       data-bg-id={msg.handoffFromBgId || undefined}
                       data-secret={msg.secret || undefined}
                       onPointerDown={e => {
                         if (e.pointerType === 'mouse') return;
                         stopPress();
+                        const anchor = e.currentTarget.querySelector<HTMLButtonElement>('button.more');
                         longPress.current = window.setTimeout(() => {
-                          if (!window.getSelection()?.toString()) setMenuId(msg.id);
+                          if (!window.getSelection()?.toString()) anchor?.click();
                         }, 500);
                       }}
                       onPointerMove={stopPress} onPointerUp={stopPress} onPointerCancel={stopPress}
                       onContextMenu={e => {
                         if (window.getSelection()?.toString()) return;
                         e.preventDefault();
-                        setMenuId(msg.id);
+                        e.currentTarget.querySelector<HTMLButtonElement>('button.more')?.click();
                       }}
                       data-msg-role={msg.role}
                       data-msg-status={msg.status || 'done'}
                     >
                     {isUser ? (
-                      <div className={`assistant-bubble assistant-bubble--user${msg.triggerSource === 'schedule' ? ' assistant-bubble--scheduled' : ''}`}>
+                      <>
+                      {privateActions(msg)}
+                      <div className={`bubble assistant-bubble assistant-bubble--user${msg.triggerSource === 'schedule' ? ' assistant-bubble--scheduled' : ''}`}>
+                        {msg.secret && <span className="badge"><Icon name="lockIcon"/>私密</span>}
+                        {pair?.userId === msg.id && pair.fileNames.map((name, i) => (
+                          <div key={i} className="preview-file"><Icon name="paperclip"/>{name}</div>
+                        ))}
                         {msg.triggerSource === 'schedule' && (
                           <div className="assistant-schedule-tag" data-testid="schedule-msg-badge">
-                            ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
+                            <Icon name="calendar"/>计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
                           </div>
                         )}
                         {msg.content.trim() !== '' && (
-                          <div className="assistant-user-text">{msg.content}</div>
+                          <div className="assistant-user-text copy">{msg.content}</div>
                         )}
                         {msg.attachments && msg.attachments.length > 0 && (
                           <div className="assistant-msg-attachments">
@@ -2100,17 +2085,22 @@ export function AssistantView({
                             ))}
                           </div>
                         )}
-                        <div className="assistant-bubble__foot">
-                          <span>{formatUpdatedAt(msg.createdAt)}</span>
-                        </div>
                       </div>
+                      </>
                     ) : (
-                      <div className="assistant-bubble assistant-bubble--assistant">
-                        <div className="assistant-bubble__head">
-                          <span className="assistant-model-tag">{routeLabel}</span>
+                      <>
+                      <span className="avatar"><Icon name="spark"/></span>
+                      <div className="meta">
+                        <b>VisuHive</b>
+                        <Source message={msg}/>
+                        {msg.secret && <span className="badge"><Icon name="lockIcon"/>私密</span>}
+                        {privateActions(msg)}
+                      </div>
+                      <div className="answer assistant-bubble assistant-bubble--assistant">
+                        <div className="reply-status">
                           {msg.triggerSource === 'schedule' && (
                             <span className="assistant-schedule-pill">
-                              ⏰ 计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
+                              <Icon name="calendar"/>计划任务：{msg.scheduleTitle || msg.scheduleId || '定时触发'}
                             </span>
                           )}
                           {isDemotedInPlace && (
@@ -2146,9 +2136,6 @@ export function AssistantView({
                               生成中
                             </span>
                           )}
-                          <span className="assistant-bubble__time">
-                            {formatUpdatedAt(msg.completedAt || msg.createdAt)}
-                          </span>
                         </div>
 
                         {isActive && (
@@ -2280,26 +2267,15 @@ export function AssistantView({
                           </div>
                         )}
                       </div>
+                      </>
                     )}
-                    <div className="assistant-privacy-actions">
-                      {msg.secret && <span>🔒 助手可见摘要：{msg.redactedContent}</span>}
-                      <button className="btn btn--xs btn--ghost" type="button" disabled={isSecretMutateBlocked}
-                        onClick={() => void changeSecret(msg)}>{msg.secret ? '解除私密' : '设为私密'}</button>
-                      <button type="button" className="btn btn--ghost btn--xs" aria-label="私密选项"
-                        onClick={() => setMenuId(menuId === msg.id ? null : msg.id)}>⋯</button>
-                      {menuId === msg.id && <>
-                        <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
-                          onClick={() => void changeSecret(msg, true)}>{msg.secret ? '仅解除此条' : '仅设为私密'}</button>
-                        {msg.secret && <button type="button" className="btn btn--xs btn--secondary" disabled={isSecretMutateBlocked}
-                          onClick={() => void changeSecret(msg, false, true)}>重新脱敏</button>}
-                      </>}
-                    </div>
                     {isCompactAnchor && (
                       <div className="assistant-compact-anchor" data-testid="assistant-compact-snapshot-marker">
                         无感接班锚点 · {compactSnapshotMsgId} · Epoch #{interactEpoch}
                       </div>
                     )}
                   </div>
+                  </Fragment>
                 );
                 })}
               </div>
@@ -2308,8 +2284,8 @@ export function AssistantView({
         </div>
       </div>
 
-      <div className="assistant-composer">
-        <div className="assistant-composer__inner">
+      <footer className="assistant-composer">
+        <div className="wrap">
           {hasUnreadBelow && (
             <div className="assistant-jump-bottom-wrap">
               <button
@@ -2322,7 +2298,10 @@ export function AssistantView({
               </button>
             </div>
           )}
-          {includeSecret && <div className="assistant-private">🔒 私密模式 · 可读写私密与普通态势板 · 新问答自动设为私密 · 离开页面或闲置 5 分钟自动锁回</div>}
+          {seconds > 0 && <div className="lock-status">
+            <Icon name="lockIcon"/>本轮私密 · <span className="clock">{String(Math.floor(seconds / 60)).padStart(2, '0')}:{String(seconds % 60).padStart(2, '0')}</span> 后隐藏
+            <button onClick={hide}><Icon name="eyeOff"/>立即隐藏</button>
+          </div>}
           {isGenerating && (
             <div className="assistant-stop-row">
               <span className="assistant-stop-row__hint">
@@ -2340,6 +2319,7 @@ export function AssistantView({
               </button>
             </div>
           )}
+          <div className={`composer${armed || includeSecret ? ' secret' : ''}`}>
           {draftTasks.length > 0 && (
             <div className="assistant-draft-attachments" data-testid="assistant-draft-attachments">
               {draftTasks.map((task) => (
@@ -2394,35 +2374,10 @@ export function AssistantView({
               ))}
             </div>
           )}
-          <div className="assistant-input-row">
-            <button
-              type="button"
-              id="assistant-attach-btn"
-              className="btn btn--ghost assistant-attach-btn"
-              aria-label="上传图片或文件"
-              title="上传图片或文件"
-              onClick={() => attachInputRef.current?.click()}
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
-            </button>
-            <input
-              ref={attachInputRef}
-              id="assistant-file-input"
-              type="file"
-              multiple
-              hidden
-              onChange={(e) => {
-                const picked = Array.from(e.target.files ?? []);
-                e.target.value = '';
-                handleAddFiles(picked);
-              }}
-            />
             <textarea
               ref={textareaRef}
               id="assistant-message-input"
-              className="assistant-textarea"
+              className="chat-input" autoComplete="off" readOnly={sending && (armed || includeSecret)}
               rows={1}
               placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
               aria-label="输入消息"
@@ -2438,22 +2393,43 @@ export function AssistantView({
               onKeyDown={handleInputKeyDown}
               onPaste={handleInputPaste}
             />
-            <button
-              type="button"
-              className="btn btn--primary assistant-send-btn"
-              disabled={
-                sending
-                || isPrivacyLockedTurn
-                || hasUploadingAttachment
-                || (!inputText.trim() && readyAttachments.length === 0)
-              }
-              onClick={() => void handleSend()}
-            >
-              {sending ? '发送中' : '发送'}
+          <div className="tools">
+            <input
+              ref={attachInputRef}
+              id="assistant-file-input"
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = '';
+                handleAddFiles(picked);
+              }}
+            />
+            <button type="button" id="assistant-attach-btn" className="tool" aria-label="上传图片或文件" title="上传图片或文件"
+              onClick={() => attachInputRef.current?.click()}><Icon name="paperclip"/></button>
+            <button id="lock" className="tool" aria-label={lockLabel} title={lockLabel} aria-pressed={armed || includeSecret}
+              disabled={sending} onClick={() => {
+                if (includeSecret) switchView(false);
+                else setArmed(value => !value);
+                textareaRef.current?.focus({ preventScroll: true });
+              }}>
+              <Icon name="lockIcon"/><span>{includeSecret ? '退出私密模式' : armed ? '已锁定' : '单轮私密'}</span>
             </button>
+            {(armed || includeSecret) && <span className="lock-hint">{includeSecret ? '私密模式 · 新问答均为私密' : '仅下一轮 · 刷新或 5 分钟后隐藏'}</span>}
+            <button type="button" className="send assistant-send-btn" aria-label={sending ? '发送中' : '发送'}
+              disabled={sending || isPrivacyLockedTurn || routeSaving || !selected || hasUploadingAttachment || (!inputText.trim() && !readyAttachments.length)}
+              onClick={() => void handleSend()}><Icon name="plane"/></button>
+          </div>
+          </div>
+          <div className="runner-info">
+            <span className={`runner-badge ${runner.online ? 'is-online' : 'is-offline'}`}>
+              <span className="runner-badge__dot"/>{runner.online ? 'Runner 在线' : 'Runner 离线'}
+            </span>
+            {!runner.routesReported ? '尚未上报模型' : !selected ? '没有可用模型' : quotaText && <span className="quota-pill">{quotaText}</span>}
           </div>
         </div>
-      </div>
+      </footer>
 
       <BackgroundDrawer
         open={bgDrawerOpen}
@@ -2485,7 +2461,7 @@ export function AssistantView({
           <div className="modal-card assistant-board-modal">
             <div className="assistant-board-modal__head">
               <h2 id="board-dialog-title" className="modal-card__title">
-                {includeSecret && boardTab === 'secret' ? '🔒 私密态势板' : '普通态势板 (Board)'}
+                {includeSecret && boardTab === 'secret' ? '私密态势板' : '普通态势板 (Board)'}
               </h2>
               <span className="assistant-char-count">
                 {boardDraft.length} / {MAX_ASSISTANT_SHAREBOARD_CHARS}
@@ -2502,7 +2478,7 @@ export function AssistantView({
                   className={`assistant-board-tab assistant-board-tab--secret${boardTab === 'secret' ? ' is-active' : ''}`}
                   onClick={() => handleSwitchBoardTab('secret')}
                 >
-                  🔒 私密态势板
+                  私密态势板
                 </button>
                 <button
                   type="button"

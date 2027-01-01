@@ -1,3 +1,4 @@
+import { Action, Icon, Menu, ReaderHeader } from './Desk.tsx';
 import { useState } from 'react';
 import {
   PLAN_COLUMNS,
@@ -190,76 +191,27 @@ export function ItemView({
 
   return (
     <div className={`page-shell${isEditing ? ' page-shell--editing' : ''}`}>
-      <header className="top-bar top-bar--item">
-        <div className="top-bar__left">
-          <button
-            type="button"
-            className="icon-btn icon-btn--back"
-            onClick={onBackToList}
-            aria-label="返回列表"
-            title="返回列表"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="15 18 9 12 15 6" />
-            </svg>
-          </button>
+      <ReaderHeader location={item?.groupTitle || '记事本'} backLabel="返回列表" onBack={onBackToList}
+        wide={item?.kind !== 'doc'} busy={saving}>
+        {item && (isEditing ? <>
+          <button className="plain" onClick={onCancelEdit} disabled={saving}>取消</button>
+          <button className="new" onClick={onSaveAndView} disabled={saving}><Icon name="check"/>{saving ? '保存中…' : '保存'}</button>
+        </> : <>
+          {!item.archived && <button className="neutral" onClick={onEnterEdit} disabled={loading}><Icon name="editIcon"/>编辑</button>}
+          {item.archived && <button className="neutral" onClick={handleToggleArchive} disabled={actionBusy}><Icon name="archive"/>恢复</button>}
+          <Menu label="更多操作" disabled={actionBusy || loading}>
+            <Action icon="clock" onClick={() => setHistoryOpen(true)}>历史</Action>
+            <Action icon="folder" onClick={openManage}>重命名 / 分组</Action>
+            {item.id !== 'plan' && item.kind !== 'plan' && (item.archived
+              ? <Action tone="danger" icon="trash" onClick={() => { setDeleteError(null); setDeleteOpen(true); }}>永久删除</Action>
+              : <Action icon="archive" onClick={handleToggleArchive}>归档</Action>)}
+          </Menu>
+        </>)}
+      </ReaderHeader>
 
-          <div className="top-bar__title-group">
-            <h1 className="top-bar__title" title={item?.title || requestedItemId || ''}>
-              {item ? item.title : (loading ? '加载中…' : requestedItemId)}
-            </h1>
-            <div className="top-bar__sub">
-              {item && <span className="version-pill">v{item.version}</span>}
-              {statusMessage && <span className="status-pill">{statusMessage}</span>}
-            </div>
-          </div>
-        </div>
-
-        <div className="top-bar__actions">
-          {item && !isEditing && (
-            <>
-              <button
-                type="button"
-                className="btn btn--secondary btn--compact"
-                onClick={() => setHistoryOpen(true)}
-                disabled={loading}
-              >
-                历史
-              </button>
-              <button
-                type="button"
-                className="btn btn--primary btn--compact"
-                onClick={onEnterEdit}
-                disabled={loading}
-              >
-                切换到编辑模式
-              </button>
-            </>
-          )}
-          {item && isEditing && (
-            <>
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={onCancelEdit}
-                disabled={saving}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn--primary btn--compact"
-                onClick={onSaveAndView}
-                disabled={saving}
-              >
-                {saving ? '保存中…' : '查看模式'}
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
-      <div className={`page-content${isEditing ? ' page-content--editor' : ''}`}>
+      <div className="reader-scroll">
+      <div className={`page-content${item?.kind !== 'doc' ? ' wide' : ''}`}>
+        <h2 className="reader-title">{item?.title}</h2>
         {loading && !item ? (
           <div className="skeleton-list" aria-busy="true" aria-label="正在加载条目内容">
             <div className="skeleton-card skeleton-card--tall" />
@@ -325,53 +277,12 @@ export function ItemView({
             </div>
           ) : (
             <div className="viewer-panel">
-              <div className="item-meta-strip">
-                <span className={`kind-badge kind-badge--${item.kind}`}>
-                  {KIND_LABELS[item.kind]}
-                </span>
+              <div className="byline">
+                <Icon name={item.kind}/>{KIND_LABELS[item.kind]} · <span className="version-pill">v{item.version}</span>
+                {timeStr && ` · ${timeStr} 更新`}{writerStr && ` · ${writerStr}`}
                 {item.archived && <span className="archive-tag">已归档</span>}
-                <span className="meta-chip">{item.groupTitle}</span>
-                {item.access === 'read' && (
-                  <span className="access-tag access-tag--read">AI 只读</span>
-                )}
-                {item.access === 'secret' && (
-                  <span className="access-tag access-tag--secret">仅自己可见</span>
-                )}
-                {writerStr && <span className="meta-text">最后修改：{writerStr}</span>}
-                {timeStr && <span className="meta-text">{timeStr}</span>}
-                <div className="item-meta-actions">
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--xs"
-                    onClick={openManage}
-                    disabled={actionBusy}
-                  >
-                    重命名 / 分组
-                  </button>
-                  {item.id !== 'plan' && item.kind !== 'plan' && (
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--xs"
-                      onClick={() => void handleToggleArchive()}
-                      disabled={actionBusy}
-                    >
-                      {item.archived ? '恢复' : '归档'}
-                    </button>
-                  )}
-                  {item.archived && item.id !== 'plan' && item.kind !== 'plan' && (
-                    <button
-                      type="button"
-                      className="btn btn--danger-outline btn--xs"
-                      onClick={() => {
-                        setDeleteError(null);
-                        setDeleteOpen(true);
-                      }}
-                      disabled={actionBusy}
-                    >
-                      永久删除
-                    </button>
-                  )}
-                </div>
+                {item.access === 'read' && <span className="flag">AI 只读</span>}
+                {item.access === 'secret' && <span className="badge"><Icon name="lockIcon"/>仅自己可见</span>}
               </div>
 
               {metaError && !manageOpen && (
@@ -473,6 +384,7 @@ export function ItemView({
             </div>
           )
         ) : null}
+      </div>
       </div>
     </div>
   );

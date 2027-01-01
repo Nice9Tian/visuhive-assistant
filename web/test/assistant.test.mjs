@@ -14,7 +14,8 @@ import {
   ASSISTANT_TOPICS, normalizeAssistantSessionDoc, projectSessionForRunner,
 } from '../../assistant/src/protocol/index.ts';
 import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
-import { startAiDeskWorld } from './helpers.mjs';
+import { createHash } from 'node:crypto';
+import { makeSessionToken, startAiDeskWorld } from './helpers.mjs';
 
 async function apiJson(origin, pathname, { method = 'GET', headers = {}, body } = {}) {
   const res = await fetch(`${origin}${pathname}`, {
@@ -2622,4 +2623,133 @@ test('私密历史回查 /runner/history：四重门阀、已压缩早期私密�
     runId: secJob.runId, runGrant: secJob.runGrant, query: 'XYZ',
   }, 403);
   assert.equal(replay.code, 'forbidden-run-grant');
+});
+
+test('单轮锁：接单、附件授权、流式预览与完结均不授予已有私密上下文', async t => {
+  const { api, world, vault } = await agentFixture(t);
+  world.mcpSecrets.get(world.mcpKey).keyTier = 'internal';
+  vault.seed(assistantSessionKey(), {
+    cliSessions: { [DEFAULT_ASSISTANT_ROUTE]: { route: DEFAULT_ASSISTANT_ROUTE, sessionId: 'OLD-cli' } },
+    messages: [
+      { id: 'prev', role: 'user', runId: 'before', content: 'public-question' },
+      { id: 'old', role: 'assistant', runId: 'before', content: 'OLD-private', secret: true, status: 'done' },
+    ],
+  });
+  await api('board?scope=secret&includeSecret=1', { content: 'OLD-board', ifVersion: 0 });
+  const file = vault.seedFile({ group: 'temp', fileName: 'NEW.png', mimeType: 'image/png', content: 'image' });
+  const post = { oneShot: true, secret: true, content: 'NEW-input', attachments: [{ fileId: file.id }] };
+  await api('messages', { ...post, secret: false }, 400);
+  await api('messages?includeSecret=1', post, 400);
+  const { runId, preview, userMessage, assistantMessage } = await api('messages', post, 201);
+  const { token } = preview;
+  assert.ok(token && preview.remainingMs > 0 && preview.remainingMs <= 300_000);
+  const hidden = data => {
+    const text = JSON.stringify(data);
+    assert.doesNotMatch(text, /OLD-|NEW-/);
+    assert.equal(text.includes(token), false);
+  };
+  hidden([userMessage, assistantMessage]);
+  await api('messages', { content: 'no batching' }, 409);
+  const { job } = await api('runner/poll', { timeoutMs: 0 });
+  assert.equal(job.runId, runId);
+  assert.equal(job.secret, true);
+  assert.equal(job.forceNewSession, true);
+  assert.deepEqual(job.session.cliSessions, {});
+  assert.equal(job.userMessage.content, post.content);
+  assert.equal(job.userMessage.attachments[0].fileId, file.id);
+  assert.ok(job.session.messages.some(m => m.content === 'public-question'));
+  assert.doesNotMatch(JSON.stringify(job), /OLD-|secretBoard/);
+  assert.equal(JSON.stringify(job).includes(token), false);
+  const auth = { runId, runGrant: job.runGrant };
+  await api('runner/history', { ...auth, query: 'OLD' }, 403);
+  const chunk = () => fetch(`${world.bffOrigin}/api/ai-desk/mcp-blobs/files/${file.id}/chunk/0`, {
+    headers: { ...runnerHeaders(world.mcpKey), 'x-assistant-attachment': job.attachmentGrant },
+  });
+  assert.equal(await (await chunk()).text(), 'image');
+  await api('runner/event', { ...auth, type: 'delta', text: 'NEW-delta' });
+  await api('runner/event', { ...auth, type: 'tool', detail: 'NEW-tool' });
+  hidden(await api('state'));
+  hidden(await api('messages'));
+  await api('preview', { token: 'forged' }, 403);
+  // A different login to the same account and vault cannot reuse this receipt.
+  const other = makeSessionToken('other');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  world.sessions.set(hash(other), world.sessions.get(hash(world.sessionToken)));
+  const boot = await apiJson(world.bffOrigin, '/api/ai-desk/bootstrap', { headers: { cookie: `vh_session=${other}` } });
+  assert.equal(boot.status, 200);
+  const cross = await apiJson(world.bffOrigin, '/api/ai-desk/assistant/preview', {
+    method: 'POST', headers: browserWriteHeaders(world.bffOrigin, other, boot.json.csrfToken), body: JSON.stringify({ token }),
+  });
+  assert.equal(cross.status, 403);
+  assert.equal(cross.json.code, 'preview-ended');
+  await api('preview', { token, agentId: 'win-pc' }, 403);
+  const part = await api('preview', { token });
+  assert.equal(part.content, 'NEW-delta');
+  assert.equal(part.id, assistantMessage.id);
+  assert.doesNotMatch(JSON.stringify(part), /OLD-|NEW-tool|NEW-input/);
+  await api('runner/complete', {
+    ...auth, status: 'done', content: 'NEW-reply', boardUpdate: 'NEW-board', secretBoardUpdate: 'NEW-board',
+    cliSessionUpdate: { route: job.route, sessionId: 'NEW-cli' },
+  });
+  assert.equal((await chunk()).status, 404);
+  assert.equal((await api('preview', { token })).content, 'NEW-reply');
+  hidden(await api('state'));
+  assert.deepEqual(vault.readDecrypted(assistantSessionKey()).cliSessions, {});
+  const full = await api('state?includeSecret=1');
+  assert.match(JSON.stringify(full), /OLD-board/);
+  assert.doesNotMatch(JSON.stringify(full), /NEW-board/);
+  await api('messages/secret', { messageIds: ['old'], secret: false, previewToken: token }, 403);
+  await api('preview', { token, hide: true });
+  await api('preview', { token }, 403);
+  await api('messages/secret', { runId, secret: false, previewToken: token }, 403);
+  assert.match(JSON.stringify(full), /NEW-reply/);
+});
+
+test('单轮预览：凭证从发送时计时且不续期，普通模式无权揭示另一条消息', async t => {
+  let clock = Date.now();
+  const { api } = await agentFixture(t, { now: () => clock });
+  const { preview, runId } = await api('messages', { oneShot: true, secret: true, content: 'expiring' }, 201);
+  clock += 299_999;
+  assert.equal((await api('preview', { token: preview.token })).remainingMs, 1);
+  clock++;
+  await api('preview', { token: preview.token }, 403);
+  await api('messages/secret', { runId, secret: false, previewToken: preview.token }, 403);
+});
+
+test('Runner 路由快照：移除项与不可用项不可新选，历史和回退的实际来源不随下次上报改变', async t => {
+  const { api, vault } = await agentFixture(t);
+  const hidden = [
+    DEFAULT_ASSISTANT_ROUTES.find(r => r.id === 'opencode:deepseek/deepseek-v4-pro'),
+    { id: 'codex:gpt-6.2-astra', cli: 'codex', label: 'GPT-6.2 Astra' },
+    { id: 'agy:gemini-hydrogen-high', cli: 'agy', label: 'Hydrogen' },
+    { id: 'codex:restricted', cli: 'codex', label: 'Restricted', available: false },
+  ];
+  vault.seed(assistantSessionKey(), { selectedRoute: hidden[0].id, messages: [
+    { id: 'legacy', role: 'assistant', runId: 'before', content: 'legacy', route: hidden[0].id },
+    { id: 'unknown', role: 'assistant', runId: 'past', content: 'unknown' },
+    { id: 'label', role: 'assistant', runId: 'other', content: 'label', routeLabel: 'Early CLI' },
+  ] });
+  const custom = { id: 'alternate', cli: 'codex', label: 'Alternate', model: 'alt', effort: 'low' };
+  const poll = routes => api('runner/poll', { timeoutMs: 0, runnerInfo: { routes } });
+  const routes = [...hidden, custom, DEFAULT_ASSISTANT_ROUTES[0]];
+  await poll(routes);
+  for (const { id: route } of hidden) {
+    await api('route', { route }, 400);
+    await api('messages', { route, content: 'not allowed' }, 400);
+  }
+  const { runId } = await api('messages', { content: 'fallback' }, 201);
+  const { job } = await poll(routes);
+  assert.equal(job.route, DEFAULT_ASSISTANT_ROUTE);
+  await api('runner/event', { runId, type: 'delta', text: 'ok', routeUsed: custom.id, routeLabel: custom.label });
+  await poll([{ ...custom, effort: 'high', label: 'Later' }]);
+  await api('runner/complete', { runId, status: 'done', content: 'ok' });
+  const { messages } = await api('messages');
+  assert.equal(messages[0].route, hidden[0].id);
+  assert.equal(messages[1].routeUnknown, true);
+  assert.equal(messages[2].routeLabelOnly, true);
+  assert.deepEqual(messages.at(-1).routeSource, { cli: 'codex', model: 'alt', effort: 'low' });
+  assert.equal(messages.at(-1).routeLabel, custom.label);
+  await poll([]);
+  assert.deepEqual((await api('state')).routes, []);
+  await api('messages', { content: 'no default' }, 409);
 });

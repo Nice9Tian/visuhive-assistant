@@ -1,4 +1,4 @@
-import type { NotebookItemPayload } from '@visuhive/assistant';
+import type { NotebookGroup, NotebookKind, NotebookItemPayload } from '@visuhive/assistant';
 import { Sha256Hasher } from './sha256.ts';
 import type {
   AssistantBgCancelResponse,
@@ -209,17 +209,24 @@ export function deleteItem(
   });
 }
 
-export function createNotebookGroup(params: {
+export function createNotebookItem(kind: NotebookKind, group: string, title: string, csrfToken: string) {
+  return requestJson<ItemResponse & Pick<BootstrapResponse, 'items' | 'groups'>>('/api/ai-desk/items', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
+    body: JSON.stringify({ kind, group, title }),
+  });
+}
+
+export function saveNotebookGroup(params: {
   title: string;
+  previous?: NotebookGroup;
   csrfToken: string;
 }): Promise<CreateGroupResponse> {
+  const { previous, title, csrfToken } = params;
   return requestJson<CreateGroupResponse>('/api/ai-desk/groups', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-csrf-token': params.csrfToken,
-    },
-    body: JSON.stringify({ title: params.title }),
+    method: previous ? 'PATCH' : 'POST',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
+    body: JSON.stringify(previous ? { id: previous.id, previousTitle: previous.title, title } : { title }),
   });
 }
 
@@ -508,7 +515,7 @@ export function fetchAssistantMessages(params?: {
 }
 
 export function setAssistantSecret(csrfToken: string, params: {
-  runId?: string; messageIds?: string[]; secret: boolean; regenerate?: boolean; includeSecret: boolean;
+  previewToken?: string; runId?: string; messageIds?: string[]; secret: boolean; regenerate?: boolean; includeSecret: boolean;
 }) {
   return requestJson<{ messages: AssistantMessage[] }>('/api/ai-desk/assistant/messages/secret', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
@@ -516,7 +523,18 @@ export function setAssistantSecret(csrfToken: string, params: {
   });
 }
 
+export function readTurnPreview(csrfToken: string, token: string, options: { signal?: AbortSignal; hide?: boolean }) {
+  return requestJson<Pick<AssistantMessage, 'runId' | 'id' | 'route' | 'routeLabel' | 'routeSource' | 'routeLabelOnly' | 'status' | 'content'> & { remainingMs: number }>(
+    '/api/ai-desk/assistant/preview', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
+      signal: options.signal, keepalive: options.hide, cache: 'no-store',
+      body: JSON.stringify({ token, hide: options.hide }),
+    });
+}
+
 export function postAssistantMessage(params: {
+  oneShot?: boolean;
   secret?: boolean;
   content: string;
   route?: string;
@@ -531,7 +549,8 @@ export function postAssistantMessage(params: {
   if (params.route) body.route = params.route;
   if (params.forceNewSession) body.forceNewSession = true;
   if (params.secret) body.secret = true;
-  return requestJson<PostAssistantMessageResponse>(`/api/ai-desk/assistant/messages${params.secret ? '?includeSecret=1' : ''}`, {
+  if (params.oneShot) body.oneShot = true;
+  return requestJson<PostAssistantMessageResponse>(`/api/ai-desk/assistant/messages${params.secret && !params.oneShot ? '?includeSecret=1' : ''}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',

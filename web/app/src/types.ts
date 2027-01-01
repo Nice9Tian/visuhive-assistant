@@ -262,6 +262,7 @@ export interface AssistantMessagesResponse {
 }
 
 export interface PostAssistantMessageResponse {
+  preview?: { token: string; remainingMs: number };
   ok: true;
   runId: string;
   merged?: boolean;

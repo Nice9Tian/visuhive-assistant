@@ -1,3 +1,4 @@
+import { Action, Icon, Menu, ReaderHeader } from './Desk.tsx';
 import { useRef, useState, type FormEvent } from 'react';
 import {
   ApiError,
@@ -222,57 +223,20 @@ export function FileView({
 
   return (
     <div className="page-shell">
-      <header className="top-bar top-bar--item">
-        <div className="top-bar__left">
-          <button
-            type="button"
-            className="icon-btn icon-btn--back"
-            onClick={onBackToList}
-            aria-label="返回文件列表"
-            title="返回文件列表"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="15 18 9 12 15 6" />
-            </svg>
-          </button>
+      <ReaderHeader location={hierarchyPath?.folderSegments.at(-1) || '云盘'} backLabel="返回文件列表" onBack={onBackToList} wide>
+        {file && <>
+          <button className="neutral" disabled={effectiveBusy} onClick={openRenameDialog}><Icon name="editIcon"/>编辑</button>
+          <Menu label="更多操作" disabled={effectiveBusy}>
+            <Action icon="editIcon" onClick={openRenameDialog}>重命名</Action>
+            <Action icon="trash" tone="danger" disabled={isProtected} hint={isProtected ? '需先解除防改保护' : undefined}
+              onClick={() => setDeleteOpen(true)}>删除</Action>
+          </Menu>
+        </>}
+      </ReaderHeader>
 
-          <div className="top-bar__title-group">
-            <h1 className="top-bar__title" title={file?.title || requestedFileId || ''}>
-              {displayTitle}
-            </h1>
-            <div className="top-bar__sub">
-              {file && <span className="version-pill">{formatFileSize(file.size)}</span>}
-              {statusMessage && <span className="status-pill">{statusMessage}</span>}
-            </div>
-          </div>
-        </div>
-
-        <div className="top-bar__actions">
-          {file && (
-            <>
-              <button
-                type="button"
-                className="btn btn--secondary btn--compact"
-                onClick={openRenameDialog}
-                disabled={effectiveBusy}
-              >
-                重命名
-              </button>
-              <button
-                type="button"
-                className="btn btn--danger-outline btn--compact"
-                onClick={() => setDeleteOpen(true)}
-                disabled={effectiveBusy || isProtected}
-                title={isProtected ? '需先解除防改保护' : '删除文件'}
-              >
-                删除
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
-      <div className="page-content">
+      <div className="reader-scroll">
+      <div className={"page-content wide"}>
+        <h2 className="reader-title">{file && displayTitle}</h2>
         {(actionError || replaceError) && (
           <div className="alert-banner alert-banner--error" role="alert">
             <span>{actionError || replaceError}</span>
@@ -321,7 +285,7 @@ export function FileView({
                 </span>
               )}
               {isProtected && (
-                <span className="file-flag-badge file-flag-badge--protected">🔒 已保护</span>
+                <span className="file-flag-badge file-flag-badge--protected"><Icon name="lockIcon"/> 已保护</span>
               )}
               {isSecret && (
                 <span className="access-tag access-tag--secret">保密</span>
@@ -330,7 +294,7 @@ export function FileView({
               <span className="meta-chip">{formatFileSize(file.size)}</span>
               {hierarchyPath && hierarchyPath.folderSegments.length > 0 && (
                 <span className="meta-chip meta-chip--folder" data-testid="file-detail-folder-path">
-                  <span aria-hidden="true">📁 </span>
+                  <span aria-hidden="true"><Icon name="folder"/> </span>
                   {hierarchyPath.folderSegments.join(' / ')}
                 </span>
               )}
@@ -350,7 +314,7 @@ export function FileView({
                   disabled={effectiveBusy}
                   data-testid="file-protected-toggle"
                 >
-                  <span aria-hidden="true">{isProtected ? '🔒' : '🔓'}</span>
+                  <span aria-hidden="true"><Icon name="lockIcon"/></span>
                   <span>防改保护：{isProtected ? '已开启' : '关闭'}</span>
                 </button>
                 <button
@@ -514,6 +478,7 @@ export function FileView({
             )}
           </div>
         )}
+      </div>
       </div>
 
       {renameOpen && file && (

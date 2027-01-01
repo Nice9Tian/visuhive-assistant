@@ -281,6 +281,16 @@ export interface AssistantRouteInfo {
   default?: boolean;
   verified?: boolean;
   available?: boolean;
+  effort?: string;
+}
+
+/** Selection policy only. Never discard legacy routes when reading history. */
+export function isRetiredAssistantRoute(route: Pick<AssistantRouteInfo, 'id' | 'cli' | 'model' | 'label'>): boolean {
+  const cli = route.cli.trim().toLowerCase();
+  const text = `${route.id} ${route.model} ${route.label}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return (cli === 'opencode' && text.includes('deepseekv4pro'))
+    || (cli === 'codex' && /62astra/.test(text))
+    || (cli === 'agy' && text.includes('hydrogen'));
 }
 
 export type AssistantMessageStatus = 'pending' | 'running' | 'done' | 'error' | 'canceled';
@@ -440,6 +450,13 @@ export interface AssistantMessage {
   content: string;
   route: string;
   routeLabel?: string;
+  /** Older documents sometimes have no source. The compatibility route is not evidence. */
+  routeUnknown?: boolean;
+  routeLabelOnly?: boolean;
+  /** Frozen at execution, not inferred from a future runner catalog. */
+  routeSource?: Pick<AssistantRouteInfo, 'cli' | 'model' | 'effort'>;
+  /** A one-shot private turn must never update the normal board. */
+  oneShot?: boolean;
   status?: AssistantMessageStatus;
   statusDetail?: string;
   error?: string | null;
@@ -528,6 +545,7 @@ export interface AssistantBoardDoc {
 }
 
 export interface AssistantRunnerStatus {
+  routesReported?: boolean;
   online: boolean;
   lastSeenAt: number | null;
   quotas: Record<string, unknown> | null;
@@ -914,7 +932,16 @@ export function normalizeAssistantMessage(
     id, runId, role: m.role, route, content: stringOrNull(m.content) ?? '', createdAt: stringOrNull(m.createdAt) ?? nowIso,
   };
   if (m.role === 'assistant') {
-    msg.routeLabel = stringOrNull(m.routeLabel)?.trim() || getAssistantRouteLabel(route);
+    const label = stringOrNull(m.routeLabel)?.trim();
+    if (m.routeUnknown === true || (!stringOrNull(m.route)?.trim() && !label)) msg.routeUnknown = true;
+    else if (m.routeLabelOnly === true || !stringOrNull(m.route)?.trim()) msg.routeLabelOnly = true;
+    msg.routeLabel = label || getAssistantRouteLabel(route);
+    const source = m.routeSource;
+    if (!msg.routeUnknown && !msg.routeLabelOnly && isPlainObject(source)
+        && typeof source.cli === 'string' && typeof source.model === 'string') {
+      msg.routeSource = { cli: source.cli, model: source.model };
+      if (typeof source.effort === 'string') msg.routeSource.effort = source.effort;
+    }
     const status = m.status;
     msg.status = status === 'pending' || status === 'running' || status === 'error' || status === 'canceled' ? status : 'done';
     msg.statusDetail = stringOrNull(m.statusDetail) ?? '';
@@ -933,6 +960,7 @@ export function normalizeAssistantMessage(
   if (m.fromAgentId === null || validAgentId(m.fromAgentId)) msg.fromAgentId = m.fromAgentId;
   if (typeof m.secret === 'boolean') msg.secret = m.secret;
   if (msg.secret) {
+    if (m.oneShot === true) msg.oneShot = true;
     msg.redactedContent = secretPlaceholder(msg.role, m.redactedContent);
     const claim = m.desensitizeClaim;
     if (isPlainObject(claim) && typeof claim.id === 'string' && Number.isFinite(claim.at)) {

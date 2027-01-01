@@ -28,6 +28,7 @@ import {
   isFileBackend,
   isForbiddenSecretBackend,
   isItemArchived,
+  isNotebookKind,
   isPlanItem,
   isValidMemoryId,
   isValidNecoDriveSourceRef,
@@ -1276,7 +1277,7 @@ export function createAiDeskServer(options = {}) {
   async function readManifestSafe(auth) {
     const raw = await vault.get(auth.accessToken, MANIFEST_KEY);
     if (raw.data == null) {
-      return { exists: false, version: raw.version, manifest: null };
+      return { exists: false, version: raw.version, deleted: raw.deleted, manifest: null };
     }
     const manifest = vault.unsealPayload(raw.data, cryptCtx(auth, MANIFEST_KEY));
     if (!isPlainObject(manifest)) {
@@ -2753,17 +2754,25 @@ export function createAiDeskServer(options = {}) {
     sendJson(res, 200, result);
   }
 
-  async function updateNotebookManifestWithRetry(auth, mutator, { baseVersion, maxAttempts = 4 } = {}) {
+  async function updateNotebookManifestWithRetry(auth, mutator, { baseVersion, maxAttempts = 4, initialize = false } = {}) {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const snap = await readManifestSafe(auth);
-      if (!snap.exists || !snap.manifest) {
+      if (!snap.exists && initialize && !snap.deleted && snap.version === 0) {
+        snap.manifest = { items: [], deleted: [], deleted_groups: [] };
+      }
+      if (!snap.manifest) {
         throw new HttpError(404, 'no-manifest', '记事本清单尚未同步。');
       }
       if (baseVersion !== undefined && snap.version !== baseVersion) {
         throw new VaultConflictError(snap.version, '记事本清单刚在其他设备更新，请刷新后重试。');
       }
       const working = structuredClone(snap.manifest);
-      if (!Array.isArray(working.items)) working.items = [];
+      for (const key of ['items', 'groups', 'deleted', 'deleted_groups']) {
+        if (working[key] != null && !Array.isArray(working[key])) {
+          throw new VaultUnreadableError('清单格式异常。', 'corrupt');
+        }
+      }
+      working.items ??= [];
       const outcome = mutator(working);
       let head = snap.version;
       let version = snap.version;
@@ -2993,6 +3002,58 @@ export function createAiDeskServer(options = {}) {
     sendJson(res, 200, result);
   }
 
+  // Desktop Notebook.add uses sheet_* for both tables and fixed-column plans.
+  // Only publish the manifest after the encrypted payload exists. There is no
+  // conditional Vault DELETE: never blindly roll back a possibly committed CAS.
+  async function handleCreateItem(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 16 * 1024);
+    if (!isPlainObject(body) || !isNotebookKind(body.kind)
+        || typeof body.group !== 'string' || !body.group.trim()
+        || typeof body.title !== 'string' || !body.title.trim()
+        || body.title.trim().length > NOTEBOOK_MAX_TITLE_LEN
+        || Object.keys(body).some((k) => !['kind', 'title', 'group'].includes(k))) {
+      throw new HttpError(400, 'bad-item', '请指定类型、文件夹和 1–40 字的名称。');
+    }
+    const { kind, group } = body;
+    const title = body.title.trim();
+    const id = `${kind === 'doc' ? 'doc' : 'sheet'}_${randomBytes(10).toString('hex')}`;
+    const payload = kind === 'sheet' ? { cols: ['时间', '项目', '备注'], rows: [] }
+      : defaultEmptyPayloadForKind(kind);
+    function checkTarget(manifest) {
+      if (!getFileGroups(manifest).some((g) => g.id === group)) {
+        throw new HttpError(409, 'bad-group', '文件夹不存在，请刷新后重试。');
+      }
+      if (manifest?.items?.some((i) => i?.id === id) || manifest?.deleted?.includes(id)) {
+        throw new HttpError(409, 'conflict', '条目标识冲突，请刷新后重试。');
+      }
+      const { items } = buildManifestItemsAndGroups(manifest, []);
+      if (items.some((i) => i.group === group && i.title === title)) {
+        throw new HttpError(409, 'item-exists', '同一文件夹中已有同名条目（含归档），请刷新或更换名称。');
+      }
+    }
+    const result = await withVaultAuth(sessionToken, async (auth) => {
+      const snap = await readManifestSafe(auth);
+      if (!snap.exists && (snap.version !== 0 || snap.deleted)) {
+        throw new HttpError(409, 'conflict', '记事本清单已删除，请先同步。');
+      }
+      checkTarget(snap.manifest);
+      const put = await vault.put(auth.accessToken, id, 0, vault.sealPayload(payload, cryptCtx(auth, id)));
+      await recordHistoryWrite(makeBffHistoryStore(auth), {
+        itemId: id, kind, newVersion: put.version, payload, prevVersion: 0, prevPayload: null,
+        updatedAt: put.updatedAt ?? now(), writer: put.writer ?? { kind: 'notebook', name: 'AI Desk Web' },
+      }).catch(() => {});
+      const { head, items, groups } = await updateNotebookManifestWithRetry(auth, (working) => {
+        checkTarget(working);
+        working.items.push({ id, title, kind, group, access: 'write' });
+        return { changed: true };
+      }, { initialize: !snap.exists });
+      const meta = items.find((item) => item.id === id);
+      return { ok: true, head, items, groups, item: { ...meta, version: put.version, payload } };
+    });
+    sendJson(res, 201, result);
+  }
+
   async function handleCreateGroup(req, res) {
     const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
     const body = await readJsonBodyWithLimit(req, 64 * 1024);
@@ -3015,6 +3076,29 @@ export function createAiDeskServer(options = {}) {
     const cleanTitle = rawTitle.trim();
     if (cleanTitle.length > NOTEBOOK_MAX_TITLE_LEN) {
       throw new HttpError(400, 'bad-title', `分组名称不能超过 ${NOTEBOOK_MAX_TITLE_LEN} 个字符。`);
+    }
+
+    if (req.method === 'PATCH') {
+      const result = await withVaultAuth(sessionToken, async (auth) => {
+        const updated = await updateNotebookManifestWithRetry(auth, (working) => {
+          const groups = getFileGroups(working);
+          const current = groups.find((g) => g.id === body.id);
+          if (!current || current.title !== body.previousTitle) {
+            throw new HttpError(409, 'conflict', '文件夹已变更，请刷新后重试。');
+          }
+          if (groups.some((g) => g.id !== current.id && g.title === cleanTitle)
+              || scheduleGroupTitleOf(working) === cleanTitle) {
+            throw new HttpError(409, 'group-exists', '文件夹名称已存在。');
+          }
+          working.groups ??= [...groups, { id: 'schedule', title: '更多', builtin: true }];
+          const entry = working.groups.find((g) => String(g?.id ?? '').trim() === current.id);
+          if (entry) entry.title = cleanTitle;
+          else working.groups.push({ ...current, title: cleanTitle });
+          return { changed: true, result: { ...current, title: cleanTitle } };
+        }, { baseVersion });
+        return { ok: true, ...updated, group: updated.result };
+      });
+      return sendJson(res, 200, result);
     }
 
     let requestedId = null;
@@ -3078,7 +3162,7 @@ export function createAiDeskServer(options = {}) {
 
           return { changed: true, result: created };
         },
-        { baseVersion },
+        { baseVersion, initialize: true },
       );
 
       return {
@@ -5166,15 +5250,19 @@ export function createAiDeskServer(options = {}) {
         return await handleManifest(req, res, urlObj);
       }
 
+      if (pathname === '/api/ai-desk/items' && req.method === 'POST') {
+        return await handleCreateItem(req, res);
+      }
+
       if (pathname === '/api/ai-desk/groups') {
-        if (req.method === 'POST') {
+        if (req.method === 'POST' || req.method === 'PATCH') {
           return await handleCreateGroup(req, res);
         }
         return sendJson(
           res,
           405,
-          { ok: false, code: 'method-not-allowed', message: '仅支持 POST。' },
-          { allow: 'POST' },
+          { ok: false, code: 'method-not-allowed', message: '仅支持 POST / PATCH。' },
+          { allow: 'POST, PATCH' },
         );
       }
 
