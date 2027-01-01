@@ -524,7 +524,7 @@ export function setAssistantSecret(csrfToken: string, params: {
 }
 
 export function readTurnPreview(csrfToken: string, token: string, options: { signal?: AbortSignal; hide?: boolean }) {
-  return requestJson<Pick<AssistantMessage, 'runId' | 'id' | 'route' | 'routeLabel' | 'routeSource' | 'routeLabelOnly' | 'status' | 'content'> & { remainingMs: number }>(
+  return requestJson<Pick<AssistantMessage, 'runId' | 'id' | 'route' | 'routeLabel' | 'routeSource' | 'routeLabelOnly' | 'routeUnknown' | 'status' | 'content'> & { remainingMs: number }>(
     '/api/ai-desk/assistant/preview', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },

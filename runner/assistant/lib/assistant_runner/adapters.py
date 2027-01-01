@@ -1,5 +1,5 @@
 """Streaming subprocess adapters for OpenCode, Antigravity (agy), Claude Code, and Codex CLIs,
-plus Gemini dual-window quota checker (`agy usage --json`).
+plus agy per-model-group dual-window quota checker (`agy usage --json`).
 
 Security invariant:
   User prompts are ALWAYS delivered via stdin (never on command-line argv), preventing `/proc/<pid>/cmdline`
@@ -129,6 +129,8 @@ class QuotaSnapshot:
     gemini_5h_remaining: float | None = None
     gemini_5h_reset: str | None = None
     checked_at: float = 0.0
+    claude_weekly_remaining: float | None = None
+    claude_5h_remaining: float | None = None
 
     def to_dict(self) -> dict:
         gemini_obj: dict = {}
@@ -187,7 +189,8 @@ class QuotaChecker:
         for g in groups:
             if not isinstance(g, dict):
                 continue
-            if "gemini" not in str(g.get("name") or "").lower():
+            group = str(g.get("name") or "").lower()
+            if "gemini" not in group and "claude" not in group:
                 continue
             for b in g.get("buckets") or []:
                 if not isinstance(b, dict):
@@ -196,7 +199,12 @@ class QuotaChecker:
                 win = str(b.get("window") or "")
                 rem = b.get("remaining_fraction")
                 rem_val = float(rem) if isinstance(rem, (int, float)) else None
-                if bid == "gemini-weekly" or win == "weekly":
+                if "claude" in group:
+                    if win == "weekly" or bid.endswith("-weekly"):
+                        snap.claude_weekly_remaining = rem_val
+                    elif win == "5h" or bid.endswith("-5h"):
+                        snap.claude_5h_remaining = rem_val
+                elif bid == "gemini-weekly" or win == "weekly":
                     snap.gemini_weekly_remaining = rem_val
                     snap.gemini_weekly_reset = b.get("reset_time")
                 elif bid == "gemini-5h" or win == "5h":
@@ -231,18 +239,22 @@ class QuotaChecker:
         except Exception:
             return self._cached or QuotaSnapshot(checked_at=now)
 
-    def check_agy_allowed(self, snap: QuotaSnapshot) -> tuple[bool, str]:
-        w = snap.gemini_weekly_remaining
-        h = snap.gemini_5h_remaining
+    def check_agy_allowed(self, snap: QuotaSnapshot, model: str = "") -> tuple[bool, str]:
+        if model.startswith("claude-"):
+            name = "Claude / GPT"
+            w, h = snap.claude_weekly_remaining, snap.claude_5h_remaining
+        else:
+            name = "Gemini"
+            w, h = snap.gemini_weekly_remaining, snap.gemini_5h_remaining
         if w is not None and w <= self.weekly_floor:
             return (
                 False,
-                f"Gemini 周剩余额度 {w*100:.1f}% 已触及 {self.weekly_floor*100:.0f}% 安全红线",
+                f"{name} 周剩余额度 {w*100:.1f}% 已触及 {self.weekly_floor*100:.0f}% 安全红线",
             )
         if h is not None and h <= self.five_hour_floor:
             return (
                 False,
-                f"Gemini 5 小时剩余额度 {h*100:.1f}% 已触及 {self.five_hour_floor*100:.0f}% 安全红线",
+                f"{name} 5 小时剩余额度 {h*100:.1f}% 已触及 {self.five_hour_floor*100:.0f}% 安全红线",
             )
         return True, ""
 
@@ -287,6 +299,9 @@ def build_cli_invocation(
         and os.path.isfile(item["localPath"])
     ]
 
+    if route.unavailable_reason:
+        raise ValueError(route.unavailable_reason)
+
     if route.cli == "opencode":
         oc_tmp = os.path.join(runtime_dir, "opencode-tmp")
         os.makedirs(oc_tmp, mode=0o700, exist_ok=True)
@@ -297,7 +312,10 @@ def build_cli_invocation(
         if base_env is None:
             argv.append("--auto")
         if route.model:
-            argv.extend(["-m", route.model])
+            model = route.model
+            if route.opencode_provider:
+                model = route.opencode_provider + "/" + model.split("/", 1)[1]
+            argv.extend(["-m", f"{model}#{route.effort}" if route.effort else model])
         if resume_session_id:
             argv.extend(["-s", resume_session_id])
         for item in valid_files:
@@ -350,6 +368,8 @@ def build_cli_invocation(
             argv.extend(["--session-id", pre_sid])
         if route.model:
             argv.extend(["--model", route.model])
+        if route.effort:
+            argv.extend(["--effort", route.effort])
         extra_dirs = []
         for item in valid_files:
             d = os.path.dirname(os.path.abspath(item["localPath"]))
@@ -366,31 +386,19 @@ def build_cli_invocation(
             if str(item.get("mimeType") or "").split(";")[0].strip().lower() in CODEX_IMAGE_MIMES
             and item.get("mode") in ("cli_attached", "local_staged")
         ]
+        argv = [bins.codex, "exec"]
         if resume_session_id:
-            argv = [
-                bins.codex,
-                "exec",
-                "resume",
-                "--json",
-                "--skip-git-repo-check",
-            ]
-            if route.model:
-                argv.extend(["-m", route.model])
-            for img_path in codex_images:
-                argv.extend(["-i", img_path])
-            argv.extend([resume_session_id, "-"])
-        else:
-            argv = [
-                bins.codex,
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-            ]
-            if route.model:
-                argv.extend(["-m", route.model])
-            for img_path in codex_images:
-                argv.extend(["-i", img_path])
-            argv.append("-")
+            argv.append("resume")
+        argv.extend(["--json", "--skip-git-repo-check"])
+        if route.model:
+            argv.extend(["-m", route.model])
+        if route.effort:
+            argv.extend(["--effort", route.effort])
+        for img_path in codex_images:
+            argv.extend(["-i", img_path])
+        if resume_session_id:
+            argv.append(resume_session_id)
+        argv.append("-")
         return argv, prompt.encode("utf-8"), env, resume_session_id
 
     raise ValueError(f"不支持的 CLI 类型：{route.cli!r}")

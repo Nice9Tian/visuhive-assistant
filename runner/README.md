@@ -41,10 +41,24 @@ runner/neco-drive/bin/neco-drive gc --dry-run
 `~/.config/visuhive-mcp/credentials.json` 取值。启动目录按 `--workdir`、`ASSISTANT_WORKDIR`、JSON 的
 `workspaceRoot`、`~/visuhive-assistant-workspace` 取值。`temp/inbox` 由运行器管理，准备附件时清理超过 48 小时的旧目录，勿用来存放其他文件。
 
-默认路由为 OpenCode 的 DeepSeek Flash。可用 `ASSISTANT_ROUTES_FILE` 指定 UTF-8 JSON 文件完全替换内置路由，例如：
+### 模型与强度
+
+默认是 OpenCode DeepSeek V4 Flash High (`opencode:deepseek/deepseek-flash#high`)。运行器只接受目录 ID，不从浏览器接收模型参数。除 agy 用模型本身的后缀表示强度外，内置 ID 为 `CLI:模型#强度`，每档独立续接。旧版无强度的 Flash、Claude Sonnet/Opus 及 Codex 默认选择在新目录中对应各自的 High（Codex 对应 GPT-6.3 Astra）；旧消息、计划原值和旧会话句柄不重写。切换路由仍通过对话上下文同步。
+
+- OpenCode 2.4：Flash 使用 `none/low/high/max`，GPT-6.3 Astra 与 Fast 使用 `low/medium/high/xhigh/max`；新会话和续接均通过 `-m provider/model#effort` 指定。
+- Codex CLI 0.180：`-m` + `--effort`。GPT-6 Luna 至 max，GPT-6.1 Terra 与 GPT-6.2 Sol 另有 ultra，GPT-6.3 Astra 另有 ultra、persistent。**CLI 列出不代表上游支持**，若订阅或 provider 会拒绝或改写特殊档位，应按 `.env.example` 禁用这些 ID 后再启用 GPT。
+- Claude Code：`--model sonnet/opus --effort ...`，五档至 max（Sonnet 5+、Opus 4.7+，参见 [Claude Code 模型配置](https://code.claude.com/docs/en/model-config)）。若别名指向旧版本、组织设限或未登录，应禁用不支持的档位或整条 CLI。
+- agy：`--model` 传完整模型 ID。Gemini 4 Neon 和 Helium 至 xhigh，Gemini 4 Carbon、Claude Sonnet/Opus 5.5 至 high。分别检查 Gemini 和 Claude/GPT 组的周与 5 小时额度，任一触底则回退到可用非 agy 路由；消息记录实际执行路由，偏好不变。
+
+运行器按本机可执行文件和运维配置上报可选状态，不读取登录文件或发请求试用模型。配置后重启：
+
+- `ASSISTANT_OPENCODE_GPT_ENABLED=1` 和 `ASSISTANT_CODEX_GPT_ENABLED=1` 分别确认已授权（默认关闭）。Codex 使用本机 provider；OpenCode 的 `ASSISTANT_OPENCODE_OPENAI_PROVIDER` 默认 `openai`，限字母、数字、下划线和短横线，只改执行参数，不改公开 ID。独立配置可通过 `OPENCODE_CONFIG` 指向受信文件，勿覆盖运行器的 `OPENCODE_CONFIG_CONTENT` 权限保护。
+- `ASSISTANT_CLAUDE_ENABLED=0` 停用独立 Claude Code，不影响 agy。`ASSISTANT_DISABLED_ROUTES` 为逗号分隔的完整路由 ID，可按档停用（包括 Fast）。停用项在对话选择器中灰显，运行器也拒绝执行。
+
+可用 `ASSISTANT_ROUTES_FILE` 指定 UTF-8 JSON 文件完全替换内置路由，例如：
 
 ```json
-[{"id":"codex:default","cli":"codex","model":"","label":"Codex","provider":"Codex","cacheTtlSec":1500,"default":true,"verified":false}]
+[{"id":"local:flash","cli":"opencode","model":"deepseek/deepseek-flash#high","label":"Flash High","provider":"OpenCode","cacheTtlSec":43200,"default":true,"verified":true}]
 ```
 
 `ASSISTANT_DEFAULT_ROUTE` 只有匹配路由 ID 才生效，否则用首个标为默认的路由或第一项。

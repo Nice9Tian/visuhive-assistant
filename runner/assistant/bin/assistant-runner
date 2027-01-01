@@ -40,13 +40,13 @@ def main(argv: list[str] | None = None) -> int:
         "--weekly-floor",
         type=float,
         default=float(os.environ.get("ASSISTANT_AGY_WEEKLY_FLOOR", "0.15")),
-        help="Gemini weekly safety quota floor (default 0.15 = 15%%)",
+        help="agy per-group weekly safety quota floor (default 0.15 = 15%%)",
     )
     parser.add_argument(
         "--five-hour-floor",
         type=float,
         default=float(os.environ.get("ASSISTANT_AGY_5H_FLOOR", "0.20")),
-        help="Gemini 5-hour safety quota floor (default 0.20 = 20%%)",
+        help="agy per-group 5-hour safety quota floor (default 0.20 = 20%%)",
     )
     parser.add_argument("--migrate-schedules", action="store_true",
                         help="Import and deactivate local OpenCode and agy schedules")

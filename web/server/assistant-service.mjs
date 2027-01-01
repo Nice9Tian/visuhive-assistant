@@ -15,6 +15,7 @@ import {
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES,
+  LEGACY_ASSISTANT_ROUTES,
   DEFAULT_SCHEDULE_TZ,
   MAX_ASSISTANT_ATTACHMENTS,
   MAX_ASSISTANT_SHAREBOARD_CHARS,
@@ -38,7 +39,7 @@ import {
   getAssistantRouteLabel,
   isAssistantScheduleStatus,
   isAssistantScheduleTriggerType,
-  isKnownAssistantRoute,
+  matchSavedAssistantRoute,
   isRetiredAssistantRoute,
   isValidIanaTimeZone,
   isValidScheduleId,
@@ -136,7 +137,8 @@ function sanitizeRunnerRoutes(rawRoutes) {
     const id = typeof r.id === 'string' ? r.id.trim() : '';
     if (!id || id.length > 160 || seen.has(id)) continue;
     seen.add(id);
-    const builtin = DEFAULT_ASSISTANT_ROUTES.find((d) => d.id === id);
+    const builtin = DEFAULT_ASSISTANT_ROUTES.find((d) => d.id === id)
+      ?? LEGACY_ASSISTANT_ROUTES.find((d) => d.id === id);
     out.push({
       id,
       cli: typeof r.cli === 'string' && r.cli.trim() ? r.cli.trim() : (builtin?.cli ?? id.split(':')[0] ?? 'custom'),
@@ -146,6 +148,8 @@ function sanitizeRunnerRoutes(rawRoutes) {
       default: r.default !== undefined ? Boolean(r.default) : Boolean(builtin?.default),
       verified: r.verified !== undefined ? Boolean(r.verified) : Boolean(builtin?.verified),
       ...(r.available !== undefined ? { available: r.available === true } : {}),
+      ...(r.available === false && typeof r.unavailableReason === 'string'
+        ? { unavailableReason: r.unavailableReason.trim().slice(0, 80) } : {}),
       ...(typeof r.effort === 'string' && r.effort.trim() ? { effort: r.effort.trim().slice(0, 40) } : {}),
     });
   }
@@ -276,6 +280,15 @@ export function createAssistantService({
     return next;
   }
 
+  // Public selectors carry a catalog ID, never CLI flags, model overrides or endpoints.
+  const scheduleFields = ['title', 'prompt', 'triggerType', 'tz', 'at', 'cron', 'intervalMinutes', 'status'];
+  function checkSelectionFields(body, fields = []) {
+    const allowed = new Set(['route', 'agentId', ...fields]);
+    if (Object.keys(body).some(key => !allowed.has(key))) {
+      throw new HttpError(400, 'bad-parameters', '请求含未知参数；模型和思考强度只能通过路由 ID 选择。');
+    }
+  }
+
   function getEffectiveRoutes(bucket) {
     if (bucket.runnerState.routes) {
       return bucket.runnerState.routes;
@@ -292,11 +305,18 @@ export function createAssistantService({
   }
 
   function newTurnRoute(bucket, preferred) {
-    if (canSelect(bucket, preferred)) return preferred.trim();
     const routes = selectableRoutes(bucket);
-    const next = routes.find(r => r.default) ?? routes[0];
+    const next = matchSavedAssistantRoute(routes, preferred.trim()) ?? routes.find(r => r.default) ?? routes[0];
     if (!next) throw new HttpError(409, 'no-route', '运行器没有可用模型。');
     return next.id;
+  }
+
+  function scheduleRoute(bucket, saved, selected) {
+    // Keep fixed schedules pinned (including a temporarily disabled model: fail closed
+    // on the runner). Retired or obsolete choices may use the current preference.
+    if (saved && bucket.runnerState.routes === null) return saved;
+    const target = saved && matchSavedAssistantRoute(getEffectiveRoutes(bucket), saved);
+    return target && !isRetiredAssistantRoute(target) ? target.id : newTurnRoute(bucket, selected);
   }
 
   function buildRunnerPayload(bucket) {
@@ -946,7 +966,7 @@ export function createAssistantService({
     const { session, bg, fields, schedules } = outcome;
     const { kind, bgId, runId, route, messageId: assistantMessageId } = bg;
     clearLiveRun(bucket, runId);
-    const live = { kind, runId, bgId, assistantMessageId, route, pageIds: new Set(bg.pageIds),
+    const live = { kind, runId, bgId, assistantMessageId, route, catalog: getEffectiveRoutes(bucket), pageIds: new Set(bg.pageIds),
       claimedAt: nowMs, lastEventAt: nowMs, streamedText: '', toolCalls: [], inPlace: bg.inPlace,
       interrupt: bg.interrupt, grant: newId('grant') };
     bucket.liveRuns.set(runId, live);
@@ -956,7 +976,7 @@ export function createAssistantService({
         session: compactContext(session, bg), ...fields }, schedules };
     }
     const doc = createEmptyAssistantSession(session.updatedAt, session.agentId);
-    if (bg.cliSession) doc.cliSessions[route] = bg.cliSession;
+    if (bg.cliSession && (!bg.cliSession.route || bg.cliSession.route === route)) doc.cliSessions[route] = bg.cliSession;
     const job = { ...fields, kind, runId, route, bgId, assistantMessageId, subdir: bg.subdir,
       session: doc, runGrant: live.grant, userMessage: { content: bg.step || bg.instruction },
       originalTask: bg.instruction, previousOutput: bg.previousOutput, pageIds: bg.pageIds };
@@ -1306,7 +1326,7 @@ export function createAssistantService({
             live.routeSource = routeSource(live.catalog, live.route);
             live.routeLabel = typeof body.routeLabel === 'string' && body.routeLabel.trim()
               ? body.routeLabel.trim()
-              : getAssistantRouteLabel(live.route, bucket.runnerState.routes);
+              : getAssistantRouteLabel(live.route, live.catalog);
           } else if (typeof body.routeLabel === 'string' && body.routeLabel.trim()) {
             live.routeLabel = body.routeLabel.trim();
           }
@@ -1414,7 +1434,12 @@ export function createAssistantService({
         return {};
       }
       bg.pageIds = bg.followups?.length ? [...live.pageIds] : [];
-      return finishBackground(s, bg, live, body, nowIso);
+      const actual = body.routeUsed || (live.routeReported ? live.route : null);
+      return finishBackground(s, bg, live, { ...body, routeUsed: actual,
+        routeSource: routeSource(live.catalog, actual),
+        routeLabel: body.routeLabel || (actual === live.route && live.routeLabel)
+          || (actual && getAssistantRouteLabel(actual, live.catalog)),
+      }, nowIso);
     });
     clearLiveRun(bucket, runId);
     if (!result.skipWrite) {
@@ -1568,12 +1593,15 @@ export function createAssistantService({
                 msg.route = routeUsed || live.route;
                 msg.routeSource = routeSource(live?.catalog, msg.route);
                 msg.routeLabel = routeLabel || (msg.route === live?.route && live.routeLabel)
-                  || getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
+                  || getAssistantRouteLabel(msg.route, live?.catalog);
               } else if (routeLabel) {
                 msg.routeLabelOnly = true;
                 msg.routeLabel = routeLabel;
-              } else if (!msg.routeLabel) {
-                msg.routeLabel = getAssistantRouteLabel(msg.route, bucket.runnerState.routes);
+              } else {
+                // A queued route is a preference, not evidence that a CLI ran.
+                msg.routeUnknown = true;
+                msg.routeLabel = '来源未记录';
+                delete msg.routeSource;
               }
               if (body.usage !== undefined) {
                 msg.usage = isPlainObject(body.usage) ? body.usage : null;
@@ -1603,7 +1631,7 @@ export function createAssistantService({
             const csRoute = typeof body.cliSessionUpdate.route === 'string'
               ? body.cliSessionUpdate.route.trim()
               : '';
-            if (csRoute && csRoute !== '__proto__') {
+            if (csRoute && csRoute !== '__proto__' && csRoute === updatedMessage?.route) {
               if (!isPlainObject(session.cliSessions)) session.cliSessions = {};
               session.cliSessions[csRoute] = { ...body.cliSessionUpdate, route: csRoute };
             }
@@ -1827,11 +1855,7 @@ export function createAssistantService({
           if (foreground(session)) return { skipWrite: true };
           promote(session);
           const fields = await jobBoard(auth, bucket, session);
-          const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
-            ? target.route
-            : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
-                ? session.selectedRoute
-                : DEFAULT_ASSISTANT_ROUTE);
+          const route = scheduleRoute(bucket, target.route, session.selectedRoute);
           const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
           const statusDetail = `正在执行计划任务「${target.title}」…`;
 
@@ -1895,6 +1919,8 @@ export function createAssistantService({
           toolCalls: [],
           route: sessionOutcome.route,
           routeLabel: sessionOutcome.routeLabel,
+          catalog: effectiveRoutes,
+          routeSource: routeSource(effectiveRoutes, sessionOutcome.route),
           scheduleId: target.id,
           scheduleTitle: target.title,
           forceNewSession: false,
@@ -2428,8 +2454,8 @@ export function createAssistantService({
         reply = session.messages.find(m => m.secret && m.oneShot && m.role === 'assistant' && inPreview(grant, m));
         if (!reply) throw new HttpError(403, 'preview-ended', '临时查看已结束。');
       }
-      const { content, route, routeLabel, routeSource, routeLabelOnly, status } = reply;
-      return { ok: true, runId: grant.runId, id: grant.replyId, content, route, routeLabel, routeSource, routeLabelOnly, status, remainingMs: grant.until - now() };
+      const { content, route, routeLabel, routeSource, routeLabelOnly, routeUnknown, status } = reply;
+      return { ok: true, runId: grant.runId, id: grant.replyId, content, route, routeLabel, routeSource, routeLabelOnly, routeUnknown, status, remainingMs: grant.until - now() };
     });
     sendJson(res, 200, result);
   }
@@ -2516,6 +2542,7 @@ export function createAssistantService({
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
     }
+    checkSelectionFields(body, ['content', 'attachments', 'forceNewSession', 'secret', 'oneShot']);
 
     const content = typeof body.content === 'string' ? body.content : '';
     if (body.attachments !== undefined && body.attachments !== null && !Array.isArray(body.attachments)) {
@@ -2772,7 +2799,6 @@ export function createAssistantService({
           if (action === 'tab') return tabLease(auth, caller, body);
         }
         const stamp = new Date(now()).toISOString();
-        const routes = getEffectiveRoutes(bucket);
         const outcome = await updateSessionWithRetry(auth, session => {
           const pool = workers(session);
           if (action === 'bg_list') {
@@ -2783,16 +2809,17 @@ export function createAssistantService({
               recent: (session.recentBackgrounds || []).map(b => backgroundView(b)) } };
           }
           if (action === 'bg_spawn') {
+            checkSelectionFields(body, ['instruction', 'subdir', 'runId', 'runGrant']);
             if (pool.length >= maxBackgrounds) throw new HttpError(409, 'pool-full', '后台任务已满。');
             const instruction = typeof body.instruction === 'string' && body.instruction.trim();
-            const route = body.route ?? session.selectedRoute;
-            if (!instruction || instruction.length > MAX_ASSISTANT_MESSAGE_CHARS || !(fromRunner ? isKnownAssistantRoute(route, routes) : canSelect(bucket, route))
+            const route = body.route ?? newTurnRoute(bucket, session.selectedRoute);
+            if (!instruction || instruction.length > MAX_ASSISTANT_MESSAGE_CHARS || !canSelect(bucket, route)
               || (body.subdir !== undefined && (typeof body.subdir !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.subdir)))) {
               throw new HttpError(400, 'bad-task', '请检查指令、模型路线和工作子目录。');
             }
             const bgId = newId('bg');
             session.activeBackgrounds.push({ kind: 'worker', bgId, runId: newId('run'), messageId: newId('msg'),
-              instruction, summary: instruction.slice(0, 240), route, subdir: body.subdir, createdAt: stamp,
+              instruction, summary: instruction.slice(0, 240), route: route.trim(), subdir: body.subdir, createdAt: stamp,
               status: 'pending', followups: [] });
             return { response: { bgId, status: 'pending' } };
           }
@@ -2971,6 +2998,7 @@ export function createAssistantService({
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
     }
+    checkSelectionFields(body);
     const route = typeof body.route === 'string' ? body.route.trim() : '';
 
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
@@ -3145,6 +3173,7 @@ export function createAssistantService({
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
     }
+    checkSelectionFields(body, scheduleFields);
 
     const rawTitle = typeof body.title === 'string'
       ? body.title.replace(/[\r\n\0]+/g, ' ').trim()
@@ -3235,6 +3264,7 @@ export function createAssistantService({
     if (!isPlainObject(body)) {
       throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
     }
+    checkSelectionFields(body, scheduleFields);
 
     const result = await withVaultAuth(sessionToken, async (baseAuth) => {
       const auth = scopedAuth(baseAuth, req, body);
@@ -3402,11 +3432,7 @@ export function createAssistantService({
           throw new HttpError(409, 'run-in-progress', '当前有正在生成的回复，请等待完成或先点击停止生成。');
         }
 
-        const route = target.route && isKnownAssistantRoute(target.route, effectiveRoutes)
-          ? target.route
-          : (isKnownAssistantRoute(session.selectedRoute, effectiveRoutes)
-              ? session.selectedRoute
-              : DEFAULT_ASSISTANT_ROUTE);
+        const route = scheduleRoute(bucket, target.route, session.selectedRoute);
         const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
 
         const userMessage = {

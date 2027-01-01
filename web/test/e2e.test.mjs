@@ -1,4 +1,4 @@
-import { DEFAULT_ASSISTANT_ROUTES } from '../../assistant/src/protocol/index.ts';
+import { DEFAULT_ASSISTANT_ROUTE, LEGACY_ASSISTANT_ROUTES } from '../../assistant/src/protocol/index.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -916,7 +916,7 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     await page.locator('.runner-badge.is-offline', { hasText: 'Runner 离线' }).waitFor({ state: 'visible' });
     const routeSelect = page.locator('.controls');
     assert.ok(await page.locator('#model').isDisabled());
-    assert.equal(await routeSelect.getAttribute('data-route'), 'opencode:deepseek/deepseek-flash');
+    assert.equal(await routeSelect.getAttribute('data-route'), DEFAULT_ASSISTANT_ROUTE);
 
     // 390px 视口无水平溢出
     const overflow = await page.evaluate(
@@ -928,18 +928,19 @@ test('E2E-11: Assistant 常驻对话视图、模型切换、SSE 实时流式输�
     const poll1Promise = runnerPost('runner/poll', {
       timeoutMs: 15_000,
       runnerInfo: {
-        routes: DEFAULT_ASSISTANT_ROUTES,
+        routes: LEGACY_ASSISTANT_ROUTES,
         quotas: { gemini: { weeklyPct: 32, fiveHourPct: 72 } },
         activeRunId: null,
       },
     });
     await page.locator('.runner-badge.is-online', { hasText: 'Runner 在线' }).waitFor({ state: 'visible' });
-    await page.locator('.quota-pill', { hasText: 'Gemini 周 32% · 5h 72%' }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.quota-pill').count(), 0);
 
     // 切换模型至 Antigravity agy CLI (Gemini Neon)
     await page.locator('#cli').click();
     await page.getByRole('button', { name: 'agy', exact: true }).click();
     await page.getByText(/已切换至 Gemini Neon/).waitFor({ state: 'visible' });
+    await page.locator('.quota-pill', { hasText: 'Gemini 周 32% · 5h 72%' }).waitFor({ state: 'visible' });
 
     // 校验 IME 组合输入期间按 Enter 不误触发送
     const msgInput = page.locator('#assistant-message-input');
@@ -3677,7 +3678,7 @@ test('助手：模型、强度联动和消息菜单单条/整轮作用域，空�
   const { page, context, pageErrors } = await createMobileContext(world);
   t.after(() => context.close());
   page.setDefaultTimeout(4000);
-  await report(DEFAULT_ASSISTANT_ROUTES);
+  await report(LEGACY_ASSISTANT_ROUTES);
   await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
   await page.locator('.assistant-model-tag', { hasText: '来源未记录' }).waitFor();
   assert.ok(await page.locator('#effort').isDisabled());
@@ -3749,5 +3750,77 @@ test('单轮私密：延迟 201 在立即隐藏后到达，不恢复明文或启
   assert.deepEqual(calls, [true]);
   await page.locator('.assistant-private-card').waitFor();
   assert.doesNotMatch(await page.locator('body').textContent(), /hidden-before-201/);
+  assert.deepEqual(pageErrors, []);
+});
+
+test('助手：仅按当前 CLI 显隐 Gemini 额度；禁用项、Fast 和强度切换不改历史', async t => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  t.after(() => world.close());
+  const model = (cli, base, label, efforts, disabled = []) => efforts.map(effort => {
+    const model = cli === 'agy' ? `${base}-${effort}` : base;
+    const id = `${cli}:${model}${cli === 'agy' ? '' : '#' + effort}`;
+    return { id, cli, model, effort, default: id === DEFAULT_ASSISTANT_ROUTE,
+      label: `${label} · ${effort} (${cli === 'agy' ? 'agy CLI' : cli})`,
+      available: !disabled.includes(effort), unavailableReason: '未授权' };
+  });
+  const base = [
+    ...model('opencode', 'deepseek/deepseek-flash', 'DeepSeek V4 Flash', ['none', 'low', 'high', 'max']),
+    ...model('opencode', 'openai/gpt-6.3-astra', 'GPT-6.3 Astra', ['high'], ['high']),
+    ...model('opencode', 'openai/gpt-6.3-astra-fast', 'GPT-6.3 Astra Fast', ['low', 'medium', 'high', 'xhigh', 'max']),
+    ...model('agy', 'gemini-4-neon', 'Gemini 4 Neon', ['low', 'medium', 'high', 'xhigh']),
+    ...model('agy', 'claude-opus-5-5', 'Claude Opus 5.5', ['low', 'medium', 'high']),
+    ...model('claude', 'opus', 'Opus', ['high'], ['high']),
+    ...model('codex', 'gpt-6.3-astra', 'GPT-6.3 Astra', ['high', 'ultra', 'persistent'], ['ultra']),
+  ];
+  world.vault.seed('assistant_session_cloud-main.json', { selectedRoute: 'opencode:deepseek/deepseek-flash', messages: [
+    { id: 'past', role: 'assistant', runId: 'past', content: 'old', status: 'done', route: 'agy:gemini-4-neon-medium' },
+    { id: 'bare', role: 'assistant', runId: 'bare', content: 'old', status: 'done', route: 'opencode:deepseek/deepseek-flash' },
+  ] });
+  await fetch(`${world.bffOrigin}/api/ai-desk/assistant/runner/poll`, {
+    method: 'POST', headers: { authorization: `Bearer ${world.mcpKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ timeoutMs: 0, runnerInfo: { routes: base, quotas: { gemini: { weeklyPct: 4, fiveHourPct: 97 } } } }),
+  });
+  const { page, context, pageErrors } = await createMobileContext(world);
+  t.after(() => context.close());
+  page.setDefaultTimeout(4000);
+  await page.goto(`${world.bffOrigin}/ai-desk/assistant`);
+  const menu = page.locator('.desk-menu');
+  const pick = async (id, name, route) => {
+    await page.locator(`#${id}`).click();
+    await menu.getByText(name, { exact: true }).click();
+    await page.locator(`.controls[data-route="${route}"]`).waitFor();
+  };
+  const quota = async visible => {
+    assert.equal(await page.locator('.quota-pill').count(), Number(visible));
+    await page.locator('#settings').click();
+    assert.equal((await menu.innerText()).includes('Gemini 周 4% · 5h 97%'), visible);
+    await page.keyboard.press('Escape');
+  };
+  await page.locator(`.controls[data-route="${DEFAULT_ASSISTANT_ROUTE}"] #cli:enabled`).waitFor();
+  assert.match(await page.locator('#effort').innerText(), /高/);
+  await quota(false);
+  await page.locator('#cli').click();
+  assert.match(await menu.locator('button:disabled').innerText(), /Claude Code\s*未授权/);
+  await page.keyboard.press('Escape');
+  await page.locator('#model').click();
+  assert.match(await menu.locator('button:disabled').innerText(), /GPT-6.3 Astra\s*未授权/);
+  await page.keyboard.press('Escape');
+  await pick('effort', '关闭', 'opencode:deepseek/deepseek-flash#none');
+  await pick('model', 'GPT-6.3 Astra Fast', 'opencode:openai/gpt-6.3-astra-fast#high');
+  await pick('effort', '超高', 'opencode:openai/gpt-6.3-astra-fast#xhigh');
+  await pick('cli', 'agy', 'agy:gemini-4-neon-xhigh');
+  await quota(true);
+  await pick('model', 'Claude Opus 5.5', 'agy:claude-opus-5-5-high');
+  await quota(true);
+  await pick('cli', 'Codex', 'codex:gpt-6.3-astra#high');
+  await quota(false);
+  await page.locator('#effort').click();
+  assert.match(await menu.locator('button:disabled').innerText(), /Ultra\s*未授权/);
+  await page.keyboard.press('Escape');
+  await pick('effort', 'Persistent', 'codex:gpt-6.3-astra#persistent');
+  await pick('cli', 'agy', 'agy:gemini-4-neon-high');
+  await quota(true);
+  assert.equal(await page.locator('[data-msg-id="bare"] .strength').innerText(), '未记录');
+  assert.equal(await page.locator('[data-msg-id="past"] .strength').innerText(), '中');
   assert.deepEqual(pageErrors, []);
 });

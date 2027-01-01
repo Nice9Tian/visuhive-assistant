@@ -48,7 +48,7 @@ class ConfigurationTests(unittest.TestCase):
         from assistant_runner.adapters import build_cli_invocation
         with tempfile.TemporaryDirectory() as tmp:
             for model in ("", "demo"):
-                route = replace(resolve_route(None), model=model)
+                route = replace(resolve_route(None), model=model, effort="")
                 argv, *_ = build_cli_invocation(route, "hello", None, CliBinaries(), {"XDG_RUNTIME_DIR": tmp})
                 self.assertNotIn("", argv)
                 self.assertEqual("-m" in argv, bool(model))
@@ -116,7 +116,8 @@ class ConfigurationTests(unittest.TestCase):
 class ContextAndCacheTests(unittest.TestCase):
     def test_default_route_is_opencode_deepseek_flash(self):
         r = resolve_route(None)
-        self.assertEqual(r.id, "opencode:deepseek/deepseek-flash")
+        self.assertEqual(r.id, "opencode:deepseek/deepseek-flash#high")
+        self.assertEqual(r.effort, "high")
         self.assertEqual(r.cli, "opencode")
         self.assertEqual(r.model, "deepseek/deepseek-flash")
         self.assertEqual(r.cache_ttl_sec, 12 * 3600)
@@ -915,9 +916,10 @@ class AttachmentTieringAndCliAdapterTests(unittest.TestCase):
             self.assertIn("--add-dir", agy_argv)
             self.assertIn(os.path.abspath(tmp), agy_argv)
 
+            from dataclasses import replace
             # 3. Codex passes -i for images before trailing '-' (both fresh and resume)
             cx_argv, _, _, _ = build_cli_invocation(
-                route=resolve_route("codex:default"),
+                route=replace(resolve_route("codex:default"), unavailable_reason=""),
                 prompt="inspect",
                 resume_session_id="thr_1",
                 bins=CliBinaries(),

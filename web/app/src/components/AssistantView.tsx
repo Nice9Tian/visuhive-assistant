@@ -21,6 +21,7 @@ import {
   MAX_ASSISTANT_SHAREBOARD_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
   getAssistantRouteLabel,
+  matchSavedAssistantRoute,
   projectAssistantMessages,
 } from '@visuhive/assistant';
 import {
@@ -791,9 +792,9 @@ export function AssistantView({
   const isClearBlocked = isGenerating || activeWorkerCount > 0 || (messages.length === 0 && !compactSummary);
 
   const choices = useMemo(() => selectable(routes), [routes]);
-  const selected = choices.find(r => r.id === selectedRoute) ?? choices.find(r => r.default) ?? choices[0];
+  const selected = matchSavedAssistantRoute(choices, selectedRoute) ?? choices.find(r => r.default) ?? choices[0];
   const noChoices = !runner.routesReported || !runner.online;
-  const quotaText = useMemo(() => formatRunnerQuota(runner.quotas), [runner.quotas]);
+  const quotaText = selected?.cli === 'agy' ? formatRunnerQuota(runner.quotas) : null;
   const activeScheduleCount = useMemo(
     () => schedules.filter((s) => s.status === 'active').length,
     [schedules],
@@ -1822,7 +1823,7 @@ export function AssistantView({
       <Action icon="lockIcon" onClick={redirectToLogin}>登录 / 切换账号</Action>
     </Menu>
   }>
-    <RoutePickers choices={choices} selected={selected} onChange={handleRouteChange} disabled={routeSaving || noChoices}/>
+    <RoutePickers choices={routes} selected={selected} onChange={handleRouteChange} disabled={routeSaving || noChoices}/>
   </DeskHeader>;
 
   const privateActions = (msg: AssistantMessage) => {
