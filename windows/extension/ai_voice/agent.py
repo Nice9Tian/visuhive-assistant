@@ -33,7 +33,9 @@ import uuid
 from datetime import datetime
 
 import ai_client
+import assistant_sync
 import attachments
+import cli_cache
 import cli_runner
 import events
 import extensions
@@ -191,13 +193,17 @@ def _chat(cid=None):
 def _summary(chat):
     return {"id": chat["id"], "title": chat["title"], "updated": chat.get("updated", ""),
             "count": sum(1 for m in chat["log"] if m["role"] in ("user", "system")),
-            "fixed": bool(chat.get("fixed"))}
+            "fixed": bool(chat.get("fixed")), "pinned": bool(chat.get("pinned"))}
+
+
+def _chat_sort_key(chat):
+    return (bool(chat.get("pinned")), chat.get("updated", ""))
 
 
 def _emit_list():
     _load_all()
     with _lock:
-        chats = sorted(_chats.values(), key=lambda c: c.get("updated", ""), reverse=True)
+        chats = sorted(_chats.values(), key=_chat_sort_key, reverse=True)
         events.emit("ai_chats", {"chats": [_summary(c) for c in chats], "current": _current})
 
 
@@ -213,8 +219,9 @@ def busy_chat():
         return _busy_chat if _busy else ""
 
 
-def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_on_wake=False, silent_on_wake=False) -> dict:
-    """创建或加载一个固定助手对话，并登记运行期配置（system_provider / fresh_on_wake / silent_on_wake）。
+def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_on_wake=False, silent_on_wake=False,
+                      pinned=False, sync_manager=None) -> dict:
+    """创建或加载一个固定助手对话，并登记运行期配置（system_provider / fresh_on_wake / silent_on_wake / pinned / sync_manager）。
     不会切换当前对话，且受删除保护。"""
     cid = str(chat_id or "").strip()
     label = str(title or "").strip()[:40]
@@ -227,6 +234,8 @@ def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_o
             "system_provider": system_provider,
             "fresh_on_wake": bool(fresh_on_wake),
             "silent_on_wake": bool(silent_on_wake),
+            "pinned": bool(pinned),
+            "sync_manager": sync_manager,
         }
         chat = _chats.get(cid)
         if chat is None:
@@ -235,6 +244,7 @@ def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_o
                 "title": label,
                 "titled": True,
                 "fixed": True,
+                "pinned": bool(pinned),
                 "created": _now(),
                 "updated": _now(),
                 "messages": [],
@@ -247,6 +257,9 @@ def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_o
         else:
             if not chat.get("fixed"):
                 chat["fixed"] = True
+                changed = True
+            if bool(pinned) and not chat.get("pinned"):
+                chat["pinned"] = True
                 changed = True
             if not chat.get("titled"):
                 chat["titled"] = True
@@ -261,6 +274,66 @@ def ensure_fixed_chat(chat_id: str, title: str, *, system_provider=None, fresh_o
     return summary
 
 
+def _on_sync_security_reset(agent_id: str, session_doc: dict):
+    """远端或本机触发 #24 secret: true / #28 compactSnapshotMsgId 晋升 / 清空时，同步清理桌面内存会话缓存。"""
+    with _lock:
+        chat = _chats.get(agent_id)
+        if chat is None:
+            return
+        chat["sessions"].clear()
+        chat["messages"].clear()
+        # 将界面显示日志中的保密轮原文同步替换为脱敏占位，防止屏幕或前端残留明文
+        projected = assistant_sync.project_assistant_messages(session_doc.get("messages") or [], reveal=False)
+        if not projected:
+            chat["log"].clear()
+        else:
+            rebuilt_log = []
+            for m in projected:
+                role = "user" if m.get("role") == "user" else "assistant"
+                tools = [tc["name"] for tc in (m.get("toolCalls") or []) if isinstance(tc, dict) and tc.get("name")]
+                atts = [a["fileName"] for a in (m.get("attachments") or []) if isinstance(a, dict) and a.get("fileName")]
+                rebuilt_log.append({"role": role, "text": m.get("content", ""), "tools": tools, "attachments": atts})
+            chat["log"] = rebuilt_log
+    _save(chat)
+    events.emit("ai_chat", {"type": "switched", "chat": agent_id})
+    _emit_list()
+
+
+def ensure_primary_sync_chat(sync_manager=None) -> dict:
+    """初始化并置顶固定常驻同步主会话（默认 win-desktop，支持 win-desktop-<device_slug>）。"""
+    global _current
+    mgr = sync_manager if sync_manager is not None else assistant_sync.default_manager()
+    mgr.add_security_reset_listener(_on_sync_security_reset)
+    summary = ensure_fixed_chat(mgr.agent_id, mgr.chat_title, pinned=True, sync_manager=mgr)
+    switched = False
+    with _lock:
+        chat = _chats.get(mgr.agent_id)
+        # 若此前仅有自动生成的空白默认临时对话，则首次默认聚焦到置顶常驻主会话
+        if _current != mgr.agent_id and len(_chats) == 2:
+            other = _chats.get(_current)
+            if (
+                other is not None
+                and not other.get("fixed")
+                and not other.get("titled")
+                and not other.get("log")
+                and not other.get("messages")
+            ):
+                _current = mgr.agent_id
+                switched = True
+    if chat is not None:
+        mgr.migrate_legacy_chat_log_if_empty(chat)
+    if switched:
+        _save_index()
+        _emit_list()
+    return summary
+
+
+def _sync_manager_for(chat_id: str):
+    with _lock:
+        cfg = _fixed_configs.get(str(chat_id or ""))
+        return cfg.get("sync_manager") if isinstance(cfg, dict) else None
+
+
 def chat_title(cid):
     _load_all()
     with _lock:
@@ -271,7 +344,7 @@ def chat_title(cid):
 def list_chats():
     _load_all()
     with _lock:
-        chats = sorted(_chats.values(), key=lambda c: c.get("updated", ""), reverse=True)
+        chats = sorted(_chats.values(), key=_chat_sort_key, reverse=True)
         return {"chats": [_summary(c) for c in chats], "current": _current}
 
 
@@ -326,7 +399,7 @@ def delete_chat(cid):
         except OSError:
             pass
         if _current == cid:
-            latest = max(_chats.values(), key=lambda c: c.get("updated", ""), default=None)
+            latest = max(_chats.values(), key=_chat_sort_key, default=None)
             if latest is None:
                 latest = _new()
                 _chats[latest["id"]] = latest
@@ -352,8 +425,9 @@ def rename_chat(cid, title):
 
 
 def clear():
-    """清空当前对话的内容（对话保留）。"""
+    """清空当前对话的内容（对话保留）；同时淘汰并物理擦除该对话派发过的本地 CLI 会话缓存。"""
     chat = _chat()
+    sync_mgr = _sync_manager_for(chat["id"])
     with _lock:
         if _busy and _busy_chat == chat["id"]:
             raise UserError("正在回复，先停止再清空")
@@ -364,8 +438,28 @@ def clear():
         if not chat["titled"]:
             chat["title"] = "新对话"
     _save(chat)
+    if sync_mgr is not None:
+        sync_mgr.clear_session()
     events.emit("ai_chat", {"type": "cleared", "chat": chat["id"]})
     _emit_list()
+
+
+def set_turn_secret(run_id="", message_id="", secret=True, topic="", chat=None):
+    """在桌面主同步会话中将某轮消息设为 #24 secret: true/false，立即重置并物理擦除旧 CLI 缓存。"""
+    target = _chat(chat) if chat else None
+    sync_mgr = _sync_manager_for(target["id"]) if target else None
+    if sync_mgr is None:
+        sync_mgr = assistant_sync.default_manager()
+    return sync_mgr.set_turn_secret(run_id=run_id, message_id=message_id, secret=bool(secret), topic=topic)
+
+
+def compact_sync_chat(summary="", snapshot_msg_id=None, chat=None):
+    """在桌面主同步会话中显式晋升 compactSnapshotMsgId 压缩锚点，重置并物理擦除旧 CLI 缓存。"""
+    target = _chat(chat) if chat else None
+    sync_mgr = _sync_manager_for(target["id"]) if target else None
+    if sync_mgr is None:
+        sync_mgr = assistant_sync.default_manager()
+    return sync_mgr.compact_session(summary=summary, snapshot_msg_id=snapshot_msg_id)
 
 
 # ---------------------------------------------------------------- 发送
@@ -540,15 +634,52 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
     system = _system_prompt(view, target)
     messages = target["messages"]
     sessions = target["sessions"]
+    sync_mgr = _sync_manager_for(target["id"])
+    ledger = sync_mgr.cache_ledger if sync_mgr is not None else None
+
+    models = ai_client.models_of(config)
+    chosen_model = model if model in models else (models[0] if models else "")
+    started_at_iso = assistant_sync.utc_now_iso()
+    turn_plan = (
+        sync_mgr.prepare_turn(
+            route_kind=route,
+            config=config,
+            chosen_model=chosen_model,
+            base_system_prompt=system,
+            user_text=text,
+            attachment_ids=files,
+            attachments_mod=attachments,
+            force_new_session=bool(_fresh_context),
+        )
+        if sync_mgr is not None
+        else None
+    )
+    tool_tracker = assistant_sync.TurnToolTracker() if sync_mgr is not None else None
+    reply_chunks: list[str] = []
+    turn_cli_state = {"session_id": None}
+    owner_token = f"turn_{uuid.uuid4().hex[:12]}"
+
+    def on_turn_event(ev):
+        if sync_mgr is not None:
+            if ev.get("type") == "text":
+                reply_chunks.append(ev.get("text", ""))
+            if tool_tracker is not None:
+                tool_tracker.on_event(ev)
+        _emit(target, ev)
 
     def run_api():
+        if turn_plan is not None:
+            messages[:] = list(turn_plan.api_history_messages)
         start = len(messages)
         scene_contexts, scene_blocks, _ = _scene_route_payload(target, "api")
-        messages.append({"role": "user", "content": scene_blocks + ([{"type": "text", "text": text}] if text else []) + extra})
+        user_body = turn_plan.user_prompt if turn_plan is not None else text
+        eff_system = turn_plan.system_prompt if turn_plan is not None else system
+        ctx_agent_id = sync_mgr.agent_id if sync_mgr is not None else f"ai-chat:{target['id']}"
+        messages.append({"role": "user", "content": scene_blocks + ([{"type": "text", "text": user_body}] if user_body else []) + extra})
         try:
-            tool_context = {"agentId": f"ai-chat:{target['id']}", "conversationId": target["id"], "source": "api"}
+            tool_context = {"agentId": ctx_agent_id, "conversationId": target["id"], "source": "api"}
             execute_tool = lambda name, arguments: mcp.execute(name, arguments, tool_context)
-            ai_client.run_agent(messages, system, mcp.list_tools(), execute_tool, lambda ev: _emit(target, ev), stop, model or None)
+            ai_client.run_agent(messages, eff_system, mcp.list_tools(), execute_tool, on_turn_event, stop, model or None)
         except Exception:
             # 出错的这一轮整个不要，免得下一句带着半截对话（工具已经改掉的内容照样保留）
             del messages[start:]
@@ -558,26 +689,48 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
 
     def run_cli():
         scene = _scene_prompt(target).strip()
-        prompt = "\n\n".join(([scene] if scene else []) + ([text] if text else []) + [b["text"] for b in extra])
+        user_body = turn_plan.user_prompt if turn_plan is not None else text
+        eff_system = turn_plan.system_prompt if turn_plan is not None else system
+        prompt = "\n\n".join(([scene] if (scene and turn_plan is None) else []) + ([user_body] if user_body else []) + [b["text"] for b in extra])
         scene_contexts, _, scene_images = _scene_route_payload(target, route)
-        models = ai_client.models_of(config)
-        chosen = model if model in models else (models[0] if models else "")
-        session = cli_runner.RUNNERS[route](
-            prompt, system, model=chosen, session=sessions.get(route, ""), tools=mcp.list_tools(),
-            mcp_server=mcp.stdio_server({"agentId": f"ai-chat:{target['id']}", "conversationId": target["id"]}),
-            images=scene_images + images, stop=stop, on_event=lambda ev: _emit(target, ev))
-        if session:
-            sessions[route] = session
+        resume_sid = turn_plan.resume_session_id if turn_plan is not None else sessions.get(route, "")
+        ctx_agent_id = sync_mgr.agent_id if sync_mgr is not None else f"ai-chat:{target['id']}"
+        if ledger is not None and resume_sid:
+            try:
+                ledger.hold(owner_token, route, resume_sid)
+            except Exception:
+                pass
+        try:
+            session = cli_runner.RUNNERS[route](
+                prompt, eff_system, model=chosen_model, session=resume_sid or "", tools=mcp.list_tools(),
+                mcp_server=mcp.stdio_server({"agentId": ctx_agent_id, "conversationId": target["id"]}),
+                images=scene_images + images, stop=stop, on_event=on_turn_event)
+            if session:
+                sessions[route] = session
+                turn_cli_state["session_id"] = session
+                if ledger is not None and sync_mgr is not None:
+                    route_tag = turn_plan.route_id if turn_plan is not None else f"{route}:{chosen_model or 'default'}"
+                    try:
+                        ledger.record(sync_mgr.agent_id, route, route_tag, session, owner=owner_token)
+                    except Exception:
+                        pass
+        finally:
+            if ledger is not None:
+                try:
+                    ledger.release(owner_token)
+                except Exception:
+                    pass
         _mark_scene_applied(scene_contexts, route)
 
     def run():
         global _busy, _busy_chat
         failed = None
+        ctx_agent_id = sync_mgr.agent_id if sync_mgr is not None else f"ai-chat:{target['id']}"
         activity = mcp.begin_activity(
             "ai_chat_stream",
             "write",
             ["panel:ai_voice"],
-            {"agentId": f"ai-chat:{target['id']}", "conversationId": target["id"], "source": route},
+            {"agentId": ctx_agent_id, "conversationId": target["id"], "source": route},
         )
         try:
             (run_api if route == "api" else run_cli)()
@@ -587,6 +740,25 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
             failed = f"{type(e).__name__}: {e}"
         finally:
             mcp.end_activity(activity, failed is None)
+        if sync_mgr is not None and turn_plan is not None:
+            try:
+                outcome = sync_mgr.complete_turn(
+                    plan=turn_plan,
+                    user_text=text,
+                    raw_assistant_text="".join(reply_chunks),
+                    role=role,
+                    cli_kind=route,
+                    cli_session_id=turn_cli_state["session_id"],
+                    tool_calls=tool_tracker.finalize() if tool_tracker is not None else [],
+                    error_text=failed,
+                    started_at_iso=started_at_iso,
+                    completed_at_iso=assistant_sync.utc_now_iso(),
+                )
+                with _lock:
+                    if target["log"] and target["log"][-1].get("role") == "assistant":
+                        target["log"][-1]["text"] = outcome["cleanedText"]
+            except Exception as sync_err:
+                print(f"[AI 对话同步] complete_turn failed: {sync_err}")
         with _lock:
             _busy = False
             _busy_chat = ""

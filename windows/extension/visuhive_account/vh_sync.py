@@ -313,9 +313,15 @@ class SyncEngine:
 
     def _remember(self, key, version, item_digest):
         with self._reg_lock:
+            adapter = self._adapters.get(key)
             if key in self._adapters:
                 self.state["items"][key] = {"version": int(version), "digest": item_digest}
             self._write_state()
+        if adapter is not None and hasattr(adapter, "on_version"):
+            try:
+                adapter.on_version(int(version))
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
 
     def _forget(self, key):
         with self._reg_lock:

@@ -40,6 +40,7 @@ import events
 import access_control
 from paths import user_file
 from registry import UserError, on_startup
+import assistant_peers
 import component_expression as expression   # 组件方法表达式：计划任务（ai_voice）和托盘快捷启动共用
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -727,6 +728,9 @@ def desktop_decision_status(request_id):
 )
 def desktop_decision_cancel(request_id):
     return core.decision_cancel(request_id)
+
+
+assistant_peers.register_peer_tools(tool)
 
 
 def mcp_active_operations():
