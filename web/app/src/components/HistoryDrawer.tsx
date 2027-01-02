@@ -24,6 +24,7 @@ import { TableViewer } from './TableViewer.tsx';
 type DetailTab = 'diff-current' | 'diff-prev' | 'preview';
 
 export interface HistoryDrawerAdapter {
+  adapterKey: string;
   title: string;
   currentVersion: number;
   fetchHistory: () => Promise<ItemHistoryResponse>;
@@ -60,6 +61,7 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
     const token = csrfToken!;
     const handleRestored = onRestored!;
     return {
+      adapterKey: `item:${loaded.id}`,
       title: loaded.title || loaded.id,
       currentVersion: loaded.version,
       fetchHistory: () => fetchItemHistory(loaded.id),
@@ -76,6 +78,12 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
     };
   }, [props.adapter, item, csrfToken, onRestored]);
 
+  // Keep latest callbacks in a ref so parent re-renders (e.g. inline onRestored or
+  // statusMessage timeouts) never re-fetch history or reset the user's selection.
+  const adapterRef = useRef<HistoryDrawerAdapter>(resolvedAdapter);
+  adapterRef.current = resolvedAdapter;
+  const adapterKey = resolvedAdapter.adapterKey;
+
   const [versions, setVersions] = useState<ItemHistoryEntry[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -91,13 +99,16 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
 
+  const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setListLoading(true);
     setListError(null);
     try {
-      const res = await resolvedAdapter.fetchHistory();
+      const res = await adapterRef.current.fetchHistory();
+      if (seq !== listSeqRef.current) return;
       setVersions(res.versions);
       const initial = res.versions.length > 1 ? res.versions[1] : res.versions[0];
       if (initial) {
@@ -107,12 +118,14 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
         setSelectedVersion(null);
       }
     } catch (err) {
-      if (err instanceof NotLoggedInError) return;
+      if (err instanceof NotLoggedInError || seq !== listSeqRef.current) return;
       setListError(err instanceof ApiError ? err.message : '加载历史版本失败，请重试。');
     } finally {
-      setListLoading(false);
+      if (seq === listSeqRef.current) {
+        setListLoading(false);
+      }
     }
-  }, [resolvedAdapter]);
+  }, [adapterKey]);
 
   useEffect(() => {
     void loadList();
@@ -124,6 +137,7 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
   const prevEntry = selectedIndex >= 0 && selectedIndex + 1 < versions.length
     ? versions.slice(selectedIndex + 1).find((v) => !v.deleted) ?? null
     : null;
+  const prevVersion = prevEntry?.version ?? null;
 
   useEffect(() => {
     if (selectedVersion === null) return;
@@ -134,33 +148,34 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
     setRestoreError(null);
 
     const run = async () => {
+      const adapter = adapterRef.current;
       try {
         if (detailTab === 'preview') {
-          const res = await resolvedAdapter.fetchVersion(selectedVersion);
+          const res = await adapter.fetchVersion(selectedVersion);
           if (seq !== detailSeqRef.current) return;
           setPreviewData(res);
           setDiffData(null);
         } else if (detailTab === 'diff-current') {
           if (selectedVersion === latestVersion) {
-            const res = await resolvedAdapter.fetchVersion(selectedVersion);
+            const res = await adapter.fetchVersion(selectedVersion);
             if (seq !== detailSeqRef.current) return;
             setPreviewData(res);
             setDiffData(null);
           } else {
-            const res = await resolvedAdapter.fetchDiff({ from: selectedVersion });
+            const res = await adapter.fetchDiff({ from: selectedVersion });
             if (seq !== detailSeqRef.current) return;
             setDiffData(res.diff);
             setPreviewData(null);
           }
         } else {
-          if (!prevEntry) {
-            const res = await resolvedAdapter.fetchVersion(selectedVersion);
+          if (prevVersion === null) {
+            const res = await adapter.fetchVersion(selectedVersion);
             if (seq !== detailSeqRef.current) return;
             setPreviewData(res);
             setDiffData(null);
           } else {
-            const res = await resolvedAdapter.fetchDiff({
-              from: prevEntry.version,
+            const res = await adapter.fetchDiff({
+              from: prevVersion,
               to: selectedVersion,
             });
             if (seq !== detailSeqRef.current) return;
@@ -181,7 +196,7 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
     };
 
     void run();
-  }, [detailTab, latestVersion, prevEntry, resolvedAdapter, selectedVersion]);
+  }, [adapterKey, detailTab, latestVersion, prevVersion, selectedVersion]);
 
   const handleSelectVersion = (entry: ItemHistoryEntry) => {
     setSelectedVersion(entry.version);
@@ -199,7 +214,7 @@ export function HistoryDrawer(props: HistoryDrawerProps) {
     setRestoring(true);
     setRestoreError(null);
     try {
-      await resolvedAdapter.restoreVersion(selectedVersion);
+      await adapterRef.current.restoreVersion(selectedVersion);
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
       setRestoreError(err instanceof ApiError ? err.message : '恢复失败，请重试。');

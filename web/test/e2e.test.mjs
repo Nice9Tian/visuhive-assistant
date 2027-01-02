@@ -3999,6 +3999,11 @@ test('E2E P7: 多长期助手创建与切换、SSE 隔离、桌面镜像与详�
     await page.getByRole('button', { name: '保存态势板' }).click();
     await page.locator('.assistant-board-modal').waitFor({ state: 'hidden' });
 
+    let boardHistoryRequests = 0;
+    const onReq = (req) => {
+      if (req.url().includes('/assistant/board/history')) boardHistoryRequests += 1;
+    };
+    page.on('request', onReq);
     await settings(page);
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.getByTestId('board-history-btn').click();
@@ -4006,6 +4011,25 @@ test('E2E P7: 多长期助手创建与切换、SSE 隔离、桌面镜像与详�
     await drawer.waitFor();
     await drawer.getByTestId('doc-diff-view').waitFor();
     assert.match(await drawer.getByTestId('doc-diff-view').innerText(), /补充消融实验/);
+    assert.equal(boardHistoryRequests, 1);
+
+    // 切到「原文预览」后触发父组件重渲染（runner_status SSE），HistoryDrawer 不应重载列表或重置当前 Tab
+    const previewTab = drawer.getByRole('tab', { name: '原文预览' });
+    await previewTab.click();
+    await drawer.getByText('基线实验').waitFor();
+    await runnerPost('runner/poll', {
+      agentId: 'cloud-research',
+      timeoutMs: 0,
+      runnerInfo: {
+        routes: [{ id: DEFAULT_ASSISTANT_ROUTE, cli: 'opencode', model: 'deepseek/deepseek-flash', effort: 'high', label: 'DeepSeek V4 Flash · high', provider: 'OpenCode', default: true, verified: true, available: true }],
+        quotas: { summary: 'rerender-check' },
+      },
+    });
+    await page.waitForTimeout(200);
+    assert.equal(await previewTab.getAttribute('aria-selected'), 'true');
+    assert.equal(boardHistoryRequests, 1);
+    page.off('request', onReq);
+
     // 点击「恢复到此版本」->「确认恢复」将 ShareBoard 恢复为 v1（写入新 v3）
     await drawer.getByRole('button', { name: '恢复到此版本' }).click();
     await drawer.getByRole('button', { name: '确认恢复' }).click();

@@ -2019,6 +2019,7 @@ export function AssistantView({
     const agentLabel = selectedAgent.title || selectedAgentId;
     if (historyTarget === 'sysctx') {
       return {
+        adapterKey: `assistant:${selectedAgentId}:sysctx`,
         title: `私有设定 · ${agentLabel}`,
         currentVersion: doc.version,
         fetchHistory: () => fetchAssistantSysctxHistory({ agentId: selectedAgentId }),
@@ -2045,6 +2046,7 @@ export function AssistantView({
     const scope: 'normal' | 'secret' = historyTarget === 'secret' ? 'secret' : 'normal';
     const isSecretScope = scope === 'secret';
     return {
+      adapterKey: `assistant:${selectedAgentId}:board:${scope}`,
       title: `${isSecretScope ? '私密态势板' : '普通态势板'} · ${agentLabel}`,
       currentVersion: doc.version,
       fetchHistory: () => fetchAssistantBoardHistory({
