@@ -1982,17 +1982,9 @@ class DesktopVaultSyncManager:
         self.mark_dirty(self.session_key)
         return updated
 
-    def set_turn_secret(
-        self,
-        *,
-        run_id: str = "",
-        message_id: str = "",
-        secret: bool = True,
-        topic: str = "",
-    ) -> dict:
+    def set_turn_secret(self, *, run_id: str = "", message_id: str = "", secret: bool = True, topic: str = "") -> dict:
         """将指定轮次（按 runId 或 messageId 定位整轮）切换为 `#24` `secret: true/false`，立即擦除旧 CLI 缓存并同步。"""
-        clean_run = str(run_id or "").strip()
-        clean_mid = str(message_id or "").strip()
+        clean_run, clean_mid = str(run_id or "").strip(), str(message_id or "").strip()
         if not clean_run and not clean_mid:
             raise UserError("必须提供 run_id 或 message_id")
         with self._lock:
@@ -2011,11 +2003,8 @@ class DesktopVaultSyncManager:
                     m["redactedContent"] = secret_placeholder(m["role"], topic or m.get("redactedContent"))
                     m["desensitizeStatus"] = "done" if "：" in m["redactedContent"] else "pending"
                 else:
-                    m.pop("secret", None)
-                    m.pop("oneShot", None)
-                    m.pop("redactedContent", None)
-                    m.pop("desensitizeStatus", None)
-                    m.pop("desensitizeClaim", None)
+                    for k in ("secret", "oneShot", "redactedContent", "desensitizeStatus", "desensitizeClaim"):
+                        m.pop(k, None)
             invalidate_session_snapshots(self._session)
             self._session["updatedAt"] = utc_now_iso()
             self._save_local()
@@ -2029,15 +2018,12 @@ class DesktopVaultSyncManager:
         with self._lock:
             self._ensure_loaded()
             self._explicitly_cleared = True
-            self._session["messages"] = []
-            self._session["compactSummary"] = ""
-            self._session["compactCursor"] = 0
-            self._session["compactSnapshotMsgId"] = None
-            self._session["pendingBase"] = None
+            self._session.update({
+                "messages": [], "compactSummary": "", "compactCursor": 0, "compactSnapshotMsgId": None,
+                "pendingBase": None, "cliSessions": {}, "updatedAt": utc_now_iso(),
+                "interactEpoch": _safe_counter(self._session.get("interactEpoch"), 1) + 1,
+            })
             self._session.pop("needsRecompact", None)
-            self._session["cliSessions"] = {}
-            self._session["interactEpoch"] = _safe_counter(self._session.get("interactEpoch"), 1) + 1
-            self._session["updatedAt"] = utc_now_iso()
             self._save_local()
         self._enforce_local_cli_cache_reset()
         self.mark_dirty(self.session_key)

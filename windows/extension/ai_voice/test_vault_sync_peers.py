@@ -654,13 +654,8 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
         os.symlink(outside_doc.parent, symlink_proj)
 
         claude_hist = self._seed_cli_file(
-            ".claude/history.jsonl",
-            '{"sessionId":"win-claude-owned-1","display":"secret"}\n{"sessionId":"user-personal-claude","display":"keep"}\n',
-        )
-        codex_idx = self._seed_cli_file(
-            ".codex/session_index.jsonl",
-            '{"id":"win-codex-owned-1"}\n{"id":"user-personal-codex"}\n',
-        )
+            ".claude/history.jsonl", '{"sessionId":"win-claude-owned-1","display":"secret"}\n{"sessionId":"user-personal-claude","display":"keep"}\n')
+        codex_idx = self._seed_cli_file(".codex/session_index.jsonl", '{"id":"win-codex-owned-1"}\n{"id":"user-personal-codex"}\n')
 
         # 构造 409 CAS 并发冲突场景：
         # 本机新增第 4 轮普通对话的同时，用户在手机 Web 端把第 1 轮（Claude 轮）切换为 secret: true！
@@ -688,10 +683,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
             agent.send("并发本地新消息提问_绝不能丢", chat="win-desktop")
             self._wait_turn()
 
-        self.vault_server.add_before_put_once(
-            "assistant_session_win-desktop.json",
-            web_marks_first_turn_secret_before_desktop_put,
-        )
+        self.vault_server.add_before_put_once("assistant_session_win-desktop.json", web_marks_first_turn_secret_before_desktop_put)
         self.assertTrue(self.sync_engine.sync_now())
 
         # 断言 1：409 归并零丢消息，既保留了远端切换的 secret: true，也完整保留了本机并发新增的第 4 轮对话
@@ -738,53 +730,25 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
     def test_peer_mcp_tools_authorize_forbid_sysctx_secretboard_and_prevent_boolean_blind_search(self):
         # 种子化云端兄弟助手 cloud-main 的完整命名空间（含公开 ShareBoard + 历史、私有 sysctx、私密 secretboard、含保密轮的会话）
         self.vault_server.seed_plain("assistant_agents.json", {
-            "version": 1,
-            "defaultAgentId": "cloud-main",
-            "updatedAt": "2027-01-02T12:00:00.000Z",
+            "version": 1, "defaultAgentId": "cloud-main", "updatedAt": "2027-01-02T12:00:00.000Z",
             "agents": [
-                {
-                    "agentId": "cloud-main",
-                    "title": "云端主控助手",
-                    "hostKind": "cloud",
-                    "createdAt": "2027-01-01T00:00:00.000Z",
-                    "updatedAt": "2027-01-02T12:00:00.000Z",
-                    "lastSeenAt": "2027-01-02T12:00:00.000Z",
-                },
-                {
-                    "agentId": "win-desktop",
-                    "title": "Windows 桌面助手",
-                    "hostKind": "windows",
-                    "createdAt": "2027-01-02T00:00:00.000Z",
-                    "updatedAt": "2027-01-02T12:00:00.000Z",
-                    "lastSeenAt": "2027-01-02T12:00:00.000Z",
-                },
+                {"agentId": "cloud-main", "title": "云端主控助手", "hostKind": "cloud",
+                 "createdAt": "2027-01-01T00:00:00.000Z", "updatedAt": "2027-01-02T12:00:00.000Z", "lastSeenAt": "2027-01-02T12:00:00.000Z"},
+                {"agentId": "win-desktop", "title": "Windows 桌面助手", "hostKind": "windows",
+                 "createdAt": "2027-01-02T00:00:00.000Z", "updatedAt": "2027-01-02T12:00:00.000Z", "lastSeenAt": "2027-01-02T12:00:00.000Z"},
             ],
         })
 
-        cb_v1 = {
-            "text": "# 云端进度 v1\n正在部署 BFF",
-            "updatedAt": "2027-01-02T10:00:00.000Z",
-            "updatedBy": {"kind": "assistant", "agentId": "cloud-main"},
-            "lastSummary": "初版云端进度",
-        }
-        cb_v2 = {
-            "text": "# 云端进度 v2\nBFF 与 Runner 已上线，等待桌面联调",
-            "updatedAt": "2027-01-02T11:30:00.000Z",
-            "updatedBy": {"kind": "assistant", "agentId": "cloud-main"},
-            "lastSummary": "更新上线状态",
-            "sourceRef": {"agentId": "cloud-main", "runId": "run_c2", "messageId": "msg_c2"},
-        }
+        cb_v1 = {"text": "# 云端进度 v1\n正在部署 BFF", "updatedAt": "2027-01-02T10:00:00.000Z",
+                 "updatedBy": {"kind": "assistant", "agentId": "cloud-main"}, "lastSummary": "初版云端进度"}
+        cb_v2 = {"text": "# 云端进度 v2\nBFF 与 Runner 已上线，等待桌面联调", "updatedAt": "2027-01-02T11:30:00.000Z",
+                 "updatedBy": {"kind": "assistant", "agentId": "cloud-main"}, "lastSummary": "更新上线状态",
+                 "sourceRef": {"agentId": "cloud-main", "runId": "run_c2", "messageId": "msg_c2"}}
         self.vault_server.seed_plain("assistant_shareboard_cloud-main.json", cb_v1)
         self.vault_server.seed_plain("assistant_shareboard_cloud-main.json", cb_v2)
         c_ledger = vh_history.create_empty_ledger("assistant_shareboard_cloud-main", "doc")
-        c_ledger = vh_history.append_commit_to_ledger(
-            c_ledger, version=1, payload=cb_v1, updated_at=1798884000000,
-            writer=cb_v1["updatedBy"], summary=cb_v1["lastSummary"],
-        )
-        c_ledger = vh_history.append_commit_to_ledger(
-            c_ledger, version=2, payload=cb_v2, updated_at=1798889400000,
-            writer=cb_v2["updatedBy"], source_ref=cb_v2["sourceRef"], summary=cb_v2["lastSummary"],
-        )
+        c_ledger = vh_history.append_commit_to_ledger(c_ledger, version=1, payload=cb_v1, updated_at=1798884000000, writer=cb_v1["updatedBy"], summary=cb_v1["lastSummary"])
+        c_ledger = vh_history.append_commit_to_ledger(c_ledger, version=2, payload=cb_v2, updated_at=1798889400000, writer=cb_v2["updatedBy"], source_ref=cb_v2["sourceRef"], summary=cb_v2["lastSummary"])
         self.vault_server.seed_plain("hist_assistant_shareboard_cloud-main", c_ledger)
 
         # 绝对禁止被桌面互看工具读取的两项私有/私密文档
@@ -793,42 +757,21 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
 
         # 云端会话：含 Compact 前早期公开消息（带 #26 fileSummaries）+ #24 保密轮（带原文、私密文件名、私密摘要、工具调用）+ 同 runId 派生附件
         self.vault_server.seed_plain("assistant_session_cloud-main.json", {
-            "version": 1,
-            "agentId": "cloud-main",
-            "compactCursor": 2,
-            "compactSnapshotMsgId": "c_a1",
+            "version": 1, "agentId": "cloud-main", "compactCursor": 2, "compactSnapshotMsgId": "c_a1",
             "selectedRoute": "opencode:deepseek/deepseek-flash#high",
             "messages": [
-                {
-                    "id": "c_u1", "runId": "r_pub1", "role": "user",
-                    "createdAt": "2027-01-01T08:00:00.000Z",
-                    "content": "请审阅云端网关拓扑图",
-                    "attachments": [{"fileId": "file_arch01", "fileName": "gateway-topology.pdf", "mimeType": "application/pdf", "size": 4096}],
-                },
-                {
-                    "id": "c_a1", "runId": "r_pub1", "role": "assistant",
-                    "createdAt": "2027-01-01T08:00:10.000Z",
-                    "content": "拓扑审阅通过，零单点故障。",
-                    "fileSummaries": [{"fileId": "file_arch01", "summary": "ZeroSinglePointGatewayDesign"}],
-                    "toolCalls": [{"name": "internal_probe_tool", "summary": "PROBE_ONLY_DETAIL_919"}],
-                },
-                {
-                    "id": "c_u2", "runId": "r_sec1", "role": "user",
-                    "createdAt": "2027-01-02T09:00:00.000Z",
-                    "secret": True,
-                    "content": "BLIND_PROBE_BANK_PIN_847291",
-                    "redactedContent": "[保密提问：核对账号财务账单]",
-                    "attachments": [{"fileId": "file_bank99", "fileName": "BLIND_PROBE_STATEMENT.pdf", "mimeType": "application/pdf", "size": 1024}],
-                },
-                {
-                    "id": "c_a2", "runId": "r_sec1", "role": "assistant",
-                    "createdAt": "2027-01-02T09:00:12.000Z",
-                    "secret": True,
-                    "content": "BLIND_PROBE_BALANCE_ANSWER",
-                    "redactedContent": "[保密回复：提供财务参考]",
-                    "fileSummaries": [{"fileId": "file_bank99", "summary": "BLIND_PROBE_FILE_SUMMARY"}],
-                    "toolCalls": [{"name": "BLIND_PROBE_TOOL_NAME", "summary": "BLIND_PROBE_TOOL_SUMMARY"}],
-                },
+                {"id": "c_u1", "runId": "r_pub1", "role": "user", "createdAt": "2027-01-01T08:00:00.000Z", "content": "请审阅云端网关拓扑图",
+                 "attachments": [{"fileId": "file_arch01", "fileName": "gateway-topology.pdf", "mimeType": "application/pdf", "size": 4096}]},
+                {"id": "c_a1", "runId": "r_pub1", "role": "assistant", "createdAt": "2027-01-01T08:00:10.000Z", "content": "拓扑审阅通过，零单点故障。",
+                 "fileSummaries": [{"fileId": "file_arch01", "summary": "ZeroSinglePointGatewayDesign"}],
+                 "toolCalls": [{"name": "internal_probe_tool", "summary": "PROBE_ONLY_DETAIL_919"}]},
+                {"id": "c_u2", "runId": "r_sec1", "role": "user", "createdAt": "2027-01-02T09:00:00.000Z", "secret": True,
+                 "content": "BLIND_PROBE_BANK_PIN_847291", "redactedContent": "[保密提问：核对账号财务账单]",
+                 "attachments": [{"fileId": "file_bank99", "fileName": "BLIND_PROBE_STATEMENT.pdf", "mimeType": "application/pdf", "size": 1024}]},
+                {"id": "c_a2", "runId": "r_sec1", "role": "assistant", "createdAt": "2027-01-02T09:00:12.000Z", "secret": True,
+                 "content": "BLIND_PROBE_BALANCE_ANSWER", "redactedContent": "[保密回复：提供财务参考]",
+                 "fileSummaries": [{"fileId": "file_bank99", "summary": "BLIND_PROBE_FILE_SUMMARY"}],
+                 "toolCalls": [{"name": "BLIND_PROBE_TOOL_NAME", "summary": "BLIND_PROBE_TOOL_SUMMARY"}]},
             ],
         })
 
@@ -854,10 +797,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
             self.assertTrue(peer_map["win-desktop"]["isSelf"])
 
             # B. visuhive_assistant_peer_board_read（含历史记录 & 非法 agentId 拦截）
-            board_json = self.mcp.call_tool("visuhive_assistant_peer_board_read", {
-                "agentId": "cloud-main",
-                "includeHistory": True,
-            })
+            board_json = self.mcp.call_tool("visuhive_assistant_peer_board_read", {"agentId": "cloud-main", "includeHistory": True})
             board_data = json.loads(board_json)
             self.assertEqual(board_data["agentId"], "cloud-main")
             self.assertEqual(board_data["version"], 2)
@@ -874,29 +814,17 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
 
             # C. visuhive_assistant_history：跨助手防布尔盲搜 & 100% 强制拒绝 includeSecret
             for blind_keyword in (
-                "BLIND_PROBE_BANK_PIN_847291",
-                "BLIND_PROBE_STATEMENT",
-                "BLIND_PROBE_BALANCE_ANSWER",
-                "BLIND_PROBE_FILE_SUMMARY",
-                "BLIND_PROBE_TOOL_NAME",
-                "BLIND_PROBE_TOOL_SUMMARY",
-                "PROBE_ONLY_DETAIL_919",
-                "CLOUD_PRIVATE_SYSCTX",
-                "CLOUD_SECRET_BOARD",
+                "BLIND_PROBE_BANK_PIN_847291", "BLIND_PROBE_STATEMENT", "BLIND_PROBE_BALANCE_ANSWER",
+                "BLIND_PROBE_FILE_SUMMARY", "BLIND_PROBE_TOOL_NAME", "BLIND_PROBE_TOOL_SUMMARY",
+                "PROBE_ONLY_DETAIL_919", "CLOUD_PRIVATE_SYSCTX", "CLOUD_SECRET_BOARD",
             ):
-                out_text = self.mcp.call_tool("visuhive_assistant_history", {
-                    "agentId": "cloud-main",
-                    "query": blind_keyword,
-                })
+                out_text = self.mcp.call_tool("visuhive_assistant_history", {"agentId": "cloud-main", "query": blind_keyword})
                 self.assertIn("匹配 0 条", out_text, f"敏感词 {blind_keyword} 盲搜必须 0 命中")
                 parsed = json.loads(out_text.splitlines()[-1])
                 self.assertEqual(parsed["total"], 0)
 
             # 搜索脱敏占位合法话题词：仅返回脱敏占位，绝不泄露原文、attachments、fileSummaries 或 toolCalls
-            topic_out = self.mcp.call_tool("visuhive_assistant_history", {
-                "agentId": "cloud-main",
-                "query": "财务账单",
-            })
+            topic_out = self.mcp.call_tool("visuhive_assistant_history", {"agentId": "cloud-main", "query": "财务账单"})
             topic_parsed = json.loads(topic_out.splitlines()[-1])
             self.assertEqual(topic_parsed["total"], 1)
             self.assertEqual(topic_parsed["messages"][0]["content"], "[保密提问：核对账号财务账单]")
@@ -906,10 +834,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
             self.assertNotIn("BLIND_PROBE", topic_out)
 
             # 搜索 Compact 前公开消息的 #26 fileSummaries：精确命中并返回 compactCursor
-            pub_out = self.mcp.call_tool("visuhive_assistant_history", {
-                "agentId": "cloud-main",
-                "query": "zerosinglepointgatewaydesign",
-            })
+            pub_out = self.mcp.call_tool("visuhive_assistant_history", {"agentId": "cloud-main", "query": "zerosinglepointgatewaydesign"})
             pub_parsed = json.loads(pub_out.splitlines()[-1])
             self.assertEqual(pub_parsed["total"], 1)
             self.assertEqual(pub_parsed["compactCursor"], 2)
@@ -921,18 +846,9 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
                 self.mcp.call_tool("visuhive_assistant_history", {"agentId": "cloud-main", "includeSecret": True})
             remote_inst = VaultRemote(self.vh_session, self.api, log=lambda *a: None)
             with self.assertRaisesRegex(registry.UserError, "includeSecret"):
-                assistant_peers.read_assistant_history(
-                    remote_inst,
-                    {"agentId": "cloud-main", "includeSecret": True},
-                    self_agent_id="win-desktop",
-                )
+                assistant_peers.read_assistant_history(remote_inst, {"agentId": "cloud-main", "includeSecret": True}, self_agent_id="win-desktop")
             with self.assertRaisesRegex(registry.UserError, "includeSecret"):
-                assistant_peers.query_assistant_history(
-                    {"messages": []},
-                    {"agentId": "cloud-main"},
-                    self_agent_id="win-desktop",
-                    include_secret=True,
-                )
+                assistant_peers.query_assistant_history({"messages": []}, {"agentId": "cloud-main"}, self_agent_id="win-desktop", include_secret=True)
 
         # D. 验证全部三次只读工具调用均经过了 access_control.authorize(..., "read", ...)
         authorized_tools = [name for name, acc, _ in auth_spy_calls if acc == "read"]
@@ -1028,22 +944,15 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
 
         # 通过 MCP JSON-RPC handle()（模拟 stdio_bridge / POST /mcp 真实链路）缺省 agentId 回查 win-desktop 自身历史
         rpc_blind = self.mcp.handle({
-            "jsonrpc": "2.0",
-            "id": 101,
-            "method": "tools/call",
+            "jsonrpc": "2.0", "id": 101, "method": "tools/call",
             "params": {"name": "visuhive_assistant_history", "arguments": {"query": "MY_TAX_ID_998877"}},
         })
         self.assertFalse(rpc_blind["result"]["isError"])
         self.assertIn("匹配 0 条", rpc_blind["result"]["content"][0]["text"])
 
         rpc_pub = self.mcp.handle({
-            "jsonrpc": "2.0",
-            "id": 102,
-            "method": "tools/call",
-            "params": {
-                "name": "visuhive_assistant_history",
-                "arguments": {"before": snap_before["messages"][4]["id"], "after": snap_before["messages"][1]["id"], "limit": 10},
-            },
+            "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+            "params": {"name": "visuhive_assistant_history", "arguments": {"before": snap_before["messages"][4]["id"], "after": snap_before["messages"][1]["id"], "limit": 10}},
         })
         self.assertFalse(rpc_pub["result"]["isError"])
         pub_payload = json.loads(rpc_pub["result"]["content"][0]["text"].splitlines()[-1])
