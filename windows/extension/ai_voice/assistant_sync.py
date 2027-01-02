@@ -1248,21 +1248,9 @@ class DesktopVaultSyncManager:
 
     def _initial_registry_doc(self, now_iso: str | None = None) -> dict:
         ts = normalize_utc_iso(now_iso)
-        meta: dict = {
-            "agentId": self.agent_id,
-            "title": self.registry_title,
-            "hostKind": "windows",
-            "deviceSlug": self.device_slug,
-            "createdAt": ts,
-            "updatedAt": ts,
-            "lastSeenAt": ts,
-        }
-        return {
-            "version": 1,
-            "defaultAgentId": self.agent_id,
-            "updatedAt": ts,
-            "agents": [meta],
-        }
+        meta = {"agentId": self.agent_id, "title": self.registry_title, "hostKind": "windows",
+                "deviceSlug": self.device_slug, "createdAt": ts, "updatedAt": ts, "lastSeenAt": ts}
+        return {"version": 1, "defaultAgentId": self.agent_id, "updatedAt": ts, "agents": [meta]}
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -1296,19 +1284,11 @@ class DesktopVaultSyncManager:
 
     def _save_local(self) -> None:
         payload = {
-            "version": 1,
-            "agentId": self.agent_id,
-            "session": self._session,
-            "sessionVersion": self._session_version,
-            "shareboard": self._shareboard,
-            "boardVersion": self._board_version,
-            "boardPrevVersion": self._board_prev_snapshot[0],
-            "boardPrevText": self._board_prev_snapshot[1],
-            "localBoardDirty": self._local_board_dirty,
-            "sysctx": self._sysctx,
-            "sysctxVersion": self._sysctx_version,
-            "lastSeenSysctxVersion": self._last_seen_sysctx_version,
-            "agentsRegistry": self._agents_registry,
+            "version": 1, "agentId": self.agent_id, "session": self._session, "sessionVersion": self._session_version,
+            "shareboard": self._shareboard, "boardVersion": self._board_version,
+            "boardPrevVersion": self._board_prev_snapshot[0], "boardPrevText": self._board_prev_snapshot[1],
+            "localBoardDirty": self._local_board_dirty, "sysctx": self._sysctx, "sysctxVersion": self._sysctx_version,
+            "lastSeenSysctxVersion": self._last_seen_sysctx_version, "agentsRegistry": self._agents_registry,
             "lastSyncedSecrets": self._last_synced_secrets,
         }
         target = self._state_file()
@@ -1321,59 +1301,36 @@ class DesktopVaultSyncManager:
         """若同步会话尚无结构化消息，但旧本地 chat['log'] 里已有历史，将其时间戳全部规范为 UTC Z 无损导入。"""
         with self._lock:
             self._ensure_loaded()
-            if self._session["messages"] or not isinstance(chat_doc, dict):
-                return
-            raw_log = chat_doc.get("log")
-            if not isinstance(raw_log, list) or not raw_log:
+            raw_log = chat_doc.get("log") if isinstance(chat_doc, dict) else None
+            if self._session["messages"] or not isinstance(raw_log, list) or not raw_log:
                 return
             base_ts = normalize_utc_iso(chat_doc.get("created") or chat_doc.get("updated"))
+            done_ts = normalize_utc_iso(chat_doc.get("updated"), fallback=base_ts)
+            route = self._session["selectedRoute"]
             current_run_id = f"run_legacy_{uuid.uuid4().hex[:10]}"
             imported: list[dict] = []
             for idx, item in enumerate(raw_log):
                 if not isinstance(item, dict):
                     continue
-                role = item.get("role")
-                text = str(item.get("text") or "").strip()
+                role, text = item.get("role"), str(item.get("text") or "").strip()
                 if role in ("user", "system") and text:
                     current_run_id = f"run_legacy_{idx}_{uuid.uuid4().hex[:8]}"
-                    imported.append(
-                        normalize_message(
-                            {
-                                "id": f"msg_legacy_{idx}_{uuid.uuid4().hex[:8]}",
-                                "runId": current_run_id,
-                                "role": "user",
-                                "content": text,
-                                "route": self._session["selectedRoute"],
-                                "createdAt": base_ts,
-                                "triggerSource": "schedule" if role == "system" else "user",
-                            },
-                            self._session["selectedRoute"],
-                            base_ts,
-                        )
-                    )
+                    imported.append(normalize_message({
+                        "id": f"msg_legacy_{idx}_{uuid.uuid4().hex[:8]}", "runId": current_run_id, "role": "user",
+                        "content": text, "route": route, "createdAt": base_ts,
+                        "triggerSource": "schedule" if role == "system" else "user",
+                    }, route, base_ts))
                 elif role == "assistant" and text:
                     tools = [{"name": str(t), "status": "ok"} for t in (item.get("tools") or []) if t]
-                    imported.append(
-                        normalize_message(
-                            {
-                                "id": f"msg_legacy_{idx}_{uuid.uuid4().hex[:8]}",
-                                "runId": current_run_id,
-                                "role": "assistant",
-                                "content": text,
-                                "route": self._session["selectedRoute"],
-                                "status": "done",
-                                "createdAt": base_ts,
-                                "completedAt": normalize_utc_iso(chat_doc.get("updated"), fallback=base_ts),
-                                "toolCalls": tools,
-                            },
-                            self._session["selectedRoute"],
-                            base_ts,
-                        )
-                    )
+                    imported.append(normalize_message({
+                        "id": f"msg_legacy_{idx}_{uuid.uuid4().hex[:8]}", "runId": current_run_id, "role": "assistant",
+                        "content": text, "route": route, "status": "done", "createdAt": base_ts,
+                        "completedAt": done_ts, "toolCalls": tools,
+                    }, route, base_ts))
             self._session["messages"] = [m for m in imported if m is not None]
             trim_session_history(self._session)
             if self._session["messages"]:
-                self._session["updatedAt"] = normalize_utc_iso(chat_doc.get("updated"), fallback=base_ts)
+                self._session["updatedAt"] = done_ts
                 self._save_local()
 
     # ---------------------------------------------------------------- 注册到 visuhive_account.sync
@@ -1981,6 +1938,7 @@ class DesktopVaultSyncManager:
 
         dirty_keys = [self.session_key]
         board_changed = False
+        auto_compacted = False
         with self._lock:
             self._ensure_loaded()
             self._explicitly_cleared = False
@@ -2029,13 +1987,17 @@ class DesktopVaultSyncManager:
                     board_changed = True
                     dirty_keys.insert(0, self.shareboard_key)
 
-            self._maybe_auto_compact_locked(end_iso)
+            if not error_text:
+                auto_compacted = self._maybe_auto_compact_locked(end_iso)
             trim_session_history(self._session)
             self._session["updatedAt"] = end_iso
             self.touch_heartbeat(force=False)
             if ASSISTANT_AGENTS_KEY not in dirty_keys:
                 dirty_keys.insert(0, ASSISTANT_AGENTS_KEY)
             self._save_local()
+
+        if auto_compacted:
+            self._enforce_local_cli_cache_reset()
 
         engine = self._sync_engine()
         if board_changed and board_summary and engine is not None and hasattr(engine, "set_next_summary"):

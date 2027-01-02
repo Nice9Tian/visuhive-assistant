@@ -10,12 +10,14 @@ const WEB = path.resolve(ROOT, "../../web");
 const API_STUB = `
   const listeners = {};
   window.apiCalls = [];
+  window.stubMessages = [{ role: "assistant", text: "Alpha quote\\nSecond line", tools: [] }];
+  window.emitBackendEvent = (name, payload) => (listeners[name] || []).forEach((fn) => fn(payload));
   export const on = (name, fn) => ((listeners[name] ||= []).push(fn));
   export async function call(name, args = {}) {
     window.apiCalls.push({ name, args });
     if (name === "ai_config_get") return { models: ["model-alpha", "model-beta"] };
     if (name === "ai_chat_history") return { chat: "chat-1", title: "测试对话", busy: false,
-      messages: [{ role: "assistant", text: "Alpha quote\\nSecond line", tools: [] }] };
+      messages: window.stubMessages };
     if (name === "ai_chat_list") return { current: "chat-1", chats: [{ id: "chat-1", title: "测试对话", updated: "2026-09-20 10:00:00", count: 1 }] };
     return {};
   }
@@ -185,6 +187,24 @@ const server = createServer(async (req, res) => {
     assert.ok(narrow.textWidth >= 220, `narrow composer should keep a usable first-row editor: ${JSON.stringify(narrow)}`);
     assert.ok(narrow.modelRight <= narrow.rootRight + 1, `model chooser should remain inside the composer: ${JSON.stringify(narrow)}`);
     assert.ok(narrow.pageOverflow <= 1, `composer should not create page overflow: ${JSON.stringify(narrow)}`);
+
+    // 当前正停留在同步主会话（ev.chat === chatId）时收到 reload 事件，前端必须立即重拉脱敏历史并替换 DOM；其他会话的 reload 不误刷当前页
+    const reloadCheck = await page.evaluate(async () => {
+      const beforeCalls = window.apiCalls.filter((c) => c.name === "ai_chat_history").length;
+      window.stubMessages = [{ role: "assistant", text: "[保密回复：提供健康参考]", tools: [] }];
+      window.emitBackendEvent("ai_chat", { type: "reload", chat: "other-chat" });
+      await new Promise((r) => setTimeout(r, 30));
+      const afterOtherCalls = window.apiCalls.filter((c) => c.name === "ai_chat_history").length;
+      window.emitBackendEvent("ai_chat", { type: "reload", chat: "chat-1" });
+      await new Promise((r) => setTimeout(r, 30));
+      const afterSelfCalls = window.apiCalls.filter((c) => c.name === "ai_chat_history").length;
+      const domText = document.querySelector(".msg.assistant .md")?.textContent || "";
+      return { beforeCalls, afterOtherCalls, afterSelfCalls, domText };
+    });
+    assert.equal(reloadCheck.afterOtherCalls, reloadCheck.beforeCalls, "reload for another chat must not reload current chat");
+    assert.equal(reloadCheck.afterSelfCalls, reloadCheck.beforeCalls + 1, "reload for active chatId must immediately reload history");
+    assert.equal(reloadCheck.domText, "[保密回复：提供健康参考]", "DOM must immediately reflect redacted message");
+
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ result: "PASS", models: modelState[0].options, quoted: sent.args.text,
       selectedModel: sent.args.model, boundary, narrow }));

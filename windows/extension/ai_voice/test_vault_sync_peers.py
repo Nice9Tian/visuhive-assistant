@@ -1145,6 +1145,85 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
         self.assertEqual(cleared_remote["messages"], [])
         self.assertGreaterEqual(cleared_remote["interactEpoch"], 3)
 
+    # ---------------------------------------------------------------- 9. prepare_turn 异常恢复、轮中远端重置保留当前提问、自动压缩物理擦除
+
+    def test_prepare_turn_error_recovery_inflight_log_preservation_and_auto_compact_purge(self):
+        cfg_claude = {**ai_client.DEFAULTS, "route": "claude", "claudeModel": "sonnet"}
+        emitted_events: list[tuple[str, dict]] = []
+
+        # 1) prepare_turn 抛异常时绝不能卡死 _busy / ai_chat_busy，且必须推送 error 事件并允许下一轮立即继续发送
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.object(self.sync_mgr, "prepare_turn", side_effect=OSError("ledger disk io failure")), \
+             patch.object(agent.events, "emit", side_effect=lambda n, d: emitted_events.append((n, d))), \
+             patch.object(agent, "set_state") as mock_state:
+            agent.send("触发准备阶段异常的提问", chat="win-desktop")
+            self._wait_turn()
+        self.assertFalse(agent._busy, "prepare_turn 异常后 _busy 必须恢复为 False")
+        self.assertEqual(agent._busy_chat, "")
+        self.assertEqual(mock_state.call_args_list[-1].kwargs.get("ai_chat_busy"), False)
+        self.assertTrue(any(n == "ai_chat" and d.get("type") == "error" and "ledger disk io failure" in d.get("text", "")
+                            for n, d in emitted_events))
+
+        # 2) 先完成第 1 轮上云；随后在第 2 轮发消息前远端将第 1 轮设为 secret: true：
+        #    prepare_turn 内触发 _on_sync_security_reset 时必须发出 reload 事件，将第 1 轮脱敏且完整保留当前第 2 轮用户提问
+        agent.open_chat("win-desktop")
+        agent.clear()
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": lambda _p, _s, on_event=None, **_k: (on_event({"type": "text", "text": "旧轮次明文答复"}), "sid-mid-reset")[1]}), \
+             patch.object(agent, "set_state"):
+            agent.send("旧轮次明文提问", chat="win-desktop")
+            self._wait_turn()
+        self.assertTrue(self.sync_engine.sync_now())
+
+        _, r_doc = self.vault_server.read_plain("assistant_session_win-desktop.json")
+        for m in r_doc["messages"]:
+            m["secret"] = True
+            m["redactedContent"] = "[保密提问：咨询医疗建议]" if m["role"] == "user" else "[保密回复：提供健康参考]"
+        r_doc["interactEpoch"] = r_doc.get("interactEpoch", 1) + 1
+        self.vault_server.seed_plain("assistant_session_win-desktop.json", r_doc)
+
+        emitted_events.clear()
+        mid_turn_log_snapshot = []
+
+        def inspect_mid_turn(_p, _s, on_event=None, **_k):
+            mid_turn_log_snapshot.extend(copy.deepcopy(agent._chats["win-desktop"]["log"]))
+            on_event({"type": "text", "text": "第二轮正常回复"})
+            return "sid-after-reset"
+
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": inspect_mid_turn}), \
+             patch.object(agent.events, "emit", side_effect=lambda n, d: emitted_events.append((n, d))), \
+             patch.object(agent, "set_state"):
+            agent.send("第二轮正在进行的用户提问", chat="win-desktop")
+            self._wait_turn()
+
+        self.assertTrue(any(n == "ai_chat" and d.get("type") == "reload" and d.get("chat") == "win-desktop"
+                            for n, d in emitted_events), "安全重置必须发出 reload 事件刷新当前打开的会话界面")
+        self.assertEqual([m["text"] for m in mid_turn_log_snapshot],
+                         ["[保密提问：咨询医疗建议]", "[保密回复：提供健康参考]", "第二轮正在进行的用户提问"],
+                         "轮中拉取到远端保密重置时，旧消息立即脱敏且当前轮用户提问不得被冲掉")
+        self.assertEqual(agent._chats["win-desktop"]["log"][-1]["text"], "第二轮正常回复")
+
+        # 3) 自动压缩（_maybe_auto_compact_locked）触发时，必须与手动压缩一致立即重置内存 sessions 并物理擦除磁盘旧 CLI 缓存
+        auto_cache_file = self._seed_cli_file(".claude/projects/p/sid-auto-compact.jsonl")
+        with patch.object(assistant_sync, "AUTO_COMPACT_MSG_THRESHOLD", 6), \
+             patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": lambda _p, _s, on_event=None, **_k: (on_event({"type": "text", "text": "触发自动压缩阈值的回复"}), "sid-auto-compact")[1]}), \
+             patch.object(agent, "set_state"):
+            for n in range(3):
+                agent.send(f"累计消息触发自动压缩 {n}", chat="win-desktop")
+                self._wait_turn()
+
+        auto_snap = self.sync_mgr.get_session_snapshot()
+        self.assertIsNotNone(auto_snap["compactSnapshotMsgId"], "达到阈值后应自动推进 compactSnapshotMsgId")
+        self.assertEqual(auto_snap["cliSessions"], {}, "自动压缩后云端会话 cliSessions 必须清空")
+        self.assertEqual(agent._chats["win-desktop"]["sessions"], {}, "自动压缩后桌面内存 sessions 必须同步清空")
+        self.assertFalse(auto_cache_file.exists(), "自动压缩触发后必须立即物理擦除旧本地 CLI 缓存文件")
+
 
 if __name__ == "__main__":
     unittest.main()

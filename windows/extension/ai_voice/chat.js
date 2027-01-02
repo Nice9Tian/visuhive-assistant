@@ -318,9 +318,13 @@ function initReplyMenu() {
 }
 
 function onChat(ev) {
+  if (ev.type === "reload") {
+    if (!ev.chat || ev.chat === chatId) loadHistory().catch((e) => toast(`读取对话失败：${e.message}`));
+    return;
+  }
   if (ev.type === "switched") {
-    // 后台换了当前对话（用户点了历史、计划任务叫醒了别的对话）：重新拉记录
-    if (ev.chat !== chatId) loadHistory().catch((e) => toast(`读取对话失败：${e.message}`));
+    // 后台换了当前对话（用户点了历史、计划任务叫醒了别的对话），或强制刷新当前对话：重新拉记录
+    if (ev.force || ev.chat !== chatId) loadHistory().catch((e) => toast(`读取对话失败：${e.message}`));
     return;
   }
   if (ev.chat && ev.chat !== chatId) return;

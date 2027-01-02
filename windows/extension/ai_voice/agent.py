@@ -77,6 +77,7 @@ _fixed_configs: dict[str, dict] = {}   # 固定助手对话的运行期配置（
 _current = ""                  # 当前对话 id
 _busy = False
 _busy_chat = ""                # 正在回复的是哪个对话
+_inflight_entries: list[dict] = []  # 当前正在回复轮次的 log 条目引用（同步安全重置重建 log 时保护当前轮不被冲掉）
 _stop = threading.Event()
 _reply_thread = None           # 正在回复的这一轮的线程（退出钩子停下它、等它收尾存盘）
 _closing = False               # 退出钩子跑过了：不再开新的一轮（旧模块不能在卸下后接着回复）
@@ -282,20 +283,20 @@ def _on_sync_security_reset(agent_id: str, session_doc: dict):
             return
         chat["sessions"].clear()
         chat["messages"].clear()
+        preserved_tail = [dict(item) for item in _inflight_entries] if (_busy and _busy_chat == agent_id and _inflight_entries) else []
         # 将界面显示日志中的保密轮原文同步替换为脱敏占位，防止屏幕或前端残留明文
         projected = assistant_sync.project_assistant_messages(session_doc.get("messages") or [], reveal=False)
-        if not projected:
-            chat["log"].clear()
-        else:
-            rebuilt_log = []
-            for m in projected:
-                role = "user" if m.get("role") == "user" else "assistant"
-                tools = [tc["name"] for tc in (m.get("toolCalls") or []) if isinstance(tc, dict) and tc.get("name")]
-                atts = [a["fileName"] for a in (m.get("attachments") or []) if isinstance(a, dict) and a.get("fileName")]
-                rebuilt_log.append({"role": role, "text": m.get("content", ""), "tools": tools, "attachments": atts})
-            chat["log"] = rebuilt_log
+        rebuilt_log = []
+        for m in projected:
+            role = "user" if m.get("role") == "user" else "assistant"
+            tools = [tc["name"] for tc in (m.get("toolCalls") or []) if isinstance(tc, dict) and tc.get("name")]
+            atts = [a["fileName"] for a in (m.get("attachments") or []) if isinstance(a, dict) and a.get("fileName")]
+            rebuilt_log.append({"role": role, "text": m.get("content", ""), "tools": tools, "attachments": atts})
+        chat["log"] = rebuilt_log + preserved_tail
+        if preserved_tail:
+            _inflight_entries[:] = chat["log"][-len(preserved_tail):]
     _save(chat)
-    events.emit("ai_chat", {"type": "switched", "chat": agent_id})
+    events.emit("ai_chat", {"type": "reload", "chat": agent_id})
     _emit_list()
 
 
@@ -464,16 +465,23 @@ def compact_sync_chat(summary="", snapshot_msg_id=None, chat=None):
 
 # ---------------------------------------------------------------- 发送
 
-def _emit(chat, event):
+def _emit(chat, event, *, inflight=False):
     """推给页面，同时记进 chat["log"]（页面刷新后靠它重绘）。"""
     with _lock:
         log = chat["log"]
         kind = event["type"]
+        track = inflight and _busy and _busy_chat == chat["id"]
         if kind == "user":
-            log.append({"role": event.get("role", "user"), "text": event["text"], "tools": [], "attachments": event["attachments"]})
+            entry = {"role": event.get("role", "user"), "text": event["text"], "tools": [], "attachments": event["attachments"]}
+            log.append(entry)
+            if track:
+                _inflight_entries.append(entry)
         elif kind in ("text", "tool"):
             if not log or log[-1]["role"] != "assistant":
-                log.append({"role": "assistant", "text": "", "tools": [], "attachments": []})
+                entry = {"role": "assistant", "text": "", "tools": [], "attachments": []}
+                log.append(entry)
+                if track:
+                    _inflight_entries.append(entry)
             if kind == "text":
                 log[-1]["text"] += event["text"]
             else:
@@ -624,13 +632,15 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
             target["sessions"] = {}
         _busy = True
         _busy_chat = target["id"]
+        _inflight_entries.clear()
         _stop = threading.Event()
         stop = _stop
         if role == "user" and not target["titled"] and target["title"] == "新对话" and text:
             target["title"] = text.replace("\n", " ")[:24]
     set_state(ai_chat_busy=True)
     _emit(target, {"type": "user", "role": role, "text": text,
-                   "attachments": [b.get("name") or b.get("attachment") for b in extra if b.get("name") or b.get("attachment")]})
+                   "attachments": [b.get("name") or b.get("attachment") for b in extra if b.get("name") or b.get("attachment")]},
+          inflight=True)
     system = _system_prompt(view, target)
     messages = target["messages"]
     sessions = target["sessions"]
@@ -640,20 +650,7 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
     models = ai_client.models_of(config)
     chosen_model = model if model in models else (models[0] if models else "")
     started_at_iso = assistant_sync.utc_now_iso()
-    turn_plan = (
-        sync_mgr.prepare_turn(
-            route_kind=route,
-            config=config,
-            chosen_model=chosen_model,
-            base_system_prompt=system,
-            user_text=text,
-            attachment_ids=files,
-            attachments_mod=attachments,
-            force_new_session=bool(_fresh_context),
-        )
-        if sync_mgr is not None
-        else None
-    )
+    turn_plan = None
     tool_tracker = assistant_sync.TurnToolTracker() if sync_mgr is not None else None
     reply_chunks: list[str] = []
     turn_cli_state = {"session_id": None}
@@ -665,7 +662,7 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
                 reply_chunks.append(ev.get("text", ""))
             if tool_tracker is not None:
                 tool_tracker.on_event(ev)
-        _emit(target, ev)
+        _emit(target, ev, inflight=True)
 
     def run_api():
         if turn_plan is not None:
@@ -724,6 +721,7 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
 
     def run():
         global _busy, _busy_chat
+        nonlocal turn_plan
         failed = None
         ctx_agent_id = sync_mgr.agent_id if sync_mgr is not None else f"ai-chat:{target['id']}"
         activity = mcp.begin_activity(
@@ -733,6 +731,17 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
             {"agentId": ctx_agent_id, "conversationId": target["id"], "source": route},
         )
         try:
+            if sync_mgr is not None:
+                turn_plan = sync_mgr.prepare_turn(
+                    route_kind=route,
+                    config=config,
+                    chosen_model=chosen_model,
+                    base_system_prompt=system,
+                    user_text=text,
+                    attachment_ids=files,
+                    attachments_mod=attachments,
+                    force_new_session=bool(_fresh_context),
+                )
             (run_api if route == "api" else run_cli)()
         except (ai_client.AiError, cli_runner.CliError, UserError) as e:
             failed = str(e)
@@ -740,29 +749,34 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
             failed = f"{type(e).__name__}: {e}"
         finally:
             mcp.end_activity(activity, failed is None)
-        if sync_mgr is not None and turn_plan is not None:
-            try:
-                outcome = sync_mgr.complete_turn(
-                    plan=turn_plan,
-                    user_text=text,
-                    raw_assistant_text="".join(reply_chunks),
-                    role=role,
-                    cli_kind=route,
-                    cli_session_id=turn_cli_state["session_id"],
-                    tool_calls=tool_tracker.finalize() if tool_tracker is not None else [],
-                    error_text=failed,
-                    started_at_iso=started_at_iso,
-                    completed_at_iso=assistant_sync.utc_now_iso(),
-                )
+        try:
+            if sync_mgr is not None and turn_plan is not None:
                 with _lock:
-                    if target["log"] and target["log"][-1].get("role") == "assistant":
-                        target["log"][-1]["text"] = outcome["cleanedText"]
-            except Exception as sync_err:
-                print(f"[AI 对话同步] complete_turn failed: {sync_err}")
-        with _lock:
-            _busy = False
-            _busy_chat = ""
-        set_state(ai_chat_busy=False)
+                    _inflight_entries.clear()
+                try:
+                    outcome = sync_mgr.complete_turn(
+                        plan=turn_plan,
+                        user_text=text,
+                        raw_assistant_text="".join(reply_chunks),
+                        role=role,
+                        cli_kind=route,
+                        cli_session_id=turn_cli_state["session_id"],
+                        tool_calls=tool_tracker.finalize() if tool_tracker is not None else [],
+                        error_text=failed,
+                        started_at_iso=started_at_iso,
+                        completed_at_iso=assistant_sync.utc_now_iso(),
+                    )
+                    with _lock:
+                        if target["log"] and target["log"][-1].get("role") == "assistant":
+                            target["log"][-1]["text"] = outcome["cleanedText"]
+                except Exception as sync_err:
+                    print(f"[AI 对话同步] complete_turn failed: {sync_err}")
+        finally:
+            with _lock:
+                _inflight_entries.clear()
+                _busy = False
+                _busy_chat = ""
+            set_state(ai_chat_busy=False)
         _emit(target, {"type": "error", "text": failed} if failed else {"type": "done"})
         _save(target)
         _emit_list()
