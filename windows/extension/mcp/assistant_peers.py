@@ -391,6 +391,10 @@ def _merge_self_local_and_remote_for_read(local_doc: dict | None, remote_doc: di
         return local_doc
     rem_msgs = remote_doc.get("messages") if isinstance(remote_doc.get("messages"), list) else []
     loc_msgs = local_doc.get("messages") if isinstance(local_doc.get("messages"), list) else []
+    loc_epoch = local_doc.get("interactEpoch") if isinstance(local_doc.get("interactEpoch"), int) else 1
+    rem_epoch = remote_doc.get("interactEpoch") if isinstance(remote_doc.get("interactEpoch"), int) else 1
+    if not loc_msgs and loc_epoch > rem_epoch:
+        return local_doc
     by_id: dict[str, dict] = {}
     ordered_ids: list[str] = []
     for m in rem_msgs:
@@ -505,39 +509,25 @@ def list_assistant_peers(remote, *, self_agent_id: str | None = None) -> dict:
                     continue
                 if k in (LEGACY_SESSION_KEY, LEGACY_BOARD_KEY):
                     by_id.setdefault(DEFAULT_CLOUD_AGENT_ID, {
-                        "agentId": DEFAULT_CLOUD_AGENT_ID,
-                        "title": "云端助手",
-                        "hostKind": "cloud",
-                        "deviceSlug": None,
-                        "createdAt": None,
-                        "updatedAt": None,
-                        "lastSeenAt": None,
+                        "agentId": DEFAULT_CLOUD_AGENT_ID, "title": "云端助手", "hostKind": "cloud",
+                        "deviceSlug": None, "createdAt": None, "updatedAt": None, "lastSeenAt": None,
                     })
                 else:
                     m = re.fullmatch(r"assistant_(?:session|shareboard)_([a-z0-9][a-z0-9_-]{1,47})\.json", k)
                     if m:
                         aid = m.group(1)
                         by_id.setdefault(aid, {
-                            "agentId": aid,
-                            "title": "云端助手" if aid == DEFAULT_CLOUD_AGENT_ID else aid,
+                            "agentId": aid, "title": "云端助手" if aid == DEFAULT_CLOUD_AGENT_ID else aid,
                             "hostKind": "cloud" if aid == DEFAULT_CLOUD_AGENT_ID else ("windows" if aid.startswith("win-") else "custom"),
-                            "deviceSlug": None,
-                            "createdAt": None,
-                            "updatedAt": None,
-                            "lastSeenAt": None,
+                            "deviceSlug": None, "createdAt": None, "updatedAt": None, "lastSeenAt": None,
                         })
         except Exception:
             pass
 
     if self_id not in by_id:
         by_id[self_id] = {
-            "agentId": self_id,
-            "title": "Windows 桌面助手",
-            "hostKind": "windows",
-            "deviceSlug": None,
-            "createdAt": None,
-            "updatedAt": None,
-            "lastSeenAt": None,
+            "agentId": self_id, "title": "Windows 桌面助手", "hostKind": "windows",
+            "deviceSlug": None, "createdAt": None, "updatedAt": None, "lastSeenAt": None,
         }
 
     default_id = (
@@ -553,34 +543,20 @@ def list_assistant_peers(remote, *, self_agent_id: str | None = None) -> dict:
         clean_text = board["text"].strip()
         preview = clean_text[:200] + ("…" if len(clean_text) > 200 else "")
         agents_out.append({
-            **meta,
-            "isSelf": aid == self_id,
+            **meta, "isSelf": aid == self_id,
             "shareboard": {
-                "version": b_ver,
-                "hasContent": bool(clean_text),
-                "charCount": len(board["text"]),
-                "updatedAt": board["updatedAt"],
-                "updatedBy": board["updatedBy"],
-                "lastSummary": board["lastSummary"],
-                "preview": preview,
+                "version": b_ver, "hasContent": bool(clean_text), "charCount": len(board["text"]),
+                "updatedAt": board["updatedAt"], "updatedBy": board["updatedBy"],
+                "lastSummary": board["lastSummary"], "preview": preview,
             },
         })
 
-    return {
-        "selfAgentId": self_id,
-        "defaultAgentId": default_id,
-        "agents": agents_out,
-    }
+    return {"selfAgentId": self_id, "defaultAgentId": default_id, "agents": agents_out}
 
 
 def read_peer_shareboard(
-    remote,
-    *,
-    agent_id: str,
-    include_history: bool = False,
-    limit: int = 10,
-    self_agent_id: str | None = None,
-    my_login_id: str | None = None,
+    remote, *, agent_id: str, include_history: bool = False, limit: int = 10,
+    self_agent_id: str | None = None, my_login_id: str | None = None,
 ) -> dict:
     """只读查阅指定长期助手的公开 ShareBoard 及可选最近变更历史（严禁访问 sysctx 与 secretboard）。"""
     # 先校验 agentId，非法 ID 决不触发任何 Vault 请求
@@ -589,16 +565,10 @@ def read_peer_shareboard(
         raise UserError("还没有登录 VisuHive 账号，请先登录。")
     self_id = self_agent_id or resolve_self_agent_id()
     board_ver, board = _fetch_public_shareboard(remote, target_id)
-
     out: dict = {
-        "agentId": target_id,
-        "isSelf": target_id == self_id,
-        "version": board_ver,
-        "text": board["text"],
-        "updatedAt": board["updatedAt"],
-        "updatedBy": board["updatedBy"],
-        "lastSummary": board["lastSummary"],
-        "sourceRef": board["sourceRef"],
+        "agentId": target_id, "isSelf": target_id == self_id, "version": board_ver,
+        "text": board["text"], "updatedAt": board["updatedAt"], "updatedBy": board["updatedBy"],
+        "lastSummary": board["lastSummary"], "sourceRef": board["sourceRef"],
     }
 
     if include_history:

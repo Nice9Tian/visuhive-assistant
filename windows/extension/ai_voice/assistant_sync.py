@@ -446,23 +446,12 @@ def normalize_message(raw, selected_route: str = "api:openai", now_iso: str | No
 def create_empty_session_doc(agent_id: str = DEFAULT_DESKTOP_AGENT_ID, now_iso: str | None = None) -> dict:
     ts = normalize_utc_iso(now_iso)
     return {
-        "version": 1,
-        "agentId": normalize_agent_id(agent_id),
-        "interactEpoch": 1,
-        "compactSnapshotMsgId": None,
-        "pendingBase": None,
-        "activeBackgrounds": [],
-        "handoffInbox": [],
-        "pendingContextSync": [],
-        "lastSeenBoardVersion": 0,
-        "lastSeenSecretBoardVersion": 0,
-        "lastDreamedMessageId": None,
-        "updatedAt": ts,
-        "selectedRoute": "api:openai",
-        "compactSummary": "",
-        "compactCursor": 0,
-        "cliSessions": {},
-        "messages": [],
+        "version": 1, "agentId": normalize_agent_id(agent_id), "interactEpoch": 1,
+        "compactSnapshotMsgId": None, "pendingBase": None, "activeBackgrounds": [],
+        "handoffInbox": [], "pendingContextSync": [], "lastSeenBoardVersion": 0,
+        "lastSeenSecretBoardVersion": 0, "lastDreamedMessageId": None, "updatedAt": ts,
+        "selectedRoute": "api:openai", "compactSummary": "", "compactCursor": 0,
+        "cliSessions": {}, "messages": [],
     }
 
 
@@ -604,14 +593,8 @@ def project_assistant_messages(messages: list[dict], reveal: bool = False) -> li
         if m.get("secret") is True and not reveal:
             placeholder = secret_placeholder(m.get("role", "assistant"), m.get("redactedContent"))
             proj = {
-                "id": m["id"],
-                "runId": m["runId"],
-                "role": m["role"],
-                "createdAt": m["createdAt"],
-                "route": m["route"],
-                "secret": True,
-                "redactedContent": placeholder,
-                "content": placeholder,
+                "id": m["id"], "runId": m["runId"], "role": m["role"], "createdAt": m["createdAt"],
+                "route": m["route"], "secret": True, "redactedContent": placeholder, "content": placeholder,
             }
             if "status" in m:
                 proj["status"] = m["status"]
@@ -853,16 +836,8 @@ def compute_unified_doc_diff(from_text: str, to_text: str, from_version: int, to
         return ""
     a_lines = a.split("\n") if a else []
     b_lines = b.split("\n") if b else []
-    diff_lines = list(
-        difflib.unified_diff(
-            a_lines,
-            b_lines,
-            fromfile=f"v{from_version}",
-            tofile=f"v{to_version}",
-            n=3,
-            lineterm="",
-        )
-    )
+    diff_lines = list(difflib.unified_diff(
+        a_lines, b_lines, fromfile=f"v{from_version}", tofile=f"v{to_version}", n=3, lineterm=""))
     return "\n".join(diff_lines)
 
 
@@ -965,6 +940,7 @@ class DesktopTurnPlan:
     seen_sysctx_version: int
     turn_attachments: list[dict]
     fallback_summaries: dict[str, str]
+    interact_epoch: int = 1
 
 
 # ---------------------------------------------------------------- 会话 409 CAS 按消息 ID 无损归并
@@ -1107,7 +1083,7 @@ def merge_session_docs(
         invalidate_session_snapshots(merged)
         merged["interactEpoch"] = max(loc_epoch, rem_epoch) + 1
     elif epoch_advanced_remotely:
-        merged["interactEpoch"] = max(loc_epoch, rem_epoch)
+        merged["interactEpoch"] = max(loc_epoch + 1, rem_epoch)
         merged["compactSummary"] = remote["compactSummary"]
         merged["compactSnapshotMsgId"] = remote["compactSnapshotMsgId"]
         merged["compactCursor"] = remote["compactCursor"]
@@ -1160,14 +1136,9 @@ class DesktopVaultSyncManager:
     """管理桌面常驻主会话 `win-desktop` 的本地持久化状态、上下文拼装与 Vault 同步适配器。"""
 
     def __init__(
-        self,
-        *,
-        agent_id: str | None = None,
-        device_slug: str | None = None,
-        state_dir: Path | None = None,
-        cache_ledger: cli_cache.CliCacheLedger | None = None,
-        remote_getter=None,
-        sync_getter=None,
+        self, *, agent_id: str | None = None, device_slug: str | None = None,
+        state_dir: Path | None = None, cache_ledger: cli_cache.CliCacheLedger | None = None,
+        remote_getter=None, sync_getter=None,
     ):
         self._lock = threading.RLock()
         if agent_id is None:
@@ -1390,51 +1361,32 @@ class DesktopVaultSyncManager:
                 continue
             host_kind = entry.get("hostKind") if entry.get("hostKind") in ("cloud", "windows", "custom") else "custom"
             item: dict = {
-                "agentId": aid,
-                "title": str(entry.get("title") or aid)[:80],
-                "hostKind": host_kind,
+                "agentId": aid, "title": str(entry.get("title") or aid)[:80], "hostKind": host_kind,
                 "createdAt": normalize_utc_iso(entry.get("createdAt"), fallback=now_str),
                 "updatedAt": normalize_utc_iso(entry.get("updatedAt"), fallback=now_str),
             }
             if "deviceSlug" in entry:
                 item["deviceSlug"] = entry["deviceSlug"] if isinstance(entry["deviceSlug"], str) else None
             if "lastSeenAt" in entry:
-                item["lastSeenAt"] = (
-                    normalize_utc_iso(entry["lastSeenAt"], fallback=now_str)
-                    if entry["lastSeenAt"]
-                    else None
-                )
+                item["lastSeenAt"] = normalize_utc_iso(entry["lastSeenAt"], fallback=now_str) if entry["lastSeenAt"] else None
             cleaned_agents.append(item)
 
-        prev_self = next(
-            (a for a in (self._agents_registry.get("agents") or []) if isinstance(a, dict) and a.get("agentId") == self.agent_id),
-            None,
-        )
+        prev_self = next((a for a in (self._agents_registry.get("agents") or []) if isinstance(a, dict) and a.get("agentId") == self.agent_id), None)
         base_self = existing_self or prev_self or {}
         created_at = normalize_utc_iso(base_self.get("createdAt"), fallback=now_str)
         updated_at = now_str if (bump_time or not base_self.get("updatedAt")) else normalize_utc_iso(base_self.get("updatedAt"), fallback=now_str)
         last_seen = now_str if (bump_time or not base_self.get("lastSeenAt")) else normalize_utc_iso(base_self.get("lastSeenAt"), fallback=now_str)
-        self_meta = {
-            "agentId": self.agent_id,
+        cleaned_agents.append({
+            "agentId": self.agent_id, "hostKind": "windows", "deviceSlug": self.device_slug,
             "title": str(existing_self.get("title") if existing_self and existing_self.get("title") else self.registry_title)[:80],
-            "hostKind": "windows",
-            "deviceSlug": self.device_slug,
-            "createdAt": created_at,
-            "updatedAt": updated_at,
-            "lastSeenAt": last_seen,
-        }
-        cleaned_agents.append(self_meta)
+            "createdAt": created_at, "updatedAt": updated_at, "lastSeenAt": last_seen,
+        })
 
         default_id = doc.get("defaultAgentId")
         if not isinstance(default_id, str) or not ASSISTANT_AGENT_ID_RE.fullmatch(default_id):
             default_id = DEFAULT_CLOUD_AGENT_ID if any(a["agentId"] == DEFAULT_CLOUD_AGENT_ID for a in cleaned_agents) else self.agent_id
         doc_updated = now_str if bump_time else normalize_utc_iso(doc.get("updatedAt"), fallback=now_str)
-        return {
-            "version": 1,
-            "defaultAgentId": default_id,
-            "updatedAt": doc_updated,
-            "agents": cleaned_agents,
-        }
+        return {"version": 1, "defaultAgentId": default_id, "updatedAt": doc_updated, "agents": cleaned_agents}
 
     def touch_heartbeat(self, *, force: bool = False) -> None:
         with self._lock:
@@ -1575,10 +1527,14 @@ class DesktopVaultSyncManager:
                 incoming.get("compactSnapshotMsgId") != prev_snap and bool(incoming.get("compactSnapshotMsgId"))
             )
             remote_cleared = bool(self._session["messages"]) and not incoming["messages"]
+            if remote_cleared:
+                self._explicitly_cleared = True
             if newly_secret:
                 invalidate_session_snapshots(incoming)
+                incoming["interactEpoch"] = max(prev_epoch + 1, _safe_counter(incoming.get("interactEpoch"), 1))
             elif epoch_changed or remote_cleared:
                 incoming["cliSessions"] = {}
+                incoming["interactEpoch"] = max(prev_epoch + 1, _safe_counter(incoming.get("interactEpoch"), 1))
             self._session = incoming
             self._record_synced_secrets(self._session)
             self._save_local()
@@ -1671,19 +1627,14 @@ class DesktopVaultSyncManager:
                     ledger = vh_history.create_empty_ledger(vh_history.ledger_item_id(self.shareboard_key), "doc")
                 if not any(c.get("version") == to_version for c in ledger.get("commits", [])):
                     ledger = vh_history.append_commit_to_ledger(
-                        ledger,
-                        version=to_version,
-                        payload=latest_board,
+                        ledger, version=to_version, payload=latest_board,
                         updated_at=parse_utc_ms(latest_board.get("updatedAt")),
-                        writer=latest_board.get("updatedBy"),
-                        source_ref=latest_board.get("sourceRef"),
-                        summary=str(latest_board.get("lastSummary") or ""),
-                    )
+                        writer=latest_board.get("updatedBy"), source_ref=latest_board.get("sourceRef"),
+                        summary=str(latest_board.get("lastSummary") or ""))
                 base_ver = from_version
                 rec_base = vh_history.reconstruct_version(ledger, base_ver) if base_ver >= 1 else None
                 prev_text = rec_base[1].get("text", "") if rec_base else (
-                    self._board_prev_snapshot[1] if self._board_prev_snapshot[0] == from_version else ""
-                )
+                    self._board_prev_snapshot[1] if self._board_prev_snapshot[0] == from_version else "")
                 for c in ledger.get("commits", []):
                     cver = int(c.get("version") or 0)
                     if cver <= from_version or cver > to_version:
@@ -1693,46 +1644,27 @@ class DesktopVaultSyncManager:
                         continue
                     cur_text = rec[1].get("text", "")
                     commits_out.append({
-                        "version": cver,
-                        "createdAt": c.get("updatedAt"),
-                        "writer": c.get("writer"),
-                        "summary": c.get("summary") or "",
-                        "diff": compute_unified_doc_diff(prev_text, cur_text, base_ver, cver),
+                        "version": cver, "createdAt": c.get("updatedAt"), "writer": c.get("writer"),
+                        "summary": c.get("summary") or "", "diff": compute_unified_doc_diff(prev_text, cur_text, base_ver, cver),
                     })
-                    base_ver = cver
-                    prev_text = cur_text
+                    base_ver, prev_text = cver, cur_text
             except Exception:
                 commits_out = []
 
         if not commits_out:
             prev_text = self._board_prev_snapshot[1] if self._board_prev_snapshot[0] <= from_version else ""
             commits_out.append({
-                "version": to_version,
-                "createdAt": latest_board.get("updatedAt"),
-                "writer": latest_board.get("updatedBy"),
-                "summary": latest_board.get("lastSummary") or "外部更新态势板",
+                "version": to_version, "createdAt": latest_board.get("updatedAt"),
+                "writer": latest_board.get("updatedBy"), "summary": latest_board.get("lastSummary") or "外部更新态势板",
                 "diff": compute_unified_doc_diff(prev_text, latest_text, from_version, to_version),
             })
-        return {
-            "fromVersion": from_version,
-            "toVersion": to_version,
-            "commits": commits_out,
-            "latestText": latest_text,
-        }
+        return {"fromVersion": from_version, "toVersion": to_version, "commits": commits_out, "latestText": latest_text}
 
     # ---------------------------------------------------------------- 回合生命周期（准备上下文 → 执行 → 完结落盘推送）
 
     def prepare_turn(
-        self,
-        *,
-        route_kind: str,
-        config: dict,
-        chosen_model: str,
-        base_system_prompt: str,
-        user_text: str,
-        attachment_ids,
-        attachments_mod,
-        force_new_session: bool = False,
+        self, *, route_kind: str, config: dict, chosen_model: str, base_system_prompt: str,
+        user_text: str, attachment_ids, attachments_mod, force_new_session: bool = False,
     ) -> DesktopTurnPlan:
         self.poll_remote_if_signed_in()
         att_list, fallback_summaries = map_desktop_attachments(attachment_ids, attachments_mod)
@@ -1742,20 +1674,15 @@ class DesktopVaultSyncManager:
             self._ensure_loaded()
             if force_new_session:
                 self._session["cliSessions"] = {}
+                self._session["interactEpoch"] = _safe_counter(self._session.get("interactEpoch"), 1) + 1
                 self.cache_ledger.reconcile(self.agent_id, {})
 
             session = copy.deepcopy(self._session)
-            board = copy.deepcopy(self._shareboard)
-            board_ver = self._board_version
-            sysctx = copy.deepcopy(self._sysctx)
-            sysctx_ver = self._sysctx_version
+            board, board_ver = copy.deepcopy(self._shareboard), self._board_version
+            sysctx, sysctx_ver = copy.deepcopy(self._sysctx), self._sysctx_version
             last_seen_sysctx_ver = self._last_seen_sysctx_version
 
-        board_changes = self._build_board_external_changes(
-            session["lastSeenBoardVersion"],
-            board_ver,
-            board,
-        )
+        board_changes = self._build_board_external_changes(session["lastSeenBoardVersion"], board_ver, board)
         board_changes_xml = format_board_external_changes_block(board_changes)
 
         sysctx_text = str(sysctx.get("text") or "").strip()[:MAX_ASSISTANT_SYSCTX_CHARS]
@@ -1853,141 +1780,111 @@ class DesktopVaultSyncManager:
                     api_history.append({"role": m["role"], "content": [{"type": "text", "text": m_text}]})
 
         return DesktopTurnPlan(
-            route_id=route_id,
-            route_label=route_label,
-            route_source=route_source,
+            route_id=route_id, route_label=route_label, route_source=route_source,
             resume_session_id=resume_sid,
             system_prompt="\n\n".join(p for p in sys_parts if p),
             user_prompt="\n\n".join(p for p in user_parts if p),
             api_history_messages=api_history,
-            seen_board_version=board_ver,
-            seen_sysctx_version=sysctx_ver,
-            turn_attachments=att_list,
-            fallback_summaries=fallback_summaries,
+            seen_board_version=board_ver, seen_sysctx_version=sysctx_ver,
+            turn_attachments=att_list, fallback_summaries=fallback_summaries,
+            interact_epoch=_safe_counter(session.get("interactEpoch"), 1),
         )
 
     def complete_turn(
-        self,
-        *,
-        plan: DesktopTurnPlan,
-        user_text: str,
-        raw_assistant_text: str,
-        role: str = "user",
-        cli_kind: str = "api",
-        cli_session_id: str | None = None,
-        tool_calls: list[dict] | None = None,
-        error_text: str | None = None,
-        started_at_iso: str | None = None,
-        completed_at_iso: str | None = None,
+        self, *, plan: DesktopTurnPlan, user_text: str, raw_assistant_text: str,
+        role: str = "user", cli_kind: str = "api", cli_session_id: str | None = None,
+        tool_calls: list[dict] | None = None, error_text: str | None = None,
+        started_at_iso: str | None = None, completed_at_iso: str | None = None,
     ) -> dict:
         """回合结束时剥离 `<board_update>` 与 `<file_summary>`，写入结构化消息、推进 Board 与游标并触发加密同步。"""
-        start_iso = normalize_utc_iso(started_at_iso)
-        end_iso = normalize_utc_iso(completed_at_iso)
+        start_iso, end_iso = normalize_utc_iso(started_at_iso), normalize_utc_iso(completed_at_iso)
         run_id = f"run_{uuid.uuid4().hex[:16]}"
-        user_msg_id = f"msg_u_{uuid.uuid4().hex[:14]}"
-        asst_msg_id = f"msg_a_{uuid.uuid4().hex[:14]}"
+        user_msg_id, asst_msg_id = f"msg_u_{uuid.uuid4().hex[:14]}", f"msg_a_{uuid.uuid4().hex[:14]}"
 
         cleaned_text, board_update_text, board_summary = extract_board_updates(raw_assistant_text)
         cleaned_text, extracted_summaries = extract_file_summaries(cleaned_text, plan.turn_attachments)
 
-        # 合并模型显式输出的 <file_summary> 与桌面已读文本/图片附件的兜底摘要（#26）
         summary_by_id = {item["fileId"]: item["summary"] for item in extracted_summaries}
         for fid, fb_sum in plan.fallback_summaries.items():
             if fid not in summary_by_id and fb_sum:
                 summary_by_id[fid] = fb_sum
         allowed_fids = {a["fileId"] for a in plan.turn_attachments}
         final_file_summaries = normalize_file_summaries(
-            [{"fileId": k, "summary": v} for k, v in summary_by_id.items()],
-            allowed_ids=allowed_fids,
-        )
+            [{"fileId": k, "summary": v} for k, v in summary_by_id.items()], allowed_ids=allowed_fids)
         final_tool_calls = normalize_tool_calls(tool_calls or [])
 
-        user_msg = normalize_message(
-            {
-                "id": user_msg_id,
-                "runId": run_id,
-                "role": "user",
-                "content": user_text,
-                "route": plan.route_id,
-                "createdAt": start_iso,
-                "triggerSource": "schedule" if role == "system" else "user",
-                "attachments": plan.turn_attachments,
-            },
-            plan.route_id,
-            start_iso,
-        )
-        asst_msg = normalize_message(
-            {
-                "id": asst_msg_id,
-                "runId": run_id,
-                "role": "assistant",
-                "content": cleaned_text,
-                "route": plan.route_id,
-                "routeLabel": plan.route_label,
-                "routeSource": plan.route_source,
-                "status": "error" if error_text else "done",
-                "error": error_text,
-                "createdAt": start_iso,
-                "completedAt": end_iso,
-                "fileSummaries": final_file_summaries,
-                "toolCalls": final_tool_calls,
-            },
-            plan.route_id,
-            end_iso,
-        )
+        user_msg = normalize_message({
+            "id": user_msg_id, "runId": run_id, "role": "user", "content": user_text, "route": plan.route_id,
+            "createdAt": start_iso, "triggerSource": "schedule" if role == "system" else "user",
+            "attachments": plan.turn_attachments,
+        }, plan.route_id, start_iso)
+        asst_msg = normalize_message({
+            "id": asst_msg_id, "runId": run_id, "role": "assistant", "content": cleaned_text,
+            "route": plan.route_id, "routeLabel": plan.route_label, "routeSource": plan.route_source,
+            "status": "error" if error_text else "done", "error": error_text,
+            "createdAt": start_iso, "completedAt": end_iso,
+            "fileSummaries": final_file_summaries, "toolCalls": final_tool_calls,
+        }, plan.route_id, end_iso)
 
         dirty_keys = [self.session_key]
-        board_changed = False
-        auto_compacted = False
+        board_changed = auto_compacted = epoch_invalidated = orphan_cli_disposable = False
         with self._lock:
             self._ensure_loaded()
-            self._explicitly_cleared = False
-            self._session["selectedRoute"] = plan.route_id
-            if user_msg:
-                self._session["messages"].append(user_msg)
-            if asst_msg:
-                self._session["messages"].append(asst_msg)
+            current_epoch = _safe_counter(self._session.get("interactEpoch"), 1)
+            epoch_invalidated = current_epoch != plan.interact_epoch
+            cleared_mid_turn = epoch_invalidated and self._explicitly_cleared and not self._session["messages"]
 
-            if not error_text:
-                self._session["lastSeenBoardVersion"] = max(
-                    self._session["lastSeenBoardVersion"],
-                    plan.seen_board_version,
-                )
-                self._last_seen_sysctx_version = max(self._last_seen_sysctx_version, plan.seen_sysctx_version)
+            if not cleared_mid_turn:
+                self._explicitly_cleared = False
+                self._session["selectedRoute"] = plan.route_id
+                if user_msg:
+                    self._session["messages"].append(user_msg)
+                if asst_msg:
+                    self._session["messages"].append(asst_msg)
+                if self._session.get("compactSnapshotMsgId"):
+                    self._session["compactCursor"] = resolve_compact_cursor(self._session)
+                if not error_text and not epoch_invalidated:
+                    self._session["lastSeenBoardVersion"] = max(self._session["lastSeenBoardVersion"], plan.seen_board_version)
+                    self._last_seen_sysctx_version = max(self._last_seen_sysctx_version, plan.seen_sysctx_version)
 
-            if cli_kind in cli_cache.CLI_KINDS and cli_cache.is_valid_cli_session_id(cli_session_id) and not error_text:
-                prev_entry = self._session["cliSessions"].get(plan.route_id) or {}
-                prev_sid = prev_entry.get("sessionId")
-                prev_turns = _safe_counter(prev_entry.get("turnCount"), 0) if prev_sid == cli_session_id else 0
-                self._session["cliSessions"][plan.route_id] = {
-                    "route": plan.route_id,
-                    "sessionId": cli_session_id,
-                    "lastActiveAt": end_iso,
-                    "turnCount": prev_turns + 1,
-                    "lastSeenMessageId": asst_msg_id,
-                }
-                self.cache_ledger.record(self.agent_id, cli_kind, plan.route_id, cli_session_id)
-                if prev_sid and prev_sid != cli_session_id:
-                    self.cache_ledger.reconcile(self.agent_id, self._session["cliSessions"])
+            if cli_kind in cli_cache.CLI_KINDS:
+                if epoch_invalidated:
+                    # 轮次运行期间发生了保密切换 / 压缩晋升 / 清空：严禁写回旧世代 CLI 会话句柄，标记淘汰待锁外立即物理擦除
+                    for stale_sid in (cli_session_id, plan.resume_session_id):
+                        if cli_cache.is_valid_cli_session_id(stale_sid):
+                            self.cache_ledger.record(self.agent_id, cli_kind, plan.route_id, stale_sid, disposable=True)
+                elif error_text:
+                    active_sid = (self._session["cliSessions"].get(plan.route_id) or {}).get("sessionId")
+                    if cli_cache.is_valid_cli_session_id(cli_session_id) and cli_session_id != active_sid:
+                        self.cache_ledger.record(self.agent_id, cli_kind, plan.route_id, cli_session_id, disposable=True)
+                        orphan_cli_disposable = True
+                elif cli_cache.is_valid_cli_session_id(cli_session_id):
+                    prev_entry = self._session["cliSessions"].get(plan.route_id) or {}
+                    prev_sid = prev_entry.get("sessionId")
+                    prev_turns = _safe_counter(prev_entry.get("turnCount"), 0) if prev_sid == cli_session_id else 0
+                    self._session["cliSessions"][plan.route_id] = {
+                        "route": plan.route_id, "sessionId": cli_session_id, "lastActiveAt": end_iso,
+                        "turnCount": prev_turns + 1, "lastSeenMessageId": asst_msg_id,
+                    }
+                    self.cache_ledger.record(self.agent_id, cli_kind, plan.route_id, cli_session_id)
+                    if prev_sid and prev_sid != cli_session_id:
+                        self.cache_ledger.reconcile(self.agent_id, self._session["cliSessions"])
 
-            if board_update_text is not None and not error_text:
+            if board_update_text is not None and not error_text and not epoch_invalidated:
                 old_text = self._shareboard.get("text", "")
                 if board_update_text != old_text or not self._board_version:
                     self._board_prev_snapshot = (self._board_version, old_text)
-                    writer = {"kind": "assistant", "agentId": self.agent_id, "name": self.registry_title}
-                    source_ref = {"agentId": self.agent_id, "runId": run_id, "messageId": asst_msg_id}
                     self._shareboard = {
-                        "text": board_update_text[:MAX_ASSISTANT_SHAREBOARD_CHARS],
-                        "updatedAt": end_iso,
-                        "updatedBy": writer,
+                        "text": board_update_text[:MAX_ASSISTANT_SHAREBOARD_CHARS], "updatedAt": end_iso,
+                        "updatedBy": {"kind": "assistant", "agentId": self.agent_id, "name": self.registry_title},
                         "lastSummary": board_summary or "桌面助手更新态势板",
-                        "sourceRef": source_ref,
+                        "sourceRef": {"agentId": self.agent_id, "runId": run_id, "messageId": asst_msg_id},
                     }
                     self._local_board_dirty = True
                     board_changed = True
                     dirty_keys.insert(0, self.shareboard_key)
 
-            if not error_text:
+            if not error_text and not cleared_mid_turn:
                 auto_compacted = self._maybe_auto_compact_locked(end_iso)
             trim_session_history(self._session)
             self._session["updatedAt"] = end_iso
@@ -1996,22 +1893,21 @@ class DesktopVaultSyncManager:
                 dirty_keys.insert(0, ASSISTANT_AGENTS_KEY)
             self._save_local()
 
-        if auto_compacted:
+        cli_session_reset = auto_compacted or epoch_invalidated
+        if cli_session_reset:
             self._enforce_local_cli_cache_reset()
+        elif orphan_cli_disposable:
+            self.cache_ledger.drain()
 
         engine = self._sync_engine()
         if board_changed and board_summary and engine is not None and hasattr(engine, "set_next_summary"):
             engine.set_next_summary(self.shareboard_key, board_summary)
         self.mark_dirty(*dirty_keys)
         return {
-            "runId": run_id,
-            "userMessageId": user_msg_id,
-            "assistantMessageId": asst_msg_id,
-            "cleanedText": cleaned_text,
-            "boardUpdated": board_changed,
-            "boardSummary": board_summary,
-            "fileSummaries": final_file_summaries,
-            "toolCalls": final_tool_calls,
+            "runId": run_id, "userMessageId": user_msg_id, "assistantMessageId": asst_msg_id,
+            "cleanedText": cleaned_text, "boardUpdated": board_changed, "boardSummary": board_summary,
+            "fileSummaries": final_file_summaries, "toolCalls": final_tool_calls,
+            "epochInvalidated": epoch_invalidated, "cliSessionReset": cli_session_reset,
         }
 
     # ---------------------------------------------------------------- 压缩（compactSnapshotMsgId）、保密切换与清空

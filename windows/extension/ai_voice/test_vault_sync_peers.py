@@ -1224,6 +1224,114 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
         self.assertEqual(agent._chats["win-desktop"]["sessions"], {}, "自动压缩后桌面内存 sessions 必须同步清空")
         self.assertFalse(auto_cache_file.exists(), "自动压缩触发后必须立即物理擦除旧本地 CLI 缓存文件")
 
+    # ---------------------------------------------------------------- 10. 轮中 interactEpoch 失效防回写、API 局部消息列表隔离与 Windows NTFS Junction 擦除
+
+    def test_mid_turn_epoch_invalidation_isolated_api_messages_and_ntfs_junction_erase(self):
+        cfg_claude = {**ai_client.DEFAULTS, "route": "claude", "claudeModel": "sonnet"}
+        agent.open_chat("win-desktop")
+        agent.clear()
+
+        # 1) 先跑完第 1 轮，随后在第 2 轮 CLI 执行中途（prepare_turn 之后、complete_turn 之前）触发保密切换推进 interactEpoch：
+        #    旧世代产出的 cli_session_id 严禁写回 cliSessions 或桌面 sessions，不得写入污染 board_update，且磁盘缓存立即物理擦除
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": lambda _p, _s, on_event=None, **_k: (on_event({"type": "text", "text": "首轮敏感回复"}), "sid-r1")[1]}), \
+             patch.object(agent, "set_state"):
+            agent.send("首轮敏感提问 SECRET_PIN_7788", chat="win-desktop")
+            self._wait_turn()
+        r1_run_id = self.sync_mgr.get_session_snapshot()["messages"][0]["runId"]
+
+        tainted_cache_file = self.fake_home / ".claude" / "projects" / "p" / "sid-tainted-epoch.jsonl"
+
+        def slow_cli_with_mid_turn_reset(_p, _s, on_event=None, **_k):
+            tainted_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tainted_cache_file.write_text('{"leak":"SECRET_PIN_7788"}\n', encoding="utf-8")
+            agent.set_turn_secret(run_id=r1_run_id, secret=True, topic="个人财务咨询", chat="win-desktop")
+            on_event({"type": "text", "text": "次轮回答\n<board_update summary=\"污染\">不应落盘 SECRET_PIN_7788</board_update>"})
+            return "sid-tainted-epoch"
+
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": slow_cli_with_mid_turn_reset}), \
+             patch.object(agent, "set_state"):
+            agent.send("次轮并发提问", chat="win-desktop")
+            self._wait_turn()
+
+        post_snap = self.sync_mgr.get_session_snapshot()
+        self.assertEqual(post_snap["cliSessions"], {}, "轮中世代失效后严禁将旧世代 CLI sessionId 写回 cliSessions")
+        self.assertEqual(agent._chats["win-desktop"]["sessions"], {}, "轮中世代失效后桌面内存 sessions 严禁残留旧世代句柄")
+        self.assertFalse(tainted_cache_file.exists(), "轮中世代失效的冷启动 CLI 磁盘缓存文件必须立即物理删除")
+        _, board_after = self.sync_mgr.get_shareboard_snapshot()
+        self.assertNotIn("SECRET_PIN_7788", board_after.get("text", ""), "旧世代轮次产出的 <board_update> 不得写入公开态势板")
+
+        # 1b) 冷启动 CLI 轮次分配 sessionId 后中途异常退出（CliError 携带 session_id）：孤儿磁盘缓存必须立即清理
+        orphan_cache_file = self._seed_cli_file(".claude/projects/p/sid-orphan-crash.jsonl")
+
+        def crashing_cli(_p, _s, **_k):
+            raise agent.cli_runner.CliError("Claude Code 异常退出", session_id="sid-orphan-crash")
+
+        with patch.object(agent.ai_client, "load", return_value=cfg_claude), \
+             patch.object(agent.cli_runner, "find", return_value=Path("claude.exe")), \
+             patch.dict(agent.cli_runner.RUNNERS, {"claude": crashing_cli}), \
+             patch.object(agent, "set_state"):
+            agent.send("触发中途崩溃的提问", chat="win-desktop")
+            self._wait_turn()
+        self.assertFalse(orphan_cache_file.exists(), "中途失败的孤儿 CLI 会话文件必须立即物理清理")
+
+        # 2) API 路线多轮工具循环期间并发触发 _on_sync_security_reset 清空 chat['messages']：传给 run_agent 的局部列表不受影响
+        cfg_api = {**ai_client.DEFAULTS, "route": "api", "vendor": "openai", "baseUrl": "https://api.example.com/v1", "apiKey": "sk-test", "model": "gpt-5.4"}
+        observed_api_msgs: list[int] = []
+
+        def fake_run_agent(msgs, _sys, _tools, _exec, on_ev, _stop, _model):
+            self.assertIsNot(msgs, agent._chats["win-desktop"]["messages"], "同步主会话 API 路线必须使用独立局部消息列表")
+            before_len = len(msgs)
+            agent._on_sync_security_reset("win-desktop", self.sync_mgr.get_session_snapshot())
+            self.assertEqual(agent._chats["win-desktop"]["messages"], [])
+            observed_api_msgs.append(len(msgs))
+            self.assertEqual(len(msgs), before_len, "后台安全重置清空 chat['messages'] 不得破坏进行中的 API 请求列表")
+            on_ev({"type": "text", "text": "API 并发安全隔离回复"})
+
+        with patch.object(agent.ai_client, "load", return_value=cfg_api), \
+             patch.object(agent.ai_client, "run_agent", side_effect=fake_run_agent), \
+             patch.object(agent, "set_state"):
+            agent.send("测试 API 局部消息列表并发隔离", chat="win-desktop")
+            self._wait_turn()
+        self.assertTrue(observed_api_msgs and observed_api_msgs[0] >= 1)
+
+        # 3) Windows NTFS Junction 擦除兼容：当目录符号链接/联接点在 unlink() 抛 PermissionError（WinError 5）时自动退回 rmdir() 移除联接点且不删外部文件
+        outside_dir = self.fake_home.parent / "ntfs_junction_target"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        canary = outside_dir / "keep.txt"
+        canary.write_text("DO_NOT_TOUCH", encoding="utf-8")
+
+        junc_session_dir = self.fake_home / ".claude" / "file-history" / "sid-win-junc"
+        junc_session_dir.mkdir(parents=True, exist_ok=True)
+        (junc_session_dir / "normal.txt").write_text("cache", encoding="utf-8")
+        junc_link = junc_session_dir / "mounted_junction"
+        os.symlink(outside_dir, junc_link, target_is_directory=True)
+
+        orig_unlink = Path.unlink
+        orig_rmdir = Path.rmdir
+
+        def win_ntfs_unlink(p: Path, missing_ok: bool = False):
+            if p == junc_link:
+                raise PermissionError("[WinError 5] Access is denied")
+            return orig_unlink(p, missing_ok=missing_ok)
+
+        def win_ntfs_rmdir(p: Path):
+            if p == junc_link and os.path.islink(str(p)):
+                # 模拟 Windows RemoveDirectoryW 移除 NTFS junction 重解析点本身而不触碰目标目录
+                return orig_unlink(p)
+            return orig_rmdir(p)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=win_ntfs_unlink), \
+             patch.object(Path, "rmdir", autospec=True, side_effect=win_ntfs_rmdir):
+            cli_cache.erase_cli_session_files(self.fake_home, "claude", "sid-win-junc")
+
+        self.assertFalse(junc_session_dir.exists(), "含 Windows NTFS junction 的会话目录应被完整移除")
+        self.assertTrue(canary.is_file(), "NTFS junction 指向的外部目录文件严禁被删除")
+        self.assertEqual(canary.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
 
 if __name__ == "__main__":
     unittest.main()

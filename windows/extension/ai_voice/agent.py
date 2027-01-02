@@ -665,24 +665,26 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
         _emit(target, ev, inflight=True)
 
     def run_api():
-        if turn_plan is not None:
-            messages[:] = list(turn_plan.api_history_messages)
-        start = len(messages)
+        # 同步主会话使用局部独立消息列表，避免多轮工具调用期间后台安全重置清空共享 chat["messages"] 破坏请求结构
+        active_messages = list(turn_plan.api_history_messages) if turn_plan is not None else messages
+        start = len(active_messages)
         scene_contexts, scene_blocks, _ = _scene_route_payload(target, "api")
         user_body = turn_plan.user_prompt if turn_plan is not None else text
         eff_system = turn_plan.system_prompt if turn_plan is not None else system
         ctx_agent_id = sync_mgr.agent_id if sync_mgr is not None else f"ai-chat:{target['id']}"
-        messages.append({"role": "user", "content": scene_blocks + ([{"type": "text", "text": user_body}] if user_body else []) + extra})
+        active_messages.append({"role": "user", "content": scene_blocks + ([{"type": "text", "text": user_body}] if user_body else []) + extra})
         try:
             tool_context = {"agentId": ctx_agent_id, "conversationId": target["id"], "source": "api"}
             execute_tool = lambda name, arguments: mcp.execute(name, arguments, tool_context)
-            ai_client.run_agent(messages, eff_system, mcp.list_tools(), execute_tool, on_turn_event, stop, model or None)
+            ai_client.run_agent(active_messages, eff_system, mcp.list_tools(), execute_tool, on_turn_event, stop, model or None)
         except Exception:
-            # 出错的这一轮整个不要，免得下一句带着半截对话（工具已经改掉的内容照样保留）
-            del messages[start:]
+            if turn_plan is None:
+                # 纯本地会话：出错的这一轮整个不要，免得下一句带着半截对话（工具已经改掉的内容照样保留）
+                del active_messages[start:]
             raise
         _mark_scene_applied(scene_contexts, "api")
-        _close_round(messages)
+        if turn_plan is None:
+            _close_round(active_messages)
 
     def run_cli():
         scene = _scene_prompt(target).strip()
@@ -703,14 +705,25 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
                 mcp_server=mcp.stdio_server({"agentId": ctx_agent_id, "conversationId": target["id"]}),
                 images=scene_images + images, stop=stop, on_event=on_turn_event)
             if session:
-                sessions[route] = session
                 turn_cli_state["session_id"] = session
-                if ledger is not None and sync_mgr is not None:
+                if sync_mgr is None:
+                    sessions[route] = session
+                elif ledger is not None:
                     route_tag = turn_plan.route_id if turn_plan is not None else f"{route}:{chosen_model or 'default'}"
                     try:
                         ledger.record(sync_mgr.agent_id, route, route_tag, session, owner=owner_token)
                     except Exception:
                         pass
+        except cli_runner.CliError as err:
+            if getattr(err, "session_id", ""):
+                turn_cli_state["session_id"] = err.session_id
+                if sync_mgr is not None and ledger is not None:
+                    route_tag = turn_plan.route_id if turn_plan is not None else f"{route}:{chosen_model or 'default'}"
+                    try:
+                        ledger.record(sync_mgr.agent_id, route, route_tag, err.session_id, owner=owner_token)
+                    except Exception:
+                        pass
+            raise
         finally:
             if ledger is not None:
                 try:
@@ -769,6 +782,8 @@ def send(text="", view="table", model="", files=None, chat=None, role="user", _w
                     with _lock:
                         if target["log"] and target["log"][-1].get("role") == "assistant":
                             target["log"][-1]["text"] = outcome["cleanedText"]
+                        if turn_cli_state["session_id"] and not outcome.get("cliSessionReset") and not failed:
+                            sessions[route] = turn_cli_state["session_id"]
                 except Exception as sync_err:
                     print(f"[AI 对话同步] complete_turn failed: {sync_err}")
         finally:

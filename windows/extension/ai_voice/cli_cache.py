@@ -81,6 +81,27 @@ def _is_safe_within(target: Path, root: Path) -> bool:
     return resolved_target != resolved_root and resolved_target.is_relative_to(resolved_root)
 
 
+def _unlink_reparse_or_link(path: Path) -> None:
+    """安全移除符号链接或 Windows NTFS 目录联接点（junction）本身，绝不触碰其指向的目标目录内容。"""
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                path.rmdir()
+                return
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+    try:
+        path.unlink(missing_ok=True)
+    except (PermissionError, IsADirectoryError):
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+
+
 def _safe_remove(target: Path, root: Path) -> None:
     if not _is_safe_within(target, root):
         return
@@ -94,11 +115,11 @@ def _safe_remove(target: Path, root: Path) -> None:
                 child = dp / d
                 if _is_link_or_junction(child):
                     dirnames.remove(d)
-                    child.unlink(missing_ok=True)
+                    _unlink_reparse_or_link(child)
             for fn in filenames:
                 fp = dp / fn
-                if not _is_link_or_junction(fp):
-                    fp.unlink(missing_ok=True)
+                if _is_link_or_junction(fp):
+                    _unlink_reparse_or_link(fp)
                 else:
                     fp.unlink(missing_ok=True)
         shutil.rmtree(target, ignore_errors=False)
