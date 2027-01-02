@@ -1,7 +1,9 @@
 import type {
+  AssistantAgentMeta,
   AssistantAttachment,
   AssistantBackgroundState,
   AssistantBoardDoc,
+  AssistantHostKind,
   AssistantMessage,
   AssistantMessageStatus,
   AssistantRouteInfo,
@@ -26,9 +28,11 @@ import type {
 } from '@visuhive/assistant';
 
 export type {
+  AssistantAgentMeta,
   AssistantAttachment,
   AssistantBackgroundState,
   AssistantBoardDoc,
+  AssistantHostKind,
   AssistantMessage,
   AssistantMessageStatus,
   AssistantRouteInfo,
@@ -55,6 +59,7 @@ export interface AccountInfo {
 
 export interface WriterInfo {
   kind?: string;
+  agentId?: string;
   loginId?: string;
   name?: string;
 }
@@ -206,14 +211,38 @@ export interface AssistantMessagesPageInfo {
   limit: number;
 }
 
+export interface AssistantAgentInfo extends AssistantAgentMeta {
+  online: boolean;
+  runnerLastSeenAt: number | null;
+  activeRunsCount: number;
+  hasForegroundRun: boolean;
+}
+
+export interface AssistantAgentsResponse {
+  ok: true;
+  defaultAgentId: string;
+  updatedAt: string;
+  agents: AssistantAgentInfo[];
+}
+
+export interface MutateAssistantAgentResponse {
+  ok: true;
+  agent: AssistantAgentInfo;
+  defaultAgentId: string;
+  updatedAt: string;
+  agents: AssistantAgentInfo[];
+}
+
 export interface AssistantStateResponse {
   ok: true;
+  agentId?: string;
   session: AssistantSessionDoc;
   messagesPage?: AssistantMessagesPageInfo;
   hasMoreMessages?: boolean;
   totalMessages?: number;
   oldestMessageId?: string | null;
   board: AssistantBoardDoc;
+  sysctx?: AssistantBoardDoc;
   secretBoard?: AssistantBoardDoc;
   schedules?: AssistantScheduleItem[];
   schedulesUpdatedAt?: string;
@@ -308,7 +337,15 @@ export interface CompactAssistantResponse {
 export interface PutAssistantBoardResponse {
   ok: true;
   scope?: 'normal' | 'secret';
+  restoredFrom?: number;
   board: AssistantBoardDoc;
+}
+
+export interface PutAssistantSysctxResponse {
+  ok: true;
+  agentId: string;
+  restoredFrom?: number;
+  sysctx: AssistantBoardDoc;
 }
 
 export type ActiveTab = 'list' | 'view' | 'assistant';

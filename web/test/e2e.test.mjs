@@ -3173,7 +3173,8 @@ test('私密模式双 Tab 态势板 390×844：普通模式隐藏、双板独立
     await page.getByRole('button', { name: '态势板 (Board)' }).click();
     await page.locator('.assistant-board-modal').waitFor();
     assert.equal(await page.getByTestId('board-tab-secret').count(), 0);
-    assert.equal(await page.getByTestId('board-tab-normal').count(), 0);
+    assert.equal(await page.getByTestId('board-tab-normal').count(), 1);
+    assert.equal(await page.getByTestId('board-tab-sysctx').count(), 1);
     assert.equal(await page.locator('#assistant-board-input').inputValue(), 'public-board-initial-leaked');
     await page.getByRole('button', { name: '关闭' }).click();
 
@@ -3823,4 +3824,236 @@ test('助手：仅按当前 CLI 显隐 Gemini 额度；禁用项、Fast 和强�
   assert.equal(await page.locator('[data-msg-id="bare"] .strength').innerText(), '未记录');
   assert.equal(await page.locator('[data-msg-id="past"] .strength').innerText(), '中');
   assert.deepEqual(pageErrors, []);
+});
+
+test('E2E P7: 多长期助手创建与切换、SSE 隔离、桌面镜像与详细模式、ShareBoard/SysCtx 复用 HistoryDrawer Diff 与一键回滚', async () => {
+  const world = await startAiDeskWorld({ staticDir: DIST_DIR });
+  world.vault.seed('assistant_agents.json', {
+    version: 1,
+    defaultAgentId: 'cloud-main',
+    updatedAt: '2026-12-30T10:00:00Z',
+    agents: [
+      {
+        agentId: 'cloud-main',
+        title: '云端助手',
+        hostKind: 'cloud',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-30T10:00:00Z',
+      },
+      {
+        agentId: 'win-desktop',
+        title: 'Windows 桌面',
+        hostKind: 'windows',
+        deviceSlug: 'work-pc',
+        createdAt: '2026-12-10T00:00:00Z',
+        updatedAt: '2026-12-30T09:50:00Z',
+        lastSeenAt: '2026-12-30T09:49:00Z',
+      },
+    ],
+  });
+  world.vault.seed('assistant_session_cloud-main.json', {
+    messages: [
+      { id: 'cm_u1', runId: 'rcm1', role: 'user', content: '主助手专属普通对话', createdAt: '2026-12-30T08:00:00Z' },
+      { id: 'cm_a1', runId: 'rcm1', role: 'assistant', content: '主助手回复内容', status: 'done', createdAt: '2026-12-30T08:00:05Z' },
+    ],
+  });
+  world.vault.seed('assistant_session_win-desktop.json', {
+    messages: [
+      { id: 'wd_u1', runId: 'rwd1', role: 'user', content: '桌面助手帮我整理本地报表', createdAt: '2026-12-30T09:00:00Z' },
+      {
+        id: 'wd_a1',
+        runId: 'rwd1',
+        role: 'assistant',
+        content: '已整理完成并上传摘要。',
+        status: 'done',
+        createdAt: '2026-12-30T09:00:08Z',
+        toolCalls: [{ id: 'tc_win_1', name: 'excel_summarize', status: 'ok', durationMs: 320, summary: '汇总 Q4 报表' }],
+        fileSummaries: [{ fileId: 'file_win_q4', summary: 'Q4 营收增长 18%，成本下降 4%' }],
+      },
+      {
+        id: 'wd_sec_u',
+        runId: 'rwd_sec',
+        role: 'user',
+        content: '桌面私密对话明文_ONLY_SECRET',
+        secret: true,
+        redactedContent: '[保密提问：个人财务咨询]',
+        createdAt: '2026-12-30T09:10:00Z',
+      },
+    ],
+  });
+  world.vault.seed('assistant_secretboard_win-desktop.json', {
+    text: '桌面私密板机密_NEVER_LEAK',
+    updatedAt: '2026-12-30T09:11:00Z',
+  });
+
+  const { context, page, consoleErrors, pageErrors, externalRequests } = await createMobileContext(world);
+
+  async function runnerPost(ep, payload) {
+    const res = await fetch(`${world.bffOrigin}/api/ai-desk/assistant/${ep}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${world.mcpKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(res.ok, true, await res.clone().text());
+    return res.json();
+  }
+
+  try {
+    page.setDefaultTimeout(6000);
+    await page.goto(`${world.bffOrigin}/ai-desk/assistant`, { waitUntil: 'networkidle' });
+
+    // 1. 顶栏助手切换栏可见 cloud-main 与 win-desktop，无横向溢出
+    await page.getByTestId('assistant-agent-bar').waitFor();
+    await page.getByTestId('agent-tab-cloud-main').waitFor();
+    await page.getByTestId('agent-tab-win-desktop').waitFor();
+    await page.getByText('主助手专属普通对话').waitFor();
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth),
+      false,
+      '390px 视口下助手切换栏不应引发横向溢出',
+    );
+
+    // 2. 切到 Windows 桌面镜像：显示镜像横幅、禁用发送、开启详细模式可见桌面 toolCalls 与 fileSummaries
+    const winStream = page.waitForResponse((r) => r.url().includes('/assistant/stream') && r.url().includes('agentId=win-desktop'));
+    await page.getByTestId('agent-tab-win-desktop').click();
+    await winStream;
+    await page.getByTestId('desktop-mirror-banner').waitFor();
+    await page.getByText('桌面助手帮我整理本地报表').waitFor();
+    assert.equal(await page.getByText('主助手专属普通对话').count(), 0);
+    assert.equal(await page.locator('#assistant-message-input').isDisabled(), true);
+    assert.equal(await page.locator('.assistant-send-btn').isDisabled(), true);
+
+    // 开启 #29 详细模式查看桌面端上传的 toolCalls 与 fileSummaries
+    await settings(page);
+    await page.getByTestId('assistant-detail-mode-toggle').click();
+    const detailPanel = page.locator('[data-msg-id="wd_a1"] [data-testid="assistant-detail-panel"]');
+    await detailPanel.waitFor();
+    await detailPanel.locator('summary').click();
+    await detailPanel.getByText('excel_summarize').waitFor();
+    await detailPanel.getByText('Q4 营收增长 18%，成本下降 4%').waitFor();
+
+    // 在 win-desktop 开启私密模式看到私密原文，切回 cloud-main 时立即退出私密模式并清空私密态
+    const winSecretStream = page.waitForResponse((r) => r.url().includes('/assistant/stream?includeSecret=1') && r.url().includes('agentId=win-desktop'));
+    await settings(page);
+    await page.getByTestId('secret-mode').click();
+    await winSecretStream;
+    await page.getByText('桌面私密对话明文_ONLY_SECRET').waitFor();
+
+    const mainStreamBack = page.waitForResponse((r) => r.url().includes('/assistant/stream') && r.url().includes('agentId=cloud-main') && !r.url().includes('includeSecret=1'));
+    await page.getByTestId('agent-tab-cloud-main').click();
+    await mainStreamBack;
+    await page.getByText('主助手专属普通对话').waitFor();
+    assert.doesNotMatch(await page.content(), /桌面私密对话明文_ONLY_SECRET|桌面私密板机密_NEVER_LEAK/);
+
+    // 3. 创建第 2 个云端长期助手（cloud-research），验证 SSE 隔离与实时对话
+    await page.getByTestId('agent-create-btn').click();
+    await page.getByTestId('create-agent-modal').waitFor();
+    await page.locator('#new-agent-title-input').fill('科研助手');
+    await page.locator('#new-agent-id-input').fill('cloud-research');
+    const researchStream = page.waitForResponse((r) => r.url().includes('/assistant/stream') && r.url().includes('agentId=cloud-research'));
+    await page.getByTestId('create-agent-submit-btn').click();
+    await researchStream;
+    await page.getByTestId('agent-tab-cloud-research').waitFor();
+    assert.equal(await page.getByText('主助手专属普通对话').count(), 0);
+
+    // 为 cloud-research 上报在线 Runner 并验证端到端发消息与 SSE 流式回复
+    await runnerPost('runner/poll', {
+      agentId: 'cloud-research',
+      timeoutMs: 0,
+      runnerInfo: {
+        routes: [{ id: DEFAULT_ASSISTANT_ROUTE, cli: 'opencode', model: 'deepseek/deepseek-flash', effort: 'high', label: 'DeepSeek V4 Flash · high', provider: 'OpenCode', default: true, verified: true, available: true }],
+      },
+    });
+    await page.locator('#assistant-message-input:enabled').fill('科研助手测试消息');
+    await page.locator('.assistant-send-btn:enabled').click();
+    await page.getByText('科研助手测试消息').waitFor();
+
+    const { job } = await runnerPost('runner/poll', { agentId: 'cloud-research', timeoutMs: 0 });
+    assert.equal(job.agentId, 'cloud-research');
+    await runnerPost('runner/complete', {
+      agentId: 'cloud-research',
+      runId: job.runId,
+      runGrant: job.runGrant,
+      status: 'done',
+      content: '科研助手已回复！',
+      routeUsed: DEFAULT_ASSISTANT_ROUTE,
+    });
+    await page.getByText('科研助手已回复！').waitFor();
+
+    // 4. 在 cloud-research 中编辑 ShareBoard（v1 -> v2）并通过 HistoryDrawer 查看 Diff 与一键恢复到 v1
+    await settings(page);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.locator('.assistant-board-modal').waitFor();
+    await page.locator('#assistant-board-input').fill('科研目标 v1\n基线实验');
+    await page.locator('#assistant-board-summary-input').fill('创建初版目标');
+    await page.getByRole('button', { name: '保存态势板' }).click();
+    await page.locator('.assistant-board-modal').waitFor({ state: 'hidden' });
+
+    await settings(page);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.locator('#assistant-board-input').fill('科研目标 v2\n基线实验\n补充消融实验');
+    await page.locator('#assistant-board-summary-input').fill('补充消融');
+    await page.getByRole('button', { name: '保存态势板' }).click();
+    await page.locator('.assistant-board-modal').waitFor({ state: 'hidden' });
+
+    await settings(page);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-history-btn').click();
+    const drawer = page.getByTestId('history-drawer');
+    await drawer.waitFor();
+    await drawer.getByTestId('doc-diff-view').waitFor();
+    assert.match(await drawer.getByTestId('doc-diff-view').innerText(), /补充消融实验/);
+    // 点击「恢复到此版本」->「确认恢复」将 ShareBoard 恢复为 v1（写入新 v3）
+    await drawer.getByRole('button', { name: '恢复到此版本' }).click();
+    await drawer.getByRole('button', { name: '确认恢复' }).click();
+    await drawer.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), '科研目标 v1\n基线实验');
+    assert.equal(world.vault.readDecrypted('assistant_shareboard_cloud-research.json').text, '科研目标 v1\n基线实验');
+    assert.equal(world.vault.getMeta('assistant_shareboard_cloud-research.json').version, 3);
+
+    // 5. 切到「私有设定 (SystemContext)」Tab：编辑 v1 -> v2 并通过 HistoryDrawer 查看 Diff 与一键回滚到 v1
+    await page.getByTestId('board-tab-sysctx').click();
+    await page.locator('#assistant-board-input').fill('设定 v1：仅用中文回复');
+    await page.locator('#assistant-board-summary-input').fill('初版私有设定');
+    await page.getByRole('button', { name: '保存私有设定' }).click();
+    await page.locator('.assistant-board-modal').waitFor({ state: 'hidden' });
+
+    await settings(page);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-tab-sysctx').click();
+    await page.locator('#assistant-board-input').fill('设定 v2：改用英文并输出公式');
+    await page.locator('#assistant-board-summary-input').fill('改英文设定');
+    await page.getByRole('button', { name: '保存私有设定' }).click();
+    await page.locator('.assistant-board-modal').waitFor({ state: 'hidden' });
+
+    await settings(page);
+    await page.getByRole('button', { name: '态势板 (Board)' }).click();
+    await page.getByTestId('board-tab-sysctx').click();
+    await page.getByTestId('board-history-btn').click();
+    await drawer.waitFor();
+    await drawer.getByTestId('doc-diff-view').waitFor();
+    assert.match(await drawer.getByTestId('doc-diff-view').innerText(), /改用英文并输出公式/);
+    await drawer.getByRole('button', { name: '恢复到此版本' }).click();
+    await drawer.getByRole('button', { name: '确认恢复' }).click();
+    await drawer.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#assistant-board-input').inputValue(), '设定 v1：仅用中文回复');
+    assert.equal(world.vault.readDecrypted('assistant_sysctx_cloud-research.json').text, '设定 v1：仅用中文回复');
+    assert.equal(world.vault.getMeta('assistant_sysctx_cloud-research.json').version, 3);
+    await page.getByRole('button', { name: '关闭' }).click();
+
+    // 验证 cloud-main 对话记录毫发无损，严格隔离
+    await page.getByTestId('agent-tab-cloud-main').click();
+    await page.getByText('主助手专属普通对话').waitFor();
+    assert.equal(await page.getByText('科研助手已回复！').count(), 0);
+
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+    await world.close();
+  }
 });

@@ -30,6 +30,10 @@ import {
 } from './schedule-tools.mjs';
 
 import { readAssistantHistory } from './assistant-history.mjs';
+import {
+  visuhiveAssistantPeersListTool,
+  visuhiveAssistantPeerBoardReadTool,
+} from './peer-tools.mjs';
 import { defineTool, ToolError } from 'visuhive-mcp';
 
 export const visuhiveAssistantHistoryTool = defineTool({
@@ -57,6 +61,7 @@ export const visuhiveAssistantHistoryTool = defineTool({
 export const ASSISTANT_INSTRUCTIONS =
   '这是用户自己的记事本 / 笔记、加密文件、独立 AI 长期记忆空间与计划任务表（VisuHive AI Desk）。'
   + '按需回查过去的对话（含压缩前）使用 visuhive_assistant_history，禁止读取 CLI 私有会话。'
+  + '跨长期助手协作时，可用 visuhive_assistant_peers_list 列出同账号下全部长期助手，并用 visuhive_assistant_peer_board_read 只读查看对方公开态势板（ShareBoard，不含私有设定与私密板），或传入对方 agentId 调用 visuhive_assistant_history 读取对方脱敏历史。'
   + '用户说「我的记事本」「我的笔记」「我记的」时指普通记事本：先用 visuhive_notebook_list 查看清单拿到 id，再用 visuhive_notebook_read 阅读；'
   + '跨文档查看最近改动及精确改动行号/表格行范围（类似 git log -n N -p）时，直接调用 visuhive_notebook_recent_changes；'
   + '查看单篇修改历史或对比任意两版差异用 visuhive_notebook_history 与 visuhive_notebook_diff（支持跨超过 50 版的早期历史无损还原）；'
@@ -112,6 +117,8 @@ export function createAssistantPlugin(options = {}) {
       visuhiveMemoryWriteTool,
       visuhiveMemoryDeleteTool,
       visuhiveAssistantHistoryTool,
+      visuhiveAssistantPeersListTool,
+      visuhiveAssistantPeerBoardReadTool,
       visuhiveScheduleListTool,
       visuhiveScheduleCreateTool,
       visuhiveScheduleUpdateTool,
@@ -240,6 +247,16 @@ export {
   rejectSecretAccessRequest,
   revokeSecretAccessTicket,
 } from './secret-access.mjs';
+export {
+  ASSISTANT_AGENTS_KEY,
+  DEFAULT_ASSISTANT_AGENT_ID,
+  MAX_ASSISTANT_AGENTS,
+  assertValidPeerAgentId,
+  listAssistantPeers,
+  readPeerShareboard,
+  visuhiveAssistantPeersListTool,
+  visuhiveAssistantPeerBoardReadTool,
+} from './peer-tools.mjs';
 export { createVaultClient, vaultSession, VaultError, Conflict, Unreadable } from './vault.mjs';
 export { seal, unseal, canonical, KeyMismatch, Corrupt } from './crypto.mjs';
 export {

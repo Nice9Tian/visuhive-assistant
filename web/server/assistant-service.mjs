@@ -18,7 +18,11 @@ import {
   LEGACY_ASSISTANT_ROUTES,
   DEFAULT_SCHEDULE_TZ,
   MAX_ASSISTANT_ATTACHMENTS,
+  MAX_ASSISTANT_AGENTS,
+  MAX_ASSISTANT_AGENT_TITLE_CHARS,
+  MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS,
   MAX_ASSISTANT_SHAREBOARD_CHARS,
+  MAX_ASSISTANT_SYSCTX_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
   MAX_ASSISTANT_SCHEDULES,
   MAX_SCHEDULE_INTERVAL_MINUTES,
@@ -31,7 +35,10 @@ import {
   assistantSessionKey,
   assistantShareboardKey,
   assistantSecretboardKey,
+  assistantSysctxKey,
+  isAssistantHostKind,
   normalizeAssistantAgentId,
+  normalizeAssistantAgentsRegistry,
   normalizeAssistantSessionDoc,
   normalizeTrackedBoardDoc,
   createEmptyAssistantSchedules,
@@ -265,6 +272,7 @@ export function createAssistantService({
         boardLocks: {
           normal: Promise.resolve(),
           secret: Promise.resolve(),
+          sysctx: Promise.resolve(),
         },
         claimLock: Promise.resolve(),
       };
@@ -518,12 +526,50 @@ export function createAssistantService({
     }
   }
 
+  function normalizeInternalBoardScope(raw) {
+    if (raw === 'sysctx') return 'sysctx';
+    return normalizeBoardScope(raw);
+  }
+
+  function formatBoardHistoryWho(writer) {
+    if (!writer || typeof writer !== 'object') return '未记录';
+    const name = typeof writer.name === 'string' && writer.name.trim() ? writer.name.trim() : '';
+    const agentId = typeof writer.agentId === 'string' && writer.agentId.trim() ? writer.agentId.trim() : '';
+    const kind = typeof writer.kind === 'string' && writer.kind.trim() ? writer.kind.trim() : '';
+    if (kind === 'assistant' && agentId) {
+      return name ? `${name} (${agentId})` : `助手 (${agentId})`;
+    }
+    if (kind === 'migration') return '系统迁移';
+    if (name && agentId) return `${name} (${agentId})`;
+    if (name) return name;
+    if (agentId) return agentId;
+    if (typeof writer.loginId === 'string' && writer.loginId.trim()) return writer.loginId.trim();
+    return kind || '未记录';
+  }
+
+  function formatLedgerHistoryEntries(ledger) {
+    return [...(ledger?.commits || [])]
+      .sort((a, b) => b.version - a.version)
+      .map((c) => ({
+        version: c.version,
+        updatedAt: c.updatedAt ?? null,
+        writer: c.writer ?? null,
+        who: formatBoardHistoryWho(c.writer),
+        summary: c.summary || '历史同步快照',
+        deleted: false,
+        source: 'ledger',
+        ...(c.sourceRef ? { sourceRef: c.sourceRef } : {}),
+      }));
+  }
+
   // Vault data keys include .json (and use that exact AAD); ledger item ids do not.
   function boardStore(auth, scope = 'normal') {
-    const normalizedScope = normalizeBoardScope(scope);
+    const normalizedScope = normalizeInternalBoardScope(scope);
     const key = normalizedScope === 'secret'
       ? assistantSecretboardKey(auth.agentId)
-      : assistantShareboardKey(auth.agentId);
+      : normalizedScope === 'sysctx'
+        ? assistantSysctxKey(auth.agentId)
+        : assistantShareboardKey(auth.agentId);
     const itemId = key.slice(0, -'.json'.length);
     const store = makeBffHistoryStore(auth);
     return {
@@ -534,7 +580,7 @@ export function createAssistantService({
   }
 
   function withBoardLock(auth, fn, scope = 'normal') {
-    const normalizedScope = normalizeBoardScope(scope);
+    const normalizedScope = normalizeInternalBoardScope(scope);
     const bucket = getBucket(auth);
     const next = bucket.boardLocks[normalizedScope].then(() => fn(boardStore(auth, normalizedScope)));
     bucket.boardLocks[normalizedScope] = next.catch(() => {});
@@ -597,7 +643,11 @@ export function createAssistantService({
     }
     if (snap.exists && typeof snap.payload?.text !== 'string' && typeof snap.payload?.content !== 'string') {
       throw new VaultUnreadableError(
-        store.scope === 'secret' ? 'Assistant 私密态势板文档格式异常。' : 'Assistant 态势板文档格式异常。',
+        store.scope === 'secret'
+          ? 'Assistant 私密态势板文档格式异常。'
+          : store.scope === 'sysctx'
+            ? 'Assistant 私有设定文档格式异常。'
+            : 'Assistant 态势板文档格式异常。',
         'corrupt',
       );
     }
@@ -669,7 +719,7 @@ export function createAssistantService({
     return { fromVersion, toVersion, commits, latestText: board.text };
   }
 
-  async function jobBoard(auth, bucket, session, { includeSecret = false } = {}) {
+  async function jobBoard(auth, bucket, session, { includeSecret = false, includeSysctx = false } = {}) {
     const fields = await withBoardLock(auth, async store => {
       const board = await loadBoard(auth, store);
       if (bucket.migrationAligned) session.lastSeenBoardVersion = Math.max(1, session.lastSeenBoardVersion);
@@ -679,6 +729,18 @@ export function createAssistantService({
       if (changes) result.boardExternalChanges = changes;
       return result;
     }, 'normal');
+
+    if (includeSysctx) {
+      const sysctxFields = await withBoardLock(auth, async store => {
+        const sysctx = await loadBoard(auth, store);
+        const fromVersion = Number(session.lastSeenSysctxVersion) || 0;
+        const changes = await buildBoardExternalChanges(store, sysctx, fromVersion);
+        const result = { sysctx };
+        if (changes) result.sysctxExternalChanges = changes;
+        return result;
+      }, 'sysctx');
+      Object.assign(fields, sysctxFields);
+    }
 
     if (includeSecret) {
       const secretFields = await withBoardLock(auth, async store => {
@@ -1044,7 +1106,7 @@ export function createAssistantService({
         // previous secrets. A one-shot job gets its own input via userMessage
         // and an ordinary history projection (including on retry/restart).
         const oneShot = isSecret && Boolean(candidate.oneShot || userMsg?.oneShot);
-        const fields = await jobBoard(auth, bucket, session, { includeSecret: isSecret && !oneShot });
+        const fields = await jobBoard(auth, bucket, session, { includeSecret: isSecret && !oneShot, includeSysctx: true });
         const schedules = await readActiveSchedulesForRunner(auth);
         candidate.status = 'running';
         candidate.claimedAt = nowIso;
@@ -1083,6 +1145,7 @@ export function createAssistantService({
         clearLiveRun(bucket, claimedTurn.runId);
         bucket.liveRuns.set(claimedTurn.runId, {
           boardVersion: sessionOutcome.fields.board.version,
+          ...(sessionOutcome.fields.sysctx ? { sysctxVersion: sessionOutcome.fields.sysctx.version } : {}),
           ...(claimedTurn.secret && !claimedTurn.oneShot && sessionOutcome.fields.secretBoard
             ? { secretBoardVersion: sessionOutcome.fields.secretBoard.version }
             : {}),
@@ -1561,6 +1624,12 @@ export function createAssistantService({
           if (acknowledged !== undefined) {
             session.lastSeenBoardVersion = Math.max(session.lastSeenBoardVersion, updatedBoard?.version ?? acknowledged);
           }
+          if (status === 'done' && live?.sysctxVersion !== undefined) {
+            session.lastSeenSysctxVersion = Math.max(
+              Number(session.lastSeenSysctxVersion) || 0,
+              live.sysctxVersion,
+            );
+          }
           if (acknowledgedSecret !== undefined) {
             session.lastSeenSecretBoardVersion = Math.max(
               Number(session.lastSeenSecretBoardVersion) || 0,
@@ -1854,7 +1923,7 @@ export function createAssistantService({
           // Recheck on CAS retries; a new Interact may have won the race.
           if (foreground(session)) return { skipWrite: true };
           promote(session);
-          const fields = await jobBoard(auth, bucket, session);
+          const fields = await jobBoard(auth, bucket, session, { includeSysctx: true });
           const route = scheduleRoute(bucket, target.route, session.selectedRoute);
           const routeLabel = getAssistantRouteLabel(route, effectiveRoutes);
           const statusDetail = `正在执行计划任务「${target.title}」…`;
@@ -1912,6 +1981,7 @@ export function createAssistantService({
         clearLiveRun(bucket, runId);
         bucket.liveRuns.set(runId, {
           boardVersion: sessionOutcome.fields.board.version,
+          ...(sessionOutcome.fields.sysctx ? { sysctxVersion: sessionOutcome.fields.sysctx.version } : {}),
           grant: newId('grant'), pageIds: new Set(), synced: sessionOutcome.session.pendingContextSync,
           runId,
           kind: 'turn',
@@ -2128,8 +2198,9 @@ export function createAssistantService({
       await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       // Migrate normal board before reading session so lastSeenBoardVersion is already aligned.
       const board = await readBoardSafe(auth, 'normal');
-      const [secretBoard, sessionSnap, schedulesSnap] = await Promise.all([
+      const [secretBoard, sysctx, sessionSnap, schedulesSnap] = await Promise.all([
         includeSecret ? readBoardSafe(auth, 'secret') : Promise.resolve(null),
+        readBoardSafe(auth, 'sysctx'),
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
@@ -2141,6 +2212,7 @@ export function createAssistantService({
       };
       return {
         ok: true,
+        agentId: auth.agentId,
         session: pagedSession,
         messagesPage: {
           hasMore: page.hasMore,
@@ -2152,6 +2224,7 @@ export function createAssistantService({
         totalMessages: page.total,
         oldestMessageId: page.oldestMessageId,
         board,
+        sysctx,
         ...(includeSecret && secretBoard ? { secretBoard } : {}),
         schedules: schedulesSnap.doc.items,
         schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
@@ -2197,8 +2270,9 @@ export function createAssistantService({
       await withClaimLock(bucket, () => finalizeTimedOutCancellations(auth, bucket));
       // Migrate normal board before reading session so lastSeenBoardVersion is already aligned.
       const board = await readBoardSafe(auth, 'normal');
-      const [secretBoard, sessionSnap, schedulesSnap] = await Promise.all([
+      const [secretBoard, sysctx, sessionSnap, schedulesSnap] = await Promise.all([
         includeSecret ? readBoardSafe(auth, 'secret') : Promise.resolve(null),
+        readBoardSafe(auth, 'sysctx'),
         readSessionSafe(auth),
         readSchedulesSafe(auth),
       ]);
@@ -2211,6 +2285,7 @@ export function createAssistantService({
       return {
         bucket,
         payload: {
+          agentId: auth.agentId,
           session: pagedSession,
           messagesPage: {
             hasMore: page.hasMore,
@@ -2222,6 +2297,7 @@ export function createAssistantService({
           totalMessages: page.total,
           oldestMessageId: page.oldestMessageId,
           board,
+          sysctx,
           ...(includeSecret && secretBoard ? { secretBoard } : {}),
           schedules: schedulesSnap.doc.items,
           schedulesUpdatedAt: schedulesSnap.doc.updatedAt,
@@ -3105,6 +3181,287 @@ export function createAssistantService({
     sendJson(res, 200, result);
   }
 
+  function enrichAgentsWithRuntime(accountId, registry) {
+    const nowMs = now();
+    const accountBuckets = accounts.get(accountId);
+    return registry.agents.map((meta) => {
+      const bucket = accountBuckets?.get(meta.agentId);
+      const runnerLastSeenAt = bucket?.runnerState.lastSeenAt || 0;
+      const online = runnerLastSeenAt > 0 && (nowMs - runnerLastSeenAt) < runnerOnlineWindowMs;
+      const activeRunsCount = bucket ? bucket.liveRuns.size : 0;
+      const hasForegroundRun = Boolean(
+        bucket && [...bucket.liveRuns.values()].some((l) => l.kind === 'turn' && !l.bgId),
+      );
+      const persistedSeenMs = meta.lastSeenAt ? Date.parse(meta.lastSeenAt) : NaN;
+      const latestSeenMs = Math.max(
+        Number.isFinite(persistedSeenMs) ? persistedSeenMs : 0,
+        runnerLastSeenAt,
+      );
+      return {
+        ...meta,
+        lastSeenAt: latestSeenMs > 0 ? new Date(latestSeenMs).toISOString() : null,
+        online,
+        runnerLastSeenAt: runnerLastSeenAt > 0 ? runnerLastSeenAt : null,
+        activeRunsCount,
+        hasForegroundRun,
+      };
+    });
+  }
+
+  async function readAgentsRegistrySafe(baseAuth) {
+    const defaultAuth = { ...baseAuth, agentId: DEFAULT_ASSISTANT_AGENT_ID };
+    await ensureDefaultAgent(defaultAuth);
+    const store = makeBffHistoryStore(defaultAuth);
+    const snap = await store.read(ASSISTANT_AGENTS_KEY);
+    if (snap.exists && !Array.isArray(snap.payload?.agents)) {
+      throw new VaultUnreadableError('Assistant 注册表格式异常。', 'corrupt');
+    }
+    const nowIso = new Date(now()).toISOString();
+    const registry = normalizeAssistantAgentsRegistry(snap.payload, nowIso);
+    return { version: snap.version, exists: snap.exists, registry };
+  }
+
+  async function updateAgentsRegistryWithRetry(baseAuth, mutator, maxAttempts = 4) {
+    const defaultAuth = { ...baseAuth, agentId: DEFAULT_ASSISTANT_AGENT_ID };
+    const store = makeBffHistoryStore(defaultAuth);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const snap = await readAgentsRegistrySafe(baseAuth);
+      const working = structuredClone(snap.registry);
+      const outcome = mutator(working);
+      if (outcome && outcome.skipWrite) {
+        return { version: snap.version, registry: working, ...outcome };
+      }
+      working.version = 1;
+      working.updatedAt = new Date(now()).toISOString();
+      try {
+        const putRes = await store.write(ASSISTANT_AGENTS_KEY, snap.version, working);
+        return { version: putRes.version, registry: working, ...(outcome || {}) };
+      } catch (err) {
+        if (err instanceof VaultConflictError && attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new HttpError(409, 'conflict', '助手注册表并发更新冲突，请重试。');
+  }
+
+  function cleanAgentTitle(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  }
+
+  function generateAgentId(hostKind, existingIds) {
+    const prefix = hostKind === 'windows' ? 'win' : hostKind === 'custom' ? 'agent' : 'cloud';
+    for (let i = 0; i < 16; i++) {
+      const candidate = `${prefix}-${randomBytes(4).toString('hex')}`;
+      if (!existingIds.has(candidate)) return candidate;
+    }
+    return `${prefix}-${randomBytes(6).toString('hex')}`;
+  }
+
+  async function handleGetAgents(req, res) {
+    const sessionToken = requireSessionToken(req);
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const { registry } = await readAgentsRegistrySafe(baseAuth);
+      return {
+        ok: true,
+        defaultAgentId: registry.defaultAgentId,
+        updatedAt: registry.updatedAt,
+        agents: enrichAgentsWithRuntime(baseAuth.account.id, registry),
+      };
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleCreateAgent(req, res) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 32 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    const title = cleanAgentTitle(body.title);
+    if (!title || title.length > MAX_ASSISTANT_AGENT_TITLE_CHARS) {
+      throw new HttpError(400, 'bad-title', `助手名称必须非空且不超过 ${MAX_ASSISTANT_AGENT_TITLE_CHARS} 字。`);
+    }
+
+    const rawHostKind = body.hostKind !== undefined && body.hostKind !== null && body.hostKind !== ''
+      ? String(body.hostKind).trim()
+      : 'cloud';
+    if (!isAssistantHostKind(rawHostKind)) {
+      throw new HttpError(400, 'bad-host-kind', 'hostKind 必须为 cloud、windows 或 custom。');
+    }
+
+    let requestedAgentId = null;
+    if (body.agentId !== undefined && body.agentId !== null && body.agentId !== '') {
+      try {
+        requestedAgentId = normalizeAssistantAgentId(body.agentId);
+      } catch (err) {
+        throw new HttpError(400, 'bad-agent-id', err.message);
+      }
+    }
+
+    let deviceSlug = null;
+    if (body.deviceSlug !== undefined && body.deviceSlug !== null && body.deviceSlug !== '') {
+      if (typeof body.deviceSlug !== 'string') {
+        throw new HttpError(400, 'bad-device-slug', 'deviceSlug 必须是字符串。');
+      }
+      const cleanedSlug = body.deviceSlug.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      if (cleanedSlug.length > MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS) {
+        throw new HttpError(400, 'bad-device-slug', `deviceSlug 不能超过 ${MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS} 字。`);
+      }
+      deviceSlug = cleanedSlug || null;
+    }
+
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const nowIso = new Date(now()).toISOString();
+      const outcome = await updateAgentsRegistryWithRetry(baseAuth, (registry) => {
+        if (registry.agents.length >= MAX_ASSISTANT_AGENTS) {
+          throw new HttpError(400, 'agent-limit', `长期助手数量已达上限（${MAX_ASSISTANT_AGENTS} 个）。`);
+        }
+        const existingIds = new Set(registry.agents.map((a) => a.agentId));
+        const agentId = requestedAgentId || generateAgentId(rawHostKind, existingIds);
+        if (existingIds.has(agentId)) {
+          throw new HttpError(409, 'agent-exists', `助手 ID 已存在：${agentId}`);
+        }
+        const meta = {
+          agentId,
+          title,
+          hostKind: rawHostKind,
+          ...(deviceSlug ? { deviceSlug } : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        registry.agents.push(meta);
+        return { created: meta };
+      });
+      const enriched = enrichAgentsWithRuntime(baseAuth.account.id, outcome.registry);
+      return {
+        ok: true,
+        agent: enriched.find((a) => a.agentId === outcome.created.agentId) || outcome.created,
+        defaultAgentId: outcome.registry.defaultAgentId,
+        updatedAt: outcome.registry.updatedAt,
+        agents: enriched,
+      };
+    });
+
+    sendJson(res, 201, result);
+  }
+
+  async function handlePatchAgent(req, res, rawAgentIdFromPath = null) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 32 * 1024);
+    if (!isPlainObject(body)) {
+      throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    }
+
+    let pathAgentId = null;
+    if (rawAgentIdFromPath !== null) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(rawAgentIdFromPath);
+      } catch {
+        throw new HttpError(400, 'bad-agent-id', '助手标识编码不合法。');
+      }
+      try {
+        pathAgentId = normalizeAssistantAgentId(decoded);
+      } catch (err) {
+        throw new HttpError(400, 'bad-agent-id', err.message);
+      }
+    }
+
+    let bodyAgentId = null;
+    if (body.agentId !== undefined && body.agentId !== null && body.agentId !== '') {
+      try {
+        bodyAgentId = normalizeAssistantAgentId(body.agentId);
+      } catch (err) {
+        throw new HttpError(400, 'bad-agent-id', err.message);
+      }
+    }
+
+    if (pathAgentId && bodyAgentId && pathAgentId !== bodyAgentId) {
+      throw new HttpError(400, 'bad-agent-id', 'agentId 不一致。');
+    }
+    const targetAgentId = pathAgentId || bodyAgentId;
+    if (!targetAgentId) {
+      throw new HttpError(400, 'bad-agent-id', '缺少目标 agentId。');
+    }
+
+    const result = await withVaultAuth(sessionToken, async (baseAuth) => {
+      const nowIso = new Date(now()).toISOString();
+      const outcome = await updateAgentsRegistryWithRetry(baseAuth, (registry) => {
+        const idx = registry.agents.findIndex((a) => a.agentId === targetAgentId);
+        if (idx < 0) {
+          throw new HttpError(404, 'agent-not-found', `长期助手不存在：${targetAgentId}`);
+        }
+        const cur = registry.agents[idx];
+        let nextTitle = cur.title;
+        if (body.title !== undefined) {
+          const cleaned = cleanAgentTitle(body.title);
+          if (!cleaned || cleaned.length > MAX_ASSISTANT_AGENT_TITLE_CHARS) {
+            throw new HttpError(400, 'bad-title', `助手名称必须非空且不超过 ${MAX_ASSISTANT_AGENT_TITLE_CHARS} 字。`);
+          }
+          nextTitle = cleaned;
+        }
+        let nextHostKind = cur.hostKind;
+        if (body.hostKind !== undefined) {
+          const cleanedKind = typeof body.hostKind === 'string' ? body.hostKind.trim() : '';
+          if (!isAssistantHostKind(cleanedKind)) {
+            throw new HttpError(400, 'bad-host-kind', 'hostKind 必须为 cloud、windows 或 custom。');
+          }
+          if (targetAgentId === DEFAULT_ASSISTANT_AGENT_ID && cleanedKind !== 'cloud') {
+            throw new HttpError(400, 'bad-host-kind', '默认云端助手 hostKind 必须保持为 cloud。');
+          }
+          nextHostKind = cleanedKind;
+        }
+        let nextDeviceSlug = cur.deviceSlug;
+        if (body.deviceSlug !== undefined) {
+          if (body.deviceSlug === null || body.deviceSlug === '') {
+            nextDeviceSlug = undefined;
+          } else if (typeof body.deviceSlug === 'string') {
+            const cleanedSlug = body.deviceSlug.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+            if (cleanedSlug.length > MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS) {
+              throw new HttpError(400, 'bad-device-slug', `deviceSlug 不能超过 ${MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS} 字。`);
+            }
+            nextDeviceSlug = cleanedSlug || undefined;
+          } else {
+            throw new HttpError(400, 'bad-device-slug', 'deviceSlug 必须是字符串。');
+          }
+        }
+        const updated = {
+          ...cur,
+          title: nextTitle,
+          hostKind: nextHostKind,
+          updatedAt: nowIso,
+        };
+        if (nextDeviceSlug) updated.deviceSlug = nextDeviceSlug;
+        else delete updated.deviceSlug;
+        registry.agents[idx] = updated;
+        if (body.setDefault === true) {
+          registry.defaultAgentId = targetAgentId;
+        }
+        return { updated };
+      });
+      const enriched = enrichAgentsWithRuntime(baseAuth.account.id, outcome.registry);
+      return {
+        ok: true,
+        agent: enriched.find((a) => a.agentId === targetAgentId) || outcome.updated,
+        defaultAgentId: outcome.registry.defaultAgentId,
+        updatedAt: outcome.registry.updatedAt,
+        agents: enriched,
+      };
+    });
+
+    sendJson(res, 200, result);
+  }
+
+  function trackedDocTitle(scope, agentId) {
+    if (scope === 'secret') return `私密态势板 (${agentId})`;
+    if (scope === 'sysctx') return `私有设定 (${agentId})`;
+    return `普通态势板 (${agentId})`;
+  }
+
   async function handleGetBoard(req, res, history) {
     const sessionToken = requireSessionToken(req);
     const scope = resolveBoardScope(req, null);
@@ -3115,7 +3472,124 @@ export function createAssistantService({
         const board = await loadBoard(auth, store);
         if (!history) return { ok: true, scope, board };
         const ledger = await boardLedger(store, board, { readOnly: true });
-        return { ok: true, scope, version: board.version, ledger };
+        const versions = formatLedgerHistoryEntries(ledger);
+        return {
+          ok: true,
+          scope,
+          id: store.itemId,
+          kind: 'doc',
+          title: trackedDocTitle(scope, auth.agentId),
+          version: board.version,
+          total: versions.length,
+          versions,
+          ledger,
+        };
+      }, scope);
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleGetTrackedVersion(req, res, rawVersion, { kind }) {
+    const sessionToken = requireSessionToken(req);
+    const scope = kind === 'sysctx' ? 'sysctx' : resolveBoardScope(req, null);
+    if (kind === 'board') assertSecretBoardAccess(req, null, scope);
+    if (!/^\d+$/.test(String(rawVersion || '')) || Number(rawVersion) < 1) {
+      throw new HttpError(400, 'bad-version', '版本号必须是正整数。');
+    }
+    const versionNum = Number(rawVersion);
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req);
+      return withBoardLock(auth, async store => {
+        const doc = await loadBoard(auth, store);
+        const ledger = await boardLedger(store, doc, { readOnly: true });
+        const rec = reconstructVersion(ledger, versionNum);
+        if (!rec) {
+          throw new HttpError(404, 'no-version', `找不到第 ${versionNum} 版。`);
+        }
+        return {
+          ok: true,
+          ...(kind === 'board' ? { scope } : {}),
+          agentId: auth.agentId,
+          id: store.itemId,
+          kind: 'doc',
+          version: rec.commit.version,
+          updatedAt: rec.commit.updatedAt ?? null,
+          writer: rec.commit.writer ?? null,
+          who: formatBoardHistoryWho(rec.commit.writer),
+          summary: rec.commit.summary || '历史同步快照',
+          deleted: false,
+          source: 'ledger',
+          payload: { text: rec.payload.text },
+        };
+      }, scope);
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleGetTrackedDiff(req, res, { kind }) {
+    const sessionToken = requireSessionToken(req);
+    const scope = kind === 'sysctx' ? 'sysctx' : resolveBoardScope(req, null);
+    if (kind === 'board') assertSecretBoardAccess(req, null, scope);
+    const searchParams = getRequestSearchParams(req);
+    const rawFrom = searchParams.get('from');
+    const rawTo = searchParams.get('to');
+    const rawContext = searchParams.get('context');
+
+    if (!rawFrom || !/^\d+$/.test(rawFrom) || Number(rawFrom) < 1) {
+      throw new HttpError(400, 'bad-version', '参数 from 必须是正整数版本号。');
+    }
+    const fromVersion = Number(rawFrom);
+    let toVersionArg = null;
+    if (rawTo !== null && rawTo !== '') {
+      if (!/^\d+$/.test(rawTo) || Number(rawTo) < 1) {
+        throw new HttpError(400, 'bad-version', '参数 to 必须是正整数版本号。');
+      }
+      toVersionArg = Number(rawTo);
+    }
+    let contextLines = 3;
+    if (rawContext !== null && rawContext !== '') {
+      if (!/^\d+$/.test(rawContext)) {
+        throw new HttpError(400, 'bad-context', '参数 context 必须是非负整数。');
+      }
+      contextLines = Math.max(0, Math.min(20, Number(rawContext)));
+    }
+
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req);
+      return withBoardLock(auth, async store => {
+        const doc = await loadBoard(auth, store);
+        const ledger = await boardLedger(store, doc, { readOnly: true });
+        const fromRec = reconstructVersion(ledger, fromVersion);
+        if (!fromRec) {
+          throw new HttpError(404, 'no-version', `找不到第 ${fromVersion} 版。`);
+        }
+        let toVersion = doc.version;
+        let toText = doc.text;
+        if (toVersionArg !== null) {
+          const toRec = reconstructVersion(ledger, toVersionArg);
+          if (!toRec) {
+            throw new HttpError(404, 'no-version', `找不到第 ${toVersionArg} 版。`);
+          }
+          toVersion = toRec.commit.version;
+          toText = toRec.payload.text;
+        } else if (!toVersion) {
+          throw new HttpError(404, 'not-found', '当前尚未保存任何版本。');
+        }
+        const diff = computeDocDiff(fromRec.payload.text, toText, {
+          fromVersion,
+          toVersion,
+          contextLines,
+        });
+        return {
+          ok: true,
+          ...(kind === 'board' ? { scope } : {}),
+          agentId: auth.agentId,
+          id: store.itemId,
+          kind: 'doc',
+          fromVersion,
+          toVersion,
+          diff,
+        };
       }, scope);
     });
     sendJson(res, 200, result);
@@ -3128,14 +3602,16 @@ export function createAssistantService({
     const scope = resolveBoardScope(req, body);
     assertSecretBoardAccess(req, body, scope);
     const text = 'text' in body ? body.text : body.content;
+    const restoreTarget = restore ? ('version' in body ? body.version : body.targetVersion) : undefined;
+    const ifVersionVal = 'ifVersion' in body ? body.ifVersion : ('baseVersion' in body ? body.baseVersion : undefined);
     if (restore) {
-      if (!Number.isSafeInteger(body.version) || body.version < 1) throw new HttpError(400, 'bad-version', 'version 必须为正整数。');
+      if (!Number.isSafeInteger(restoreTarget) || restoreTarget < 1) throw new HttpError(400, 'bad-version', 'version 必须为正整数。');
     } else if (typeof text !== 'string') {
       throw new HttpError(400, 'bad-board-content', 'text 或 content 必须是字符串。');
     } else if (text.length > MAX_ASSISTANT_SHAREBOARD_CHARS) {
       throw new HttpError(400, 'board-too-large', `态势板内容不能超过 ${MAX_ASSISTANT_SHAREBOARD_CHARS} 字符。`);
     }
-    if ('ifVersion' in body && (!Number.isSafeInteger(body.ifVersion) || body.ifVersion < 0)) {
+    if (ifVersionVal !== undefined && (!Number.isSafeInteger(ifVersionVal) || ifVersionVal < 0)) {
       throw new HttpError(400, 'bad-version', 'ifVersion 必须为非负整数。');
     }
     if ('summary' in body && typeof body.summary !== 'string') throw new HttpError(400, 'bad-summary', 'summary 必须是字符串。');
@@ -3143,12 +3619,71 @@ export function createAssistantService({
       const auth = scopedAuth(baseAuth, req, body);
       const board = await updateBoardWithRetry(auth, {
         scope,
-        text, ifVersion: body.ifVersion, restoreVersion: restore ? body.version : undefined,
-        summary: body.summary || (restore ? `恢复态势板 v${body.version}` : ''),
+        text, ifVersion: ifVersionVal, restoreVersion: restore ? restoreTarget : undefined,
+        summary: body.summary || (restore ? `恢复态势板 v${restoreTarget}` : ''),
         writer: { kind: 'user', name: 'AI Desk Web', ...(auth.loginId ? { loginId: auth.loginId } : {}) },
       });
       broadcastSse(getBucket(auth), scope === 'secret' ? 'secret_board_updated' : 'board_updated', { board });
-      return { ok: true, scope, board };
+      return { ok: true, scope, ...(restore ? { restoredFrom: restoreTarget } : {}), board };
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handleGetSysctx(req, res, history) {
+    const sessionToken = requireSessionToken(req);
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req);
+      return withBoardLock(auth, async store => {
+        const sysctx = await loadBoard(auth, store);
+        if (!history) return { ok: true, agentId: auth.agentId, sysctx };
+        const ledger = await boardLedger(store, sysctx, { readOnly: true });
+        const versions = formatLedgerHistoryEntries(ledger);
+        return {
+          ok: true,
+          agentId: auth.agentId,
+          id: store.itemId,
+          kind: 'doc',
+          title: trackedDocTitle('sysctx', auth.agentId),
+          version: sysctx.version,
+          total: versions.length,
+          versions,
+          ledger,
+        };
+      }, 'sysctx');
+    });
+    sendJson(res, 200, result);
+  }
+
+  async function handlePutSysctx(req, res, restore = false) {
+    const sessionToken = requireSessionAndCsrf(req, { requireJsonContentType: true });
+    const body = await readJsonBodyWithLimit(req, 128 * 1024);
+    if (!isPlainObject(body)) throw new HttpError(400, 'bad-json', '请求体必须是 JSON 对象。');
+    const text = 'text' in body ? body.text : body.content;
+    const restoreTarget = restore ? ('version' in body ? body.version : body.targetVersion) : undefined;
+    const ifVersionVal = 'ifVersion' in body ? body.ifVersion : ('baseVersion' in body ? body.baseVersion : undefined);
+    if (restore) {
+      if (!Number.isSafeInteger(restoreTarget) || restoreTarget < 1) throw new HttpError(400, 'bad-version', 'version 必须为正整数。');
+    } else if (typeof text !== 'string') {
+      throw new HttpError(400, 'bad-sysctx-content', 'text 或 content 必须是字符串。');
+    } else if (text.length > MAX_ASSISTANT_SYSCTX_CHARS) {
+      throw new HttpError(400, 'sysctx-too-large', `私有设定内容不能超过 ${MAX_ASSISTANT_SYSCTX_CHARS} 字符。`);
+    }
+    if (ifVersionVal !== undefined && (!Number.isSafeInteger(ifVersionVal) || ifVersionVal < 0)) {
+      throw new HttpError(400, 'bad-version', 'ifVersion 必须为非负整数。');
+    }
+    if ('summary' in body && typeof body.summary !== 'string') throw new HttpError(400, 'bad-summary', 'summary 必须是字符串。');
+    const result = await withVaultAuth(sessionToken, async baseAuth => {
+      const auth = scopedAuth(baseAuth, req, body);
+      const sysctx = await updateBoardWithRetry(auth, {
+        scope: 'sysctx',
+        text,
+        ifVersion: ifVersionVal,
+        restoreVersion: restore ? restoreTarget : undefined,
+        summary: body.summary || (restore ? `恢复私有设定 v${restoreTarget}` : ''),
+        writer: { kind: 'user', name: 'AI Desk Web', ...(auth.loginId ? { loginId: auth.loginId } : {}) },
+      });
+      broadcastSse(getBucket(auth), 'sysctx_updated', { sysctx });
+      return { ok: true, agentId: auth.agentId, ...(restore ? { restoredFrom: restoreTarget } : {}), sysctx };
     });
     sendJson(res, 200, result);
   }
@@ -3576,6 +4111,37 @@ export function createAssistantService({
     }
 
     // 浏览器同域接口（Cookie vh_session + CSRF）
+    if (pathname === '/api/ai-desk/assistant/agents') {
+      if (req.method === 'GET') {
+        await handleGetAgents(req, res);
+        return true;
+      }
+      if (req.method === 'POST') {
+        await handleCreateAgent(req, res);
+        return true;
+      }
+      if (req.method === 'PATCH') {
+        await handlePatchAgent(req, res, null);
+        return true;
+      }
+      sendJson(
+        res,
+        405,
+        { ok: false, code: 'method-not-allowed', message: '仅支持 GET、POST 或 PATCH。' },
+        { allow: 'GET, POST, PATCH' },
+      );
+      return true;
+    }
+    const agentItemMatch = /^\/api\/ai-desk\/assistant\/agents\/([^/]+)$/.exec(pathname);
+    if (agentItemMatch) {
+      if (req.method !== 'PATCH') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 PATCH。' }, { allow: 'PATCH' });
+        return true;
+      }
+      await handlePatchAgent(req, res, agentItemMatch[1]);
+      return true;
+    }
+
     if (pathname === '/api/ai-desk/assistant/state') {
       if (req.method !== 'GET') {
         sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
@@ -3662,6 +4228,54 @@ export function createAssistantService({
         const allow = restore ? 'POST' : pathname === boardPath ? 'GET, PUT' : 'GET';
         sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: `仅支持 ${allow}。` }, { allow });
       }
+      return true;
+    }
+    if (pathname === `${boardPath}/diff`) {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        return true;
+      }
+      await handleGetTrackedDiff(req, res, { kind: 'board' });
+      return true;
+    }
+    const boardVersionMatch = /^\/api\/ai-desk\/assistant\/board\/versions\/([^/]+)$/.exec(pathname);
+    if (boardVersionMatch) {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        return true;
+      }
+      await handleGetTrackedVersion(req, res, boardVersionMatch[1], { kind: 'board' });
+      return true;
+    }
+
+    const sysctxPath = '/api/ai-desk/assistant/sysctx';
+    if (pathname === sysctxPath || pathname === `${sysctxPath}/history` || pathname === `${sysctxPath}/restore`) {
+      const restore = pathname === `${sysctxPath}/restore`;
+      if (req.method === 'GET' && !restore) {
+        await handleGetSysctx(req, res, pathname !== sysctxPath);
+      } else if ((req.method === 'PUT' && pathname === sysctxPath) || (req.method === 'POST' && restore)) {
+        await handlePutSysctx(req, res, restore);
+      } else {
+        const allow = restore ? 'POST' : pathname === sysctxPath ? 'GET, PUT' : 'GET';
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: `仅支持 ${allow}。` }, { allow });
+      }
+      return true;
+    }
+    if (pathname === `${sysctxPath}/diff`) {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        return true;
+      }
+      await handleGetTrackedDiff(req, res, { kind: 'sysctx' });
+      return true;
+    }
+    const sysctxVersionMatch = /^\/api\/ai-desk\/assistant\/sysctx\/versions\/([^/]+)$/.exec(pathname);
+    if (sysctxVersionMatch) {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', message: '仅支持 GET。' }, { allow: 'GET' });
+        return true;
+      }
+      await handleGetTrackedVersion(req, res, sysctxVersionMatch[1], { kind: 'sysctx' });
       return true;
     }
 

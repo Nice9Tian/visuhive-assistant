@@ -26,7 +26,7 @@ export function Icon({ name, className = '' }: { name: string; className?: strin
   return <svg className={`i ${className}`} aria-hidden="true"><use href={`#vh-${name}`} /></svg>;
 }
 
-export function DeskHeader({ children, settings }: { children: ReactNode; settings?: ReactNode }) {
+export function DeskHeader({ children, settings, agentBar }: { children: ReactNode; settings?: ReactNode; agentBar?: ReactNode }) {
   const dark = useSyncExternalStore(subscribe, () => document.documentElement.dataset.theme === 'dark');
   const label = dark ? '切换到浅色模式' : '切换到深色模式';
   return <header className="desk-head">
@@ -43,6 +43,7 @@ export function DeskHeader({ children, settings }: { children: ReactNode; settin
       }}><svg className="i" aria-hidden="true"><use href="#vh-sun"/><use href="#vh-moon"/></svg></button>
       {settings}
     </div>
+    {agentBar && <div className="agent-bar">{agentBar}</div>}
     <div className="subbar">{children}</div>
   </header>;
 }

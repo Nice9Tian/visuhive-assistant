@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assistantMailboxKey, assistantSecretboardKey, assistantSessionKey, assistantShareboardKey, assistantSysctxKey,
-  normalizeAssistantAgentId, normalizeAssistantSessionDoc, normalizeTrackedBoardDoc,
+  isAssistantHostKind, MAX_ASSISTANT_AGENTS, normalizeAssistantAgentId, normalizeAssistantAgentsRegistry,
+  normalizeAssistantSessionDoc, normalizeTrackedBoardDoc,
   projectSessionForRunner, secretPlaceholder, ASSISTANT_TOPICS,
   ASSISTANT_BOARD_KEY,
   ASSISTANT_SCHEDULES_KEY,
@@ -557,7 +558,7 @@ test('Assistant 协议常量、路由目录与 /ai-desk/assistant 路径解析',
   const emptySession = createEmptyAssistantSession('2026-12-26T00:00:00.000Z');
   assert.deepEqual(emptySession, {
     agentId: 'cloud-main', interactEpoch: 1, compactSnapshotMsgId: null, pendingBase: null,
-    activeBackgrounds: [], handoffInbox: [], pendingContextSync: [], lastSeenBoardVersion: 0, lastSeenSecretBoardVersion: 0, lastDreamedMessageId: null,
+    activeBackgrounds: [], handoffInbox: [], pendingContextSync: [], lastSeenBoardVersion: 0, lastSeenSecretBoardVersion: 0, lastSeenSysctxVersion: 0, lastDreamedMessageId: null,
     version: 1,
     updatedAt: '2026-12-26T00:00:00.000Z',
     selectedRoute: DEFAULT_ASSISTANT_ROUTE,
@@ -1303,4 +1304,39 @@ test('私密模式协议：assistantSecretboardKey、lastSeenSecretBoardVersion 
   assert.deepEqual(revealed.pendingContextSync, []);
   assert.deepEqual(revealed.handoffInbox, []);
   assert.deepEqual(revealed.activeBackgrounds, []);
+});
+
+test('长期助手注册表归一化（assistant_agents.json）、上限保护与 lastSeenSysctxVersion', () => {
+  assert.equal(isAssistantHostKind('cloud'), true);
+  assert.equal(isAssistantHostKind('windows'), true);
+  assert.equal(isAssistantHostKind('custom'), true);
+  assert.equal(isAssistantHostKind('linux'), false);
+
+  const emptyReg = normalizeAssistantAgentsRegistry(null, '2026-12-30T00:00:00Z');
+  assert.equal(emptyReg.defaultAgentId, 'cloud-main');
+  assert.equal(emptyReg.agents.length, 1);
+  assert.equal(emptyReg.agents[0]?.agentId, 'cloud-main');
+  assert.equal(emptyReg.agents[0]?.hostKind, 'cloud');
+
+  const rawAgents = [
+    { agentId: '../bad', title: '恶意', hostKind: 'cloud' },
+    { agentId: 'win-desktop', title: 'Windows 桌面', hostKind: 'windows', deviceSlug: 'my-pc' },
+    { agentId: 'win-desktop', title: '重复忽略', hostKind: 'cloud' },
+    ...Array.from({ length: 20 }, (_, i) => ({
+      agentId: `cloud-${i + 1}`,
+      title: `云端助手 ${i + 1}`,
+      hostKind: 'cloud',
+    })),
+  ];
+  const reg = normalizeAssistantAgentsRegistry({ defaultAgentId: 'win-desktop', agents: rawAgents });
+  assert.equal(reg.agents.length, MAX_ASSISTANT_AGENTS + 1); // 16 capped + auto-prepended cloud-main
+  assert.equal(reg.defaultAgentId, 'win-desktop');
+  assert.equal(reg.agents[0]?.agentId, 'cloud-main');
+  assert.equal(reg.agents[1]?.agentId, 'win-desktop');
+  assert.equal(reg.agents[1]?.deviceSlug, 'my-pc');
+
+  const session = normalizeAssistantSessionDoc({ agentId: 'cloud-2', lastSeenSysctxVersion: 4 });
+  assert.equal(session.lastSeenSysctxVersion, 4);
+  const fresh = createEmptyAssistantSession('2026-12-30T00:00:00Z', 'cloud-2');
+  assert.equal(fresh.lastSeenSysctxVersion, 0);
 });

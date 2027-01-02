@@ -12,9 +12,18 @@ export const DEFAULT_ASSISTANT_AGENT_ID = 'cloud-main';
 export const ASSISTANT_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 export const ASSISTANT_AGENTS_KEY = 'assistant_agents.json';
 export const ASSISTANT_GLOBAL_BOARD_KEY = 'assistant_global_board.json';
+export const MAX_ASSISTANT_AGENTS = 16;
+export const MAX_ASSISTANT_AGENT_TITLE_CHARS = 48;
+export const MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS = 64;
+export const ASSISTANT_HOST_KINDS = ['cloud', 'windows', 'custom'] as const;
+export type AssistantHostKind = (typeof ASSISTANT_HOST_KINDS)[number];
 export const MAX_ASSISTANT_SHAREBOARD_CHARS = 4_000;
 export const MAX_ASSISTANT_SYSCTX_CHARS = 8_000;
 export const MAX_ASSISTANT_GLOBAL_BOARD_CHARS = 8_000;
+
+export function isAssistantHostKind(value: unknown): value is AssistantHostKind {
+  return value === 'cloud' || value === 'windows' || value === 'custom';
+}
 
 export function normalizeAssistantAgentId(raw?: unknown): string {
   if (raw == null || raw === '') return DEFAULT_ASSISTANT_AGENT_ID;
@@ -335,7 +344,7 @@ export interface AssistantAttachment {
 export interface AssistantAgentMeta {
   agentId: string;
   title: string;
-  hostKind: 'cloud' | 'windows' | 'custom';
+  hostKind: AssistantHostKind;
   deviceSlug?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -547,6 +556,7 @@ export interface AssistantSessionDoc {
   pendingContextSync?: string[];
   lastSeenBoardVersion: number;
   lastSeenSecretBoardVersion?: number;
+  lastSeenSysctxVersion?: number;
   lastDreamedMessageId: string | null;
   version: number;
   updatedAt: string;
@@ -561,6 +571,10 @@ export interface AssistantBoardDoc {
   version: number;
   updatedAt: string;
   content: string;
+  text?: string;
+  updatedBy?: { kind: string; agentId?: string; loginId?: string; name?: string } | null;
+  lastSummary?: string;
+  sourceRef?: AssistantBoardSourceRef | null;
 }
 
 export interface AssistantRunnerStatus {
@@ -911,6 +925,72 @@ function counter(value: unknown, minimum = 0): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum ? value : minimum;
 }
 
+export function normalizeAssistantAgentMeta(
+  raw: unknown,
+  nowIso = new Date().toISOString(),
+): AssistantAgentMeta | null {
+  if (!isPlainObject(raw)) return null;
+  if (!validAgentId(raw.agentId)) return null;
+  const agentId = raw.agentId;
+  const rawTitle = cleanAssistantPlainText(raw.title, MAX_ASSISTANT_AGENT_TITLE_CHARS);
+  const title = rawTitle || (agentId === DEFAULT_ASSISTANT_AGENT_ID ? '云端助手' : agentId);
+  const hostKind: AssistantHostKind = isAssistantHostKind(raw.hostKind)
+    ? raw.hostKind
+    : (agentId === DEFAULT_ASSISTANT_AGENT_ID ? 'cloud' : 'custom');
+  const deviceSlug = typeof raw.deviceSlug === 'string' && raw.deviceSlug.trim()
+    ? cleanAssistantPlainText(raw.deviceSlug, MAX_ASSISTANT_AGENT_DEVICE_SLUG_CHARS)
+    : null;
+  const createdAt = stringOrNull(raw.createdAt) || nowIso;
+  const updatedAt = stringOrNull(raw.updatedAt) || createdAt;
+  const lastSeenAt = stringOrNull(raw.lastSeenAt);
+  return {
+    agentId,
+    title,
+    hostKind,
+    ...(deviceSlug ? { deviceSlug } : {}),
+    createdAt,
+    updatedAt,
+    ...(lastSeenAt ? { lastSeenAt } : {}),
+  };
+}
+
+export function normalizeAssistantAgentsRegistry(
+  raw: unknown,
+  nowIso = new Date().toISOString(),
+): AssistantAgentsRegistryDoc {
+  const doc = isPlainObject(raw) ? raw : {};
+  const agents: AssistantAgentMeta[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(doc.agents)) {
+    for (const item of doc.agents) {
+      const normalized = normalizeAssistantAgentMeta(item, nowIso);
+      if (!normalized || seen.has(normalized.agentId)) continue;
+      seen.add(normalized.agentId);
+      agents.push(normalized);
+      if (agents.length >= MAX_ASSISTANT_AGENTS) break;
+    }
+  }
+  if (!seen.has(DEFAULT_ASSISTANT_AGENT_ID)) {
+    agents.unshift({
+      agentId: DEFAULT_ASSISTANT_AGENT_ID,
+      title: '云端助手',
+      hostKind: 'cloud',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+  const rawDefault = validAgentId(doc.defaultAgentId) ? doc.defaultAgentId : DEFAULT_ASSISTANT_AGENT_ID;
+  const defaultAgentId = agents.some((a) => a.agentId === rawDefault)
+    ? rawDefault
+    : DEFAULT_ASSISTANT_AGENT_ID;
+  return {
+    version: 1,
+    defaultAgentId,
+    updatedAt: stringOrNull(doc.updatedAt) || nowIso,
+    agents,
+  };
+}
+
 export function normalizeTrackedBoardDoc(raw: unknown, nowIso = new Date().toISOString()): TrackedBoardDoc {
   const doc = isPlainObject(raw) ? raw : {};
   // Never truncate an existing (possibly 8k legacy) board on read/migration.
@@ -1012,6 +1092,7 @@ export function normalizeAssistantSessionDoc(raw: unknown, nowIso = new Date().t
   session.compactSnapshotMsgId = stringOrNull(doc.compactSnapshotMsgId);
   session.lastSeenBoardVersion = counter(doc.lastSeenBoardVersion);
   session.lastSeenSecretBoardVersion = counter(doc.lastSeenSecretBoardVersion);
+  session.lastSeenSysctxVersion = counter(doc.lastSeenSysctxVersion);
   session.lastDreamedMessageId = stringOrNull(doc.lastDreamedMessageId);
   const base = doc.pendingBase;
   if (isPlainObject(base) && typeof base.summary === 'string' && typeof base.snapshotMsgId === 'string'
@@ -1066,6 +1147,7 @@ export function createEmptyAssistantSession(nowIso = new Date().toISOString(), a
     pendingContextSync: [],
     lastSeenBoardVersion: 0,
     lastSeenSecretBoardVersion: 0,
+    lastSeenSysctxVersion: 0,
     lastDreamedMessageId: null,
     version: 1,
     updatedAt: nowIso,

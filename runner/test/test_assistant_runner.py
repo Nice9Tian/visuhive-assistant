@@ -1192,5 +1192,63 @@ class TestToolCallsDetailMode(unittest.TestCase):
         self.assertNotIn("LEAK_ME_NOT", prompt)
 
 
+class TestSystemContextInjection(unittest.TestCase):
+    def test_fresh_and_warm_resume_inject_sysctx_and_external_changes(self):
+        from assistant_runner.context import build_prompt_plan
+        from assistant_runner.routes import DEFAULT_ROUTE_ID, resolve_route
+
+        route = resolve_route(DEFAULT_ROUTE_ID)
+        now_ts = 1767080000.0
+        fresh = build_prompt_plan(
+            route=route,
+            user_text="帮我写摘要",
+            run_id="run_1",
+            session_doc={"messages": []},
+            board_doc={"text": "公开态势板内容"},
+            sysctx_doc={"text": "专属私有设定：仅输出结构化中文要点"},
+            now_epoch=now_ts,
+        )
+        self.assertIsNone(fresh.resume_session_id)
+        self.assertIn("## 助手私有设定 (SystemContext，仅本助手可见)", fresh.prompt)
+        self.assertIn("专属私有设定：仅输出结构化中文要点", fresh.prompt)
+        self.assertIn("## 全局态势板 (Board)", fresh.prompt)
+        # SysCtx appears before Board in Layer 1
+        self.assertLess(
+            fresh.prompt.index("## 助手私有设定"),
+            fresh.prompt.index("## 全局态势板"),
+        )
+
+        # Warm resume with external sysctx change injects <sysctx_external_changes>
+        warm = build_prompt_plan(
+            route=route,
+            user_text="继续",
+            run_id="run_2",
+            session_doc={
+                "cliSessions": {
+                    route.id: {
+                        "sessionId": "ses_warm_1",
+                        "lastActiveAt": "2026-12-30T07:32:00Z",
+                        "turnCount": 2,
+                        "lastSeenMessageId": "m1",
+                    }
+                },
+                "messages": [],
+            },
+            board_doc={"text": "公开态势板内容"},
+            sysctx_doc={"text": "更新后的私有设定"},
+            sysctx_external_changes={
+                "fromVersion": 1,
+                "toVersion": 2,
+                "commits": [{"version": 2, "summary": "改为英文", "diff": "-中文\n+英文"}],
+                "latestText": "更新后的私有设定",
+            },
+            now_epoch=1767080000.0,
+        )
+        self.assertEqual(warm.resume_session_id, "ses_warm_1")
+        self.assertIn("<sysctx_external_changes>", warm.prompt)
+        self.assertIn("更新后的私有设定", warm.prompt)
+        self.assertIn("改为英文", warm.prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
