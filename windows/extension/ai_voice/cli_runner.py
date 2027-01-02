@@ -34,7 +34,9 @@ INLINE_SYSTEM_LIMIT = 8000
 
 
 class CliError(Exception):
-    pass
+    def __init__(self, message: str, *, session_id: str = ""):
+        super().__init__(message)
+        self.session_id = str(session_id or "")
 
 
 def _hidden_process_kwargs() -> dict:
@@ -372,9 +374,9 @@ def run_claude(prompt, system, *, model="", session="", tools=None, mcp_server=N
     if stop.is_set():
         return state["session"]
     if state["error"]:
-        raise CliError(f"Claude Code：{state['error']}")
+        raise CliError(f"Claude Code：{state['error']}", session_id=state["session"])
     if not state["done"]:
-        raise CliError(f"Claude Code 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}")
+        raise CliError(f"Claude Code 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}", session_id=state["session"])
     return state["session"]
 
 
@@ -451,9 +453,9 @@ def run_codex(prompt, system, *, model="", session="", tools=None, mcp_server=No
     if stop.is_set():
         return state["session"]
     if state["error"] and (not state["done"] or code):
-        raise CliError(f"Codex：{state['error']}")
+        raise CliError(f"Codex：{state['error']}", session_id=state["session"])
     if not state["done"]:
-        raise CliError(f"Codex 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}")
+        raise CliError(f"Codex 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}", session_id=state["session"])
     return state["session"]
 
 
@@ -620,9 +622,9 @@ def run_agy(prompt, system, *, model="", session="", tools=None, mcp_server=None
         state["error"] = (f"agy 拒绝了它自己的内建工具（{state['denied']}），提醒它改用 WinAuto 的工具后仍然没有回复。"
                           "无人值守下工作区以外的读文件、读网页、跑命令都会被拒")
     if state["error"]:
-        raise CliError(f"Antigravity：{state['error']}")
+        raise CliError(f"Antigravity：{state['error']}", session_id=state["session"])
     if not state["done"]:
-        raise CliError(f"Antigravity 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}")
+        raise CliError(f"Antigravity 异常退出（退出码 {code}）{'：' + stderr if stderr else ''}", session_id=state["session"])
     return state["session"]
 
 

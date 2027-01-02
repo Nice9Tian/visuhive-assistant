@@ -16,6 +16,7 @@ from pathlib import Path
 
 import agent
 import ai_client
+import assistant_sync
 import attachments
 import events
 import extensions
@@ -386,13 +387,22 @@ def ai_chat_rename(id="", title=""):
     return agent.rename_chat(id, title)
 
 
-def ensure_fixed_chat(chat_id, title, *, system_provider=None, fresh_on_wake=False, silent_on_wake=False):
+def ai_chat_set_secret(run_id="", message_id="", secret=True, topic="", chat=None):
+    return agent.set_turn_secret(run_id=run_id, message_id=message_id, secret=secret, topic=topic, chat=chat)
+
+
+def ai_chat_compact(summary="", snapshot_msg_id=None, chat=None):
+    return agent.compact_sync_chat(summary=summary, snapshot_msg_id=snapshot_msg_id, chat=chat)
+
+
+def ensure_fixed_chat(chat_id, title, *, system_provider=None, fresh_on_wake=False, silent_on_wake=False, pinned=False):
     return agent.ensure_fixed_chat(
         chat_id,
         title,
         system_provider=system_provider,
         fresh_on_wake=fresh_on_wake,
         silent_on_wake=silent_on_wake,
+        pinned=pinned,
     )
 
 
@@ -421,6 +431,14 @@ def _hub_scene(event):
 
 
 # ---------- Agent 的计划任务 ----------
+
+@on_startup
+def start_primary_sync_chat():
+    """设立置顶常驻同步主会话（win-desktop），并在已挂载 visuhive_account 时登记直连 Vault 加密同步。"""
+    mgr = assistant_sync.default_manager()
+    agent.ensure_primary_sync_chat(mgr)
+    mgr.register_with_sync_engine()
+
 
 @on_startup
 def start_scheduler():

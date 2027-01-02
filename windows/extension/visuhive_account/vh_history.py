@@ -29,7 +29,8 @@ MAX_TOTAL_COMMITS = 300
 MAX_SUMMARY_LEN = 120
 LEGACY_BACKFILL_SUMMARY = "历史同步快照"
 
-_SKIP_HISTORY_KEYS = frozenset({"notebook.json", "files.json", "memories.json"})
+_SKIP_HISTORY_KEYS = frozenset({"notebook.json", "files.json", "memories.json", "memory.json", "assistant_agents.json"})
+_SKIP_HISTORY_PREFIXES = ("mem_", "assistant_session", "assistant_mailbox", "assistant_schedules")
 _LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
 
 
@@ -37,8 +38,17 @@ class HistoryError(Exception):
     """给用户看的错误（main.py 转成 UserError）。"""
 
 
+def ledger_item_id(key: str, item_id: str | None = None) -> str:
+    """将 Vault 条目键映射为 vh-hist-v1 账本的 itemId（assistant_*board/sysctx 去掉 .json 后缀，与云端对齐）。"""
+    if isinstance(item_id, str) and item_id.strip():
+        return item_id.strip()
+    if isinstance(key, str) and key.startswith("assistant_") and key.endswith(".json"):
+        return key[:-5]
+    return key
+
+
 def history_key(item_id: str) -> str:
-    return f"{HISTORY_KEY_PREFIX}{item_id}"
+    return f"{HISTORY_KEY_PREFIX}{ledger_item_id(item_id)}"
 
 
 def is_history_key(key: str) -> bool:
@@ -56,10 +66,10 @@ def sanitize_summary(raw) -> str:
 
 
 def detect_trackable_kind(key: str, payload) -> str | None:
-    """判断同步键及其明文是否属于需要写入 hist_<id> 的记事本正文/表格。"""
+    """判断同步键及其明文是否属于需要写入 hist_<id> 的记事本正文/表格或助手态势板。"""
     if not isinstance(key, str) or not key or is_history_key(key) or key in _SKIP_HISTORY_KEYS:
         return None
-    if key.startswith("mem_"):
+    if key.startswith(_SKIP_HISTORY_PREFIXES):
         return None
     if not isinstance(payload, dict):
         return None
@@ -682,9 +692,17 @@ def generate_change_summary(kind: str, prev_payload, next_payload, explicit_summ
 
 # ---------------------------------------------------------------- 同步写入路径维护 hist_<id>
 
-def _load_ledger_from_remote(remote, key: str, kind: str | None = None, *, raise_offline: bool = False):
-    """读取 hist_<key>，返回 (hist_version, ledger_or_None)。"""
-    hkey = history_key(key)
+def _load_ledger_from_remote(
+    remote,
+    key: str,
+    kind: str | None = None,
+    *,
+    raise_offline: bool = False,
+    item_id: str | None = None,
+):
+    """读取 hist_<itemId>，返回 (hist_version, ledger_or_None)。"""
+    lid = ledger_item_id(key, item_id)
+    hkey = history_key(lid)
     try:
         hver, deleted, raw = remote.fetch(hkey)
     except ApiError as e:
@@ -695,7 +713,7 @@ def _load_ledger_from_remote(remote, key: str, kind: str | None = None, *, raise
         return 0, None
     if deleted or not isinstance(raw, dict) or raw.get("format") != HISTORY_FORMAT:
         return int(hver or 0), None
-    return int(hver or 0), normalize_ledger(raw, key, kind or raw.get("kind"))
+    return int(hver or 0), normalize_ledger(raw, lid, kind or raw.get("kind"))
 
 
 def _backfill_from_vault_versions(remote, ledger: dict, key: str, before_version: int, prev_version: int, prev_payload):
@@ -766,6 +784,20 @@ def _backfill_from_vault_versions(remote, ledger: dict, key: str, before_version
     return updated
 
 
+def _parse_updated_at_ms(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            return int(datetime.fromisoformat(raw).timestamp() * 1000)
+        except ValueError:
+            pass
+    return int(time.time() * 1000)
+
+
 def record_write(
     remote,
     *,
@@ -778,9 +810,10 @@ def record_write(
     writer=None,
     source_ref=None,
     summary: str = "",
+    item_id: str | None = None,
     max_retries: int = 4,
 ) -> bool:
-    """在主条目 store 成功后追加维护加密伴随键 hist_<key>（带 CAS 重试，绝不阻断主同步）。"""
+    """在主条目 store 成功后追加维护加密伴随键 hist_<itemId>（带 CAS 重试，绝不阻断主同步）。"""
     kind = detect_trackable_kind(key, payload)
     if kind is None:
         return False
@@ -788,7 +821,17 @@ def record_write(
     if ver < 1:
         return False
 
-    hkey = history_key(key)
+    lid = ledger_item_id(key, item_id)
+    hkey = history_key(lid)
+    if isinstance(payload, dict):
+        if writer is None and isinstance(payload.get("updatedBy"), dict):
+            writer = payload["updatedBy"]
+        if source_ref is None and isinstance(payload.get("sourceRef"), dict):
+            source_ref = payload["sourceRef"]
+        if not summary and isinstance(payload.get("lastSummary"), str):
+            summary = payload["lastSummary"]
+        if updated_at is None and payload.get("updatedAt") is not None:
+            updated_at = _parse_updated_at_ms(payload["updatedAt"])
     now_ms = int(time.time() * 1000) if updated_at is None else updated_at
     if writer is None and hasattr(remote, "writer_info"):
         try:
@@ -799,8 +842,8 @@ def record_write(
 
     local_draft = None
     for attempt in range(max_retries):
-        hver, loaded_ledger = _load_ledger_from_remote(remote, key, kind)
-        ledger = loaded_ledger if loaded_ledger is not None else create_empty_ledger(key, kind)
+        hver, loaded_ledger = _load_ledger_from_remote(remote, key, kind, item_id=lid)
+        ledger = loaded_ledger if loaded_ledger is not None else create_empty_ledger(lid, kind)
         if attempt == 0:
             ledger = _backfill_from_vault_versions(remote, ledger, key, ver, prev_version, prev_payload)
         elif local_draft is not None:
@@ -1053,6 +1096,7 @@ __all__ = [
     "MAX_SUMMARY_LEN",
     "LEGACY_BACKFILL_SUMMARY",
     "HistoryError",
+    "ledger_item_id",
     "history_key",
     "is_history_key",
     "sanitize_summary",
