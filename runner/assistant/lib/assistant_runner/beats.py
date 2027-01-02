@@ -626,6 +626,8 @@ class BeatsDaemon:
 
         background = job.get('kind') in ('worker', 'demoted')
         is_secret_turn = bool(job.get("secret"))
+        sysctx_doc = job.get("sysctx") if isinstance(job.get("sysctx"), dict) else None
+        sysctx_changes = job.get("sysctxExternalChanges")
         secret_board_doc = job.get("secretBoard") if is_secret_turn and isinstance(job.get("secretBoard"), dict) else None
         secret_board_changes = job.get("secretBoardExternalChanges") if is_secret_turn else None
         plan = background_plan(job, effective_route, job['cwd']) if background else build_prompt_plan(
@@ -636,6 +638,8 @@ class BeatsDaemon:
             session_doc=session_doc,
             board_doc=board_doc,
             board_external_changes=job.get("boardExternalChanges"),
+            sysctx_doc=sysctx_doc,
+            sysctx_external_changes=sysctx_changes,
             is_secret_turn=is_secret_turn,
             secret_board_doc=secret_board_doc,
             secret_board_external_changes=secret_board_changes,
@@ -747,7 +751,7 @@ class BeatsDaemon:
         child_env = {
             'VH_ASSISTANT_BG_CWD': job['cwd'] if background else '',
             'VH_ASSISTANT_RUN_ID': run_id, 'VH_ASSISTANT_RUN_GRANT': job.get('runGrant') or '',
-            'VH_ASSISTANT_AGENT_ID': job.get('agentId') or 'cloud-main',
+            'VH_ASSISTANT_AGENT_ID': job.get('agentId') or self.agent_id,
             'VH_ASSISTANT_ROLE': 'worker' if background else ('private' if job.get('secret') else 'interact'),
         }
 
@@ -770,6 +774,8 @@ class BeatsDaemon:
                     **self.prompt_options, route=effective_route, user_text=user_text, run_id=run_id,
                     session_doc=session_doc, board_doc=board_doc, force_new_session=True,
                     board_external_changes=job.get("boardExternalChanges"),
+                    sysctx_doc=sysctx_doc,
+                    sysctx_external_changes=sysctx_changes,
                     is_secret_turn=is_secret_turn,
                     secret_board_doc=secret_board_doc,
                     secret_board_external_changes=secret_board_changes,

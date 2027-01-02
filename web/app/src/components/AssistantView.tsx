@@ -15,10 +15,13 @@ import {
 } from 'react';
 import {
   ASSISTANT_CHAT_UPLOAD_GROUP,
+  DEFAULT_ASSISTANT_AGENT_ID,
   DEFAULT_ASSISTANT_ROUTE,
+  MAX_ASSISTANT_AGENT_TITLE_CHARS,
   MAX_ASSISTANT_ATTACHMENTS,
   DEFAULT_ASSISTANT_ROUTES,
   MAX_ASSISTANT_SHAREBOARD_CHARS,
+  MAX_ASSISTANT_SYSCTX_CHARS,
   MAX_ASSISTANT_MESSAGE_CHARS,
   getAssistantRouteLabel,
   matchSavedAssistantRoute,
@@ -32,24 +35,37 @@ import {
   cancelAssistantBackground,
   cancelAssistantRun,
   compactAssistantSession,
+  createAssistantAgent,
+  fetchAssistantAgents,
+  fetchAssistantBoardDiff,
+  fetchAssistantBoardHistory,
+  fetchAssistantBoardVersion,
   fetchAssistantMessages,
   fetchAssistantSchedules,
   fetchAssistantState,
+  fetchAssistantSysctxDiff,
+  fetchAssistantSysctxHistory,
+  fetchAssistantSysctxVersion,
   formatFileSize,
   formatUpdatedAt,
   listAssistantBackgrounds,
   postAssistantMessage,
+  restoreAssistantBoard,
+  restoreAssistantSysctx,
   setAssistantSecret,
   saveAssistantBoard,
+  saveAssistantSysctx,
   selectAssistantRoute,
   steerAssistantBackground,
 } from '../api.ts';
 import { useUploadQueue, type UploadTask } from '../useUploadQueue.ts';
 import type {
   AccountInfo,
+  AssistantAgentInfo,
   AssistantAttachment,
   AssistantBackgroundState,
   AssistantBoardDoc,
+  AssistantHostKind,
   AssistantMessage,
   AssistantMessagesPageInfo,
   AssistantMessagesResponse,
@@ -61,6 +77,7 @@ import type {
   FileManifestItem,
 } from '../types.ts';
 import { BackgroundDrawer } from './BackgroundDrawer.tsx';
+import { HistoryDrawer, type HistoryDrawerAdapter } from './HistoryDrawer.tsx';
 import { MarkdownViewer } from './MarkdownViewer.tsx';
 import { SchedulesView } from './SchedulesView.tsx';
 
@@ -260,6 +277,27 @@ const EMPTY_BOARD_DOC: AssistantBoardDoc = {
   updatedAt: '',
   content: '',
 };
+
+const DEFAULT_AGENT_FALLBACK: AssistantAgentInfo = {
+  agentId: DEFAULT_ASSISTANT_AGENT_ID,
+  title: '云端助手',
+  hostKind: 'cloud',
+  createdAt: '',
+  updatedAt: '',
+  lastSeenAt: null,
+  online: false,
+  runnerLastSeenAt: null,
+  activeRunsCount: 0,
+  hasForegroundRun: false,
+};
+
+type BoardModalTab = 'normal' | 'sysctx' | 'secret';
+
+function agentHostIcon(hostKind: AssistantHostKind): string {
+  if (hostKind === 'windows') return 'workers';
+  if (hostKind === 'custom') return 'spark';
+  return 'cloud';
+}
 
 const EMPTY_MESSAGE_LIST_STATE: MessageListState = {
   messages: [],
@@ -568,6 +606,21 @@ export function AssistantView({
       return next;
     });
   }, []);
+  const [agents, setAgents] = useState<AssistantAgentInfo[]>([DEFAULT_AGENT_FALLBACK]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(DEFAULT_ASSISTANT_AGENT_ID);
+  const selectedAgent = useMemo(
+    () => agents.find((a) => a.agentId === selectedAgentId) ?? { ...DEFAULT_AGENT_FALLBACK, agentId: selectedAgentId, title: selectedAgentId },
+    [agents, selectedAgentId],
+  );
+  const isDesktopMirror = selectedAgent.hostKind === 'windows';
+
+  const [createAgentOpen, setCreateAgentOpen] = useState(false);
+  const [newAgentTitle, setNewAgentTitle] = useState('');
+  const [newAgentId, setNewAgentId] = useState('');
+  const [newAgentHostKind, setNewAgentHostKind] = useState<AssistantHostKind>('cloud');
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [createAgentError, setCreateAgentError] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -599,6 +652,7 @@ export function AssistantView({
   const [bgDrawerError, setBgDrawerError] = useState<string | null>(null);
   const [hasUnreadBelow, setHasUnreadBelow] = useState<boolean>(false);
   const [board, setBoard] = useState<AssistantBoardDoc>(EMPTY_BOARD_DOC);
+  const [sysctx, setSysctx] = useState<AssistantBoardDoc>(EMPTY_BOARD_DOC);
   const [secretBoard, setSecretBoard] = useState<AssistantBoardDoc>(EMPTY_BOARD_DOC);
   const [schedules, setSchedules] = useState<AssistantScheduleItem[]>([]);
   const [runner, setRunner] = useState<AssistantRunnerStatus>({
@@ -615,13 +669,17 @@ export function AssistantView({
   const [routeSaving, setRouteSaving] = useState(false);
 
   const [boardOpen, setBoardOpen] = useState(false);
-  const [boardTab, setBoardTab] = useState<'normal' | 'secret'>('normal');
+  const [boardTab, setBoardTab] = useState<BoardModalTab>('normal');
   const [boardBaseVersion, setBoardBaseVersion] = useState(0);
   const [boardDraft, setBoardDraft] = useState('');
+  const [boardSummaryDraft, setBoardSummaryDraft] = useState('');
   const [boardSaving, setBoardSaving] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
-  const boardTabRef = useRef<'normal' | 'secret'>('normal');
+  const [historyTarget, setHistoryTarget] = useState<BoardModalTab | null>(null);
+  const boardTabRef = useRef<BoardModalTab>('normal');
   boardTabRef.current = boardTab;
+  const historyTargetRef = useRef<BoardModalTab | null>(null);
+  historyTargetRef.current = historyTarget;
 
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -651,7 +709,7 @@ export function AssistantView({
   const [armed, setArmed] = useState(false);
   const armedRef = useRef(false);
   armedRef.current = armed;
-  const { pair, begin, accept, hide, tokenFor, seconds } = useTurnPreview(csrfToken, subView === 'chat');
+  const { pair, begin, accept, hide, tokenFor, seconds } = useTurnPreview(csrfToken, subView === 'chat', selectedAgentId);
   const longPress = useRef<number | undefined>(undefined);
   const stopPress = useCallback(() => window.clearTimeout(longPress.current), []);
   const revealRef = useRef(false);
@@ -675,17 +733,125 @@ export function AssistantView({
       setRecentBackgrounds([]);
       setCompactSnapshotMsgId(null);
       setSecretBoard(EMPTY_BOARD_DOC);
+      if (historyTargetRef.current === 'secret') {
+        setHistoryTarget(null);
+      }
       if (boardTabRef.current === 'secret') {
         setBoardOpen(false);
         setBoardDraft('');
+        setBoardSummaryDraft('');
         setBoardBaseVersion(0);
         setBoardError(null);
       }
-      setBoardTab('normal');
+      setBoardTab((cur) => (cur === 'secret' ? 'normal' : cur));
       setInputText('');
       for (const task of draftRef.current) removeDraft(task.key);
     }
   }, [stopPress, removeDraft, hide, setInputText]);
+
+  const loadAgents = useCallback(async () => {
+    try {
+      const res = await fetchAssistantAgents();
+      if (Array.isArray(res.agents) && res.agents.length > 0) {
+        setAgents(res.agents);
+      }
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      // Keep fallback default agent list if transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAgents();
+  }, [loadAgents]);
+
+  const handleSelectAgent = useCallback((nextAgentId: string) => {
+    if (!nextAgentId || nextAgentId === selectedAgentId) return;
+    const wasPrivate = revealRef.current || armedRef.current;
+    revealRef.current = false;
+    viewEpoch.current++;
+    sessionEpochRef.current++;
+    stopPress();
+    setIncludeSecret(false);
+    setArmed(false);
+    hide();
+    if (wasPrivate) {
+      setInputText('');
+      for (const task of draftRef.current) removeDraft(task.key);
+    }
+    prependAnchorRef.current = null;
+    loaded.current = 0;
+    setMessageState(EMPTY_MESSAGE_LIST_STATE);
+    setLoadMoreError(null);
+    setAtTimelineTop(false);
+    setCompactSummary('');
+    setCompactCursor(0);
+    setCompactSnapshotMsgId(null);
+    setActiveBackgrounds([]);
+    setRecentBackgrounds([]);
+    setHandoffInboxCount(0);
+    setHasUnreadBelow(false);
+    setCancelingRunId(null);
+    setCompacting(false);
+    setCompactStatusText(null);
+    prevActiveBgCountRef.current = 0;
+    setBoard(EMPTY_BOARD_DOC);
+    setSysctx(EMPTY_BOARD_DOC);
+    setSecretBoard(EMPTY_BOARD_DOC);
+    setBoardOpen(false);
+    setBoardTab('normal');
+    setBoardDraft('');
+    setBoardSummaryDraft('');
+    setBoardBaseVersion(0);
+    setBoardError(null);
+    setHistoryTarget(null);
+    setBgDrawerOpen(false);
+    setClearDialogOpen(false);
+    setSchedules([]);
+    setRoutes(DEFAULT_ASSISTANT_ROUTES.map((r) => ({ ...r })));
+    setSelectedRoute(DEFAULT_ASSISTANT_ROUTE);
+    setRunner({ online: false, lastSeenAt: null, quotas: null, activeRunId: null });
+    setLoadError(null);
+    setActionError(null);
+    setLoading(true);
+    setSelectedAgentId(nextAgentId);
+  }, [hide, removeDraft, selectedAgentId, setInputText, stopPress]);
+
+  const handleOpenCreateAgent = useCallback(() => {
+    setNewAgentTitle('');
+    setNewAgentId('');
+    setNewAgentHostKind('cloud');
+    setCreateAgentError(null);
+    setCreateAgentOpen(true);
+  }, []);
+
+  const handleCreateAgentSubmit = useCallback(async () => {
+    if (creatingAgent) return;
+    const title = newAgentTitle.trim();
+    if (!title) {
+      setCreateAgentError('请填写助手名称。');
+      return;
+    }
+    setCreatingAgent(true);
+    setCreateAgentError(null);
+    try {
+      const res = await createAssistantAgent({
+        title,
+        ...(newAgentId.trim() ? { agentId: newAgentId.trim() } : {}),
+        hostKind: newAgentHostKind,
+        csrfToken,
+      });
+      setAgents(res.agents);
+      setCreateAgentOpen(false);
+      handleSelectAgent(res.agent.agentId);
+      onFlashStatus(`已创建长期助手「${res.agent.title}」`);
+    } catch (err) {
+      if (err instanceof NotLoggedInError) return;
+      setCreateAgentError(err instanceof ApiError ? err.message : '创建长期助手失败，请重试。');
+    } finally {
+      setCreatingAgent(false);
+    }
+  }, [creatingAgent, csrfToken, handleSelectAgent, newAgentHostKind, newAgentId, newAgentTitle, onFlashStatus]);
 
   useLayoutEffect(() => {
     // Never restore a formerly private draft in an ordinary composer.
@@ -748,6 +914,7 @@ export function AssistantView({
     setActionError(null);
     try {
       const result = await setAssistantSecret(csrfToken, {
+        agentId: selectedAgentId,
         ...(single ? { messageIds: [msg.id] } : { runId: msg.runId }),
         secret, regenerate, includeSecret, previewToken: tokenFor(msg),
       });
@@ -807,6 +974,7 @@ export function AssistantView({
       hasMoreMessages?: boolean;
       totalMessages?: number;
       board: AssistantBoardDoc;
+      sysctx?: AssistantBoardDoc;
       secretBoard?: AssistantBoardDoc;
       schedules?: AssistantScheduleItem[];
       routes: AssistantRouteInfo[];
@@ -846,6 +1014,9 @@ export function AssistantView({
         Array.isArray(snap.session?.handoffInbox) ? snap.session.handoffInbox.length : 0,
       );
       setBoard(snap.board || EMPTY_BOARD_DOC);
+      if (snap.sysctx) {
+        setSysctx(snap.sysctx);
+      }
       if (revealRef.current && snap.secretBoard) {
         setSecretBoard(snap.secretBoard);
       } else if (!revealRef.current) {
@@ -869,7 +1040,7 @@ export function AssistantView({
     setBgDrawerLoading(true);
     setBgDrawerError(null);
     try {
-      const res = await listAssistantBackgrounds({ csrfToken });
+      const res = await listAssistantBackgrounds({ agentId: selectedAgentId, csrfToken });
       // Drop stale snapshots if privacy mode toggled or a message was privatized mid-flight.
       if (epoch !== sessionEpochRef.current) return;
       setBackgroundLimit(res.limit);
@@ -883,7 +1054,7 @@ export function AssistantView({
     } finally {
       if (epoch === sessionEpochRef.current) setBgDrawerLoading(false);
     }
-  }, [csrfToken]);
+  }, [csrfToken, selectedAgentId]);
 
   const handleOpenBgDrawer = useCallback(() => {
     setBgDrawerOpen(true);
@@ -894,7 +1065,7 @@ export function AssistantView({
     async (bgId: string, message: string, mode: 'followup' | 'interrupt'): Promise<boolean> => {
       setBgDrawerError(null);
       try {
-        const res = await steerAssistantBackground({ bgId, message, mode, csrfToken });
+        const res = await steerAssistantBackground({ agentId: selectedAgentId, bgId, message, mode, csrfToken });
         if (res.status === 'already_completed') {
           onFlashStatus('该后台任务已完工，可在时间线查看结果');
         } else {
@@ -908,14 +1079,14 @@ export function AssistantView({
         return false;
       }
     },
-    [csrfToken, onFlashStatus, refreshBackgrounds],
+    [csrfToken, onFlashStatus, refreshBackgrounds, selectedAgentId],
   );
 
   const handleCancelBackground = useCallback(
     async (bgId: string) => {
       setBgDrawerError(null);
       try {
-        const res = await cancelAssistantBackground({ bgId, csrfToken });
+        const res = await cancelAssistantBackground({ agentId: selectedAgentId, bgId, csrfToken });
         if (res.status === 'already_completed') {
           onFlashStatus('该后台任务已完工');
         } else {
@@ -927,13 +1098,13 @@ export function AssistantView({
         setBgDrawerError(err instanceof ApiError ? err.message : '停止后台任务失败，请重试。');
       }
     },
-    [csrfToken, onFlashStatus, refreshBackgrounds],
+    [csrfToken, onFlashStatus, refreshBackgrounds, selectedAgentId],
   );
 
   const refreshSchedules = useCallback(async () => {
-    const res = await fetchAssistantSchedules();
+    const res = await fetchAssistantSchedules({ agentId: selectedAgentId });
     setSchedules(res.schedules);
-  }, []);
+  }, [selectedAgentId]);
 
   const loadState = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -944,13 +1115,22 @@ export function AssistantView({
       try {
         const epoch = sessionEpochRef.current;
         const need = loaded.current;
-        const res = await fetchAssistantState({ includeSecret, limit: need > ASSISTANT_MESSAGE_PAGE_SIZE ? need : undefined });
+        const res = await fetchAssistantState({
+          agentId: selectedAgentId,
+          includeSecret,
+          limit: need > ASSISTANT_MESSAGE_PAGE_SIZE ? need : undefined,
+        });
         if (epoch !== sessionEpochRef.current) return;
         // Preserve the anchor when changing modes even beyond the server's 100-message cap.
         while (res.session.messages.length < need && res.messagesPage?.hasMore) {
           const before = res.session.messages[0]?.id;
           if (!before) break;
-          const older = await fetchAssistantMessages({ includeSecret, before, limit: need - res.session.messages.length });
+          const older = await fetchAssistantMessages({
+            agentId: selectedAgentId,
+            includeSecret,
+            before,
+            limit: need - res.session.messages.length,
+          });
           if (epoch !== sessionEpochRef.current || !older.messages.length) return;
           res.session.messages.unshift(...older.messages);
           res.messagesPage = older;
@@ -966,7 +1146,7 @@ export function AssistantView({
         if (!silent) setLoading(false);
       }
     },
-    [applyStateSnapshot, includeSecret],
+    [applyStateSnapshot, includeSecret, selectedAgentId],
   );
 
   // 初始拉取完整状态
@@ -998,7 +1178,10 @@ export function AssistantView({
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
     const epoch = viewEpoch.current;
-    const es = new EventSource(`/api/ai-desk/assistant/stream${includeSecret ? '?includeSecret=1' : ''}`, { withCredentials: true });
+    const streamQs = new URLSearchParams();
+    if (includeSecret) streamQs.set('includeSecret', '1');
+    streamQs.set('agentId', selectedAgentId);
+    const es = new EventSource(`/api/ai-desk/assistant/stream?${streamQs.toString()}`, { withCredentials: true });
 
     const parseJson = (raw: string): Record<string, unknown> | null => {
       if (epoch !== viewEpoch.current) return null;
@@ -1025,6 +1208,10 @@ export function AssistantView({
           totalMessages:
             typeof data.totalMessages === 'number' ? data.totalMessages : undefined,
           board: data.board as AssistantBoardDoc,
+          sysctx:
+            data.sysctx && typeof data.sysctx === 'object'
+              ? (data.sysctx as AssistantBoardDoc)
+              : undefined,
           secretBoard:
             revealRef.current && data.secretBoard && typeof data.secretBoard === 'object'
               ? (data.secretBoard as AssistantBoardDoc)
@@ -1045,7 +1232,21 @@ export function AssistantView({
       const data = parseJson(evt.data);
       if (!data) return;
       if (data.runner && typeof data.runner === 'object') {
-        setRunner(data.runner as AssistantRunnerStatus);
+        const nextRunner = data.runner as AssistantRunnerStatus;
+        setRunner(nextRunner);
+        setAgents((prev) =>
+          prev.map((a) =>
+            a.agentId === selectedAgentId
+              ? {
+                  ...a,
+                  online: Boolean(nextRunner.online),
+                  runnerLastSeenAt: nextRunner.lastSeenAt,
+                  activeRunsCount: nextRunner.activeRuns?.length ?? 0,
+                  hasForegroundRun: Boolean(nextRunner.activeRunId),
+                }
+              : a,
+          ),
+        );
       }
       if (Array.isArray(data.routes)) {
         setRoutes(data.routes as AssistantRouteInfo[]);
@@ -1297,6 +1498,13 @@ export function AssistantView({
       }
     };
 
+    const onSysctxUpdated = (evt: MessageEvent) => {
+      const data = parseJson(evt.data);
+      if (data && data.sysctx && typeof data.sysctx === 'object') {
+        setSysctx(data.sysctx as AssistantBoardDoc);
+      }
+    };
+
     const onSecretBoardUpdated = (evt: MessageEvent) => {
       const data = parseJson(evt.data);
       if (revealRef.current && data && data.board && typeof data.board === 'object') {
@@ -1340,6 +1548,7 @@ export function AssistantView({
     es.addEventListener('complete', onComplete);
     es.addEventListener('route_changed', onRouteChanged);
     es.addEventListener('board_updated', onBoardUpdated);
+    es.addEventListener('sysctx_updated', onSysctxUpdated);
     es.addEventListener('secret_board_updated', onSecretBoardUpdated);
     es.addEventListener('schedules_updated', onSchedulesUpdated);
     es.addEventListener('session_cleared', onSessionCleared);
@@ -1347,7 +1556,7 @@ export function AssistantView({
     return () => {
       es.close();
     };
-  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged, resetConversation, refreshBackgrounds]);
+  }, [applyStateSnapshot, onFlashStatus, includeSecret, replacePrivate, onFilesChanged, resetConversation, refreshBackgrounds, selectedAgentId]);
 
   // 手机锁屏切回页面时静默刷新一次完整状态，保证不丢半截流式内容
   useEffect(() => {
@@ -1484,7 +1693,7 @@ export function AssistantView({
       let res: AssistantMessagesResponse;
       const pages: AssistantMessage[] = [];
       do {
-        res = await fetchAssistantMessages({ before, includeSecret, limit: ASSISTANT_MESSAGE_PAGE_SIZE });
+        res = await fetchAssistantMessages({ agentId: selectedAgentId, before, includeSecret, limit: ASSISTANT_MESSAGE_PAGE_SIZE });
         if (capturedEpoch !== sessionEpochRef.current) return;
         pages.unshift(...res.messages);
         if (!res.oldestMessageId || res.oldestMessageId === before) break;
@@ -1508,7 +1717,7 @@ export function AssistantView({
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [hasMoreMessages, messages, includeSecret]);
+  }, [hasMoreMessages, messages, includeSecret, selectedAgentId]);
 
   const timelineItems = useMemo(() => buildTimelineItems(messages, includeSecret, pair), [messages, includeSecret, pair]);
   useLayoutEffect(() => {
@@ -1537,7 +1746,7 @@ export function AssistantView({
       setActionError(null);
       setRouteSaving(true);
       try {
-        const res = await selectAssistantRoute({ route: nextRoute, csrfToken });
+        const res = await selectAssistantRoute({ agentId: selectedAgentId, route: nextRoute, csrfToken });
         setSelectedRoute(res.selectedRoute);
         onFlashStatus(`已切换至 ${getAssistantRouteLabel(res.selectedRoute, routesRef.current)}`);
       } catch (err) {
@@ -1548,7 +1757,7 @@ export function AssistantView({
         setRouteSaving(false);
       }
     },
-    [csrfToken, onFlashStatus, selectedRoute],
+    [csrfToken, onFlashStatus, selectedAgentId, selectedRoute],
   );
 
   const handleAddFiles = useCallback((picked: File[]) => {
@@ -1579,6 +1788,7 @@ export function AssistantView({
     Array.from(e.dataTransfer?.types ?? []).includes('Files');
 
   const handleSend = useCallback(async () => {
+    if (isDesktopMirror) return;
     const submittedText = inputText;
     const trimmed = submittedText.trim();
     const attachmentRefs = readyAttachments.map((t) => ({ fileId: (t.file as FileManifestItem).id }));
@@ -1597,6 +1807,7 @@ export function AssistantView({
     try {
       const epoch = sessionEpochRef.current;
       const res = await postAssistantMessage({
+        agentId: selectedAgentId,
         secret: includeSecret || !!ticket,
         oneShot: !!ticket,
         content: trimmed,
@@ -1636,7 +1847,7 @@ export function AssistantView({
     } finally {
       setSending(false);
     }
-  }, [csrfToken, includeSecret, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selected, sending, armed, accept, begin, hide, routeSaving, removeDraft, setInputText]);
+  }, [csrfToken, includeSecret, isDesktopMirror, hasUploadingAttachment, inputText, isPrivacyLockedTurn, readyAttachments, scrollTimelineToBottom, selected, selectedAgentId, sending, armed, accept, begin, hide, routeSaving, removeDraft, setInputText]);
 
   const handleCancel = useCallback(async () => {
     const targetRunId = activeAssistantMsg?.runId;
@@ -1645,6 +1856,7 @@ export function AssistantView({
     setActionError(null);
     try {
       const res = await cancelAssistantRun({
+        agentId: selectedAgentId,
         runId: targetRunId,
         csrfToken,
       });
@@ -1667,7 +1879,7 @@ export function AssistantView({
       setCancelingRunId((cur) => (cur === targetRunId ? null : cur));
       setActionError(err instanceof ApiError ? err.message : '停止生成失败，请重试。');
     }
-  }, [activeAssistantMsg, cancelingRunId, csrfToken, onFlashStatus]);
+  }, [activeAssistantMsg, cancelingRunId, csrfToken, onFlashStatus, selectedAgentId]);
 
   const handleTriggerCompact = useCallback(async () => {
     if (compacting || messages.length === 0) return;
@@ -1675,7 +1887,7 @@ export function AssistantView({
     setActionError(null);
     setCompactStatusText('正在请求压缩上下文…');
     try {
-      await compactAssistantSession({ clearMessages: false, csrfToken });
+      await compactAssistantSession({ agentId: selectedAgentId, clearMessages: false, csrfToken });
       onFlashStatus('已触发上下文压缩');
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
@@ -1683,14 +1895,14 @@ export function AssistantView({
       setCompactStatusText(null);
       setActionError(err instanceof ApiError ? err.message : '压缩上下文失败，请重试。');
     }
-  }, [compacting, csrfToken, messages.length, onFlashStatus]);
+  }, [compacting, csrfToken, messages.length, onFlashStatus, selectedAgentId]);
 
   const handleConfirmClear = useCallback(async () => {
     if (clearing) return;
     setClearing(true);
     setActionError(null);
     try {
-      await compactAssistantSession({ clearMessages: true, csrfToken });
+      await compactAssistantSession({ agentId: selectedAgentId, clearMessages: true, csrfToken });
       resetConversation();
       setClearDialogOpen(false);
       onFlashStatus('已清空对话（态势板已保留）');
@@ -1700,69 +1912,184 @@ export function AssistantView({
     } finally {
       setClearing(false);
     }
-  }, [clearing, csrfToken, onFlashStatus, resetConversation]);
+  }, [clearing, csrfToken, onFlashStatus, resetConversation, selectedAgentId]);
 
   const boardUnavailable = loading || Boolean(loadError);
+  const getDocForTab = useCallback((tab: BoardModalTab): AssistantBoardDoc => {
+    if (tab === 'secret') return secretBoard;
+    if (tab === 'sysctx') return sysctx;
+    return board;
+  }, [board, secretBoard, sysctx]);
+
   const handleCloseBoard = useCallback(() => {
     setBoardOpen(false);
     setBoardDraft('');
+    setBoardSummaryDraft('');
     setBoardBaseVersion(0);
     setBoardError(null);
+    setHistoryTarget(null);
   }, []);
 
-  const handleOpenBoard = useCallback(() => {
+  const handleOpenBoard = useCallback((preferredTab?: BoardModalTab) => {
     if (boardUnavailable) return;
-    const initialTab: 'normal' | 'secret' = includeSecret ? 'secret' : 'normal';
-    const target = initialTab === 'secret' ? secretBoard : board;
+    const initialTab: BoardModalTab =
+      preferredTab && (preferredTab !== 'secret' || includeSecret)
+        ? preferredTab
+        : (includeSecret ? 'secret' : 'normal');
+    const target = getDocForTab(initialTab);
     setBoardTab(initialTab);
     setBoardBaseVersion(target.version);
     setBoardDraft(target.content);
+    setBoardSummaryDraft('');
     setBoardError(null);
     setBoardOpen(true);
-  }, [board, boardUnavailable, includeSecret, secretBoard]);
+  }, [boardUnavailable, getDocForTab, includeSecret]);
 
-  const handleSwitchBoardTab = useCallback((nextTab: 'normal' | 'secret') => {
+  const handleSwitchBoardTab = useCallback((nextTab: BoardModalTab) => {
     if (nextTab === 'secret' && !includeSecret) return;
     if (nextTab === boardTab) return;
-    const target = nextTab === 'secret' ? secretBoard : board;
+    const target = getDocForTab(nextTab);
     setBoardTab(nextTab);
     setBoardBaseVersion(target.version);
     setBoardDraft(target.content);
+    setBoardSummaryDraft('');
     setBoardError(null);
-  }, [board, boardTab, includeSecret, secretBoard]);
+  }, [boardTab, getDocForTab, includeSecret]);
+
+  const activeBoardMaxChars = boardTab === 'sysctx' ? MAX_ASSISTANT_SYSCTX_CHARS : MAX_ASSISTANT_SHAREBOARD_CHARS;
 
   const handleSaveBoard = useCallback(async () => {
     if (boardSaving) return;
-    if (boardDraft.length > MAX_ASSISTANT_SHAREBOARD_CHARS) {
-      setBoardError(`态势板内容不能超过 ${MAX_ASSISTANT_SHAREBOARD_CHARS} 字符。`);
+    const savingTab: BoardModalTab =
+      boardTab === 'secret' && includeSecret
+        ? 'secret'
+        : boardTab === 'sysctx'
+          ? 'sysctx'
+          : 'normal';
+    const maxChars = savingTab === 'sysctx' ? MAX_ASSISTANT_SYSCTX_CHARS : MAX_ASSISTANT_SHAREBOARD_CHARS;
+    if (boardDraft.length > maxChars) {
+      setBoardError(`${savingTab === 'sysctx' ? '私有设定' : '态势板'}内容不能超过 ${maxChars} 字符。`);
       return;
     }
-    const savingTab: 'normal' | 'secret' = includeSecret && boardTab === 'secret' ? 'secret' : 'normal';
     setBoardSaving(true);
     setBoardError(null);
+    const summary = boardSummaryDraft.trim() || undefined;
     try {
-      const res = await saveAssistantBoard({
-        content: boardDraft,
-        ifVersion: boardBaseVersion,
-        scope: savingTab,
-        includeSecret: savingTab === 'secret',
-        csrfToken,
-      });
-      if (savingTab === 'secret') {
-        if (revealRef.current) setSecretBoard(res.board);
-        onFlashStatus('私密态势板已保存');
+      if (savingTab === 'sysctx') {
+        const res = await saveAssistantSysctx({
+          agentId: selectedAgentId,
+          content: boardDraft,
+          ifVersion: boardBaseVersion,
+          summary,
+          csrfToken,
+        });
+        setSysctx(res.sysctx);
+        onFlashStatus('私有设定已保存');
       } else {
-        setBoard(res.board);
-        onFlashStatus('普通态势板已保存');
+        const res = await saveAssistantBoard({
+          agentId: selectedAgentId,
+          content: boardDraft,
+          ifVersion: boardBaseVersion,
+          summary,
+          scope: savingTab,
+          includeSecret: savingTab === 'secret',
+          csrfToken,
+        });
+        if (savingTab === 'secret') {
+          if (revealRef.current) setSecretBoard(res.board);
+          onFlashStatus('私密态势板已保存');
+        } else {
+          setBoard(res.board);
+          onFlashStatus('普通态势板已保存');
+        }
       }
       handleCloseBoard();
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
-      setBoardError(err instanceof ApiError ? err.message : '保存态势板失败，请重试。');
+      setBoardError(err instanceof ApiError ? err.message : '保存失败，请重试。');
     } finally {
       setBoardSaving(false);
     }
-  }, [boardBaseVersion, boardDraft, boardSaving, boardTab, csrfToken, handleCloseBoard, includeSecret, onFlashStatus]);
+  }, [boardBaseVersion, boardDraft, boardSaving, boardSummaryDraft, boardTab, csrfToken, handleCloseBoard, includeSecret, onFlashStatus, selectedAgentId]);
+
+  const historyDrawerAdapter = useMemo<HistoryDrawerAdapter | null>(() => {
+    if (!historyTarget) return null;
+    if (historyTarget === 'secret' && !includeSecret) return null;
+    const doc = getDocForTab(historyTarget);
+    const agentLabel = selectedAgent.title || selectedAgentId;
+    if (historyTarget === 'sysctx') {
+      return {
+        adapterKey: `assistant:${selectedAgentId}:sysctx`,
+        title: `私有设定 · ${agentLabel}`,
+        currentVersion: doc.version,
+        fetchHistory: () => fetchAssistantSysctxHistory({ agentId: selectedAgentId }),
+        fetchVersion: (version) => fetchAssistantSysctxVersion({ agentId: selectedAgentId, version }),
+        fetchDiff: (params) => fetchAssistantSysctxDiff({ agentId: selectedAgentId, ...params }),
+        restoreVersion: async (targetVersion) => {
+          const res = await restoreAssistantSysctx({
+            agentId: selectedAgentId,
+            version: targetVersion,
+            ifVersion: doc.version,
+            csrfToken,
+          });
+          setSysctx(res.sysctx);
+          if (boardTabRef.current === 'sysctx') {
+            setBoardDraft(res.sysctx.content);
+            setBoardBaseVersion(res.sysctx.version);
+            setBoardError(null);
+          }
+          setHistoryTarget(null);
+          onFlashStatus(`已恢复私有设定至 v${targetVersion}`);
+        },
+      };
+    }
+    const scope: 'normal' | 'secret' = historyTarget === 'secret' ? 'secret' : 'normal';
+    const isSecretScope = scope === 'secret';
+    return {
+      adapterKey: `assistant:${selectedAgentId}:board:${scope}`,
+      title: `${isSecretScope ? '私密态势板' : '普通态势板'} · ${agentLabel}`,
+      currentVersion: doc.version,
+      fetchHistory: () => fetchAssistantBoardHistory({
+        agentId: selectedAgentId,
+        scope,
+        includeSecret: isSecretScope,
+      }),
+      fetchVersion: (version) => fetchAssistantBoardVersion({
+        agentId: selectedAgentId,
+        version,
+        scope,
+        includeSecret: isSecretScope,
+      }),
+      fetchDiff: (params) => fetchAssistantBoardDiff({
+        agentId: selectedAgentId,
+        ...params,
+        scope,
+        includeSecret: isSecretScope,
+      }),
+      restoreVersion: async (targetVersion) => {
+        const res = await restoreAssistantBoard({
+          agentId: selectedAgentId,
+          version: targetVersion,
+          ifVersion: doc.version,
+          scope,
+          includeSecret: isSecretScope,
+          csrfToken,
+        });
+        if (isSecretScope) {
+          if (revealRef.current) setSecretBoard(res.board);
+        } else {
+          setBoard(res.board);
+        }
+        if (boardTabRef.current === scope) {
+          setBoardDraft(res.board.content);
+          setBoardBaseVersion(res.board.version);
+          setBoardError(null);
+        }
+        setHistoryTarget(null);
+        onFlashStatus(`已恢复${isSecretScope ? '私密态势板' : '普通态势板'}至 v${targetVersion}`);
+      },
+    };
+  }, [csrfToken, getDocForTab, historyTarget, includeSecret, onFlashStatus, selectedAgent.title, selectedAgentId]);
 
   const handleInputKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -1794,7 +2121,53 @@ export function AssistantView({
   );
 
   const lockLabel = includeSecret ? '退出私密模式' : armed ? '取消单轮私密' : '仅下一轮设为私密';
-  const header = <DeskHeader settings={
+  const agentBar = (
+    <div className="wrap agent-bar__inner" data-testid="assistant-agent-bar">
+      <div className="agent-bar__tabs" role="tablist" aria-label="长期助手切换">
+        {agents.map((agent) => {
+          const active = agent.agentId === selectedAgentId;
+          const isOnline = active ? runner.online : agent.online;
+          const isWin = agent.hostKind === 'windows';
+          const statusTitle = isWin
+            ? `桌面助手镜像${agent.lastSeenAt ? ` · 最近同步 ${formatUpdatedAt(agent.lastSeenAt)}` : ''}`
+            : (isOnline ? 'Runner 在线' : 'Runner 离线');
+          return (
+            <button
+              key={agent.agentId}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`agent-tab-${agent.agentId}`}
+              data-host-kind={agent.hostKind}
+              className={`agent-pill${active ? ' is-active' : ''}${isWin ? ' is-windows' : ''}`}
+              title={`${agent.title} (${agent.agentId}) · ${statusTitle}`}
+              onClick={() => handleSelectAgent(agent.agentId)}
+            >
+              <Icon name={agentHostIcon(agent.hostKind)} />
+              <span className="agent-pill__title">{agent.title}</span>
+              <span
+                className={`agent-pill__dot${isWin ? ' is-mirror' : isOnline ? ' is-online' : ' is-offline'}`}
+                aria-hidden="true"
+              />
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        className="agent-add-btn"
+        data-testid="agent-create-btn"
+        title="新建长期助手"
+        aria-label="新建长期助手"
+        onClick={handleOpenCreateAgent}
+      >
+        <Icon name="plus" />
+        <span>新建</span>
+      </button>
+    </div>
+  );
+
+  const header = <DeskHeader agentBar={agentBar} settings={
     <Menu id="settings" label="设置" className={`picker settings${includeSecret ? ' on' : ''}`} icon="gear">
       <Action icon="lockIcon" tone="primary" pressed={includeSecret} testId="secret-mode" disabled={sending || subView !== 'chat'}
         hint={includeSecret ? '退出后隐藏所有私密消息' : '查看全部私密消息'} onClick={() => switchView(!includeSecret)}>
@@ -1809,21 +2182,21 @@ export function AssistantView({
       <Action icon="calendar" testId="assistant-schedules-btn" onClick={() => onChangeSubView(subView === 'chat' ? 'schedules' : 'chat')}>
         {subView === 'chat' ? `计划任务 (${activeScheduleCount})` : '返回对话'}
       </Action>
-      <Action icon="board" disabled={boardUnavailable || subView !== 'chat'} onClick={handleOpenBoard}>态势板 (Board)</Action>
-      <Action icon="compact" disabled={compacting || !messages.length || subView !== 'chat'} onClick={handleTriggerCompact}>
+      <Action icon="board" disabled={boardUnavailable || subView !== 'chat'} onClick={() => handleOpenBoard()}>态势板 (Board)</Action>
+      <Action icon="compact" disabled={compacting || isDesktopMirror || !messages.length || subView !== 'chat'} onClick={handleTriggerCompact}>
         {compacting ? '压缩中…' : '压缩上下文'}
       </Action>
       <hr/>
       <Action icon="trash" tone="danger" disabled={isClearBlocked || subView !== 'chat'} onClick={() => setClearDialogOpen(true)}>清空</Action>
       <hr/>
-      <div className="menuTitle">{account?.name} · {runner.online ? 'Runner 在线' : 'Runner 离线'}
-        {!runner.routesReported && ' · 尚未上报模型'}{quotaText && <div>{quotaText}</div>}
+      <div className="menuTitle">{account?.name} · {selectedAgent.title} · {isDesktopMirror ? '桌面镜像' : runner.online ? 'Runner 在线' : 'Runner 离线'}
+        {!isDesktopMirror && !runner.routesReported && ' · 尚未上报模型'}{quotaText && <div>{quotaText}</div>}
       </div>
-      <Action icon="refresh" onClick={() => loadState()}>刷新</Action>
+      <Action icon="refresh" onClick={() => { void loadAgents(); void loadState(); }}>刷新</Action>
       <Action icon="lockIcon" onClick={redirectToLogin}>登录 / 切换账号</Action>
     </Menu>
   }>
-    <RoutePickers choices={routes} selected={selected} onChange={handleRouteChange} disabled={routeSaving || noChoices}/>
+    <RoutePickers choices={routes} selected={selected} onChange={handleRouteChange} disabled={routeSaving || noChoices || isDesktopMirror}/>
   </DeskHeader>;
 
   const privateActions = (msg: AssistantMessage) => {
@@ -1846,6 +2219,7 @@ export function AssistantView({
   if (subView === 'schedules') {
     return (
       <SchedulesView
+        agentId={selectedAgentId}
         header={header}
         schedules={schedules}
         loading={loading}
@@ -1936,15 +2310,19 @@ export function AssistantView({
             </div>
           ) : messages.length === 0 ? (
             <div className="empty assistant-empty">
-              <span className="avatar"><Icon name="spark"/></span>
-              <b>今天想聊点什么？</b>
-              <p>在下方输入消息，开始新对话。</p>
-              {board.content.trim() && (
+              <span className="avatar"><Icon name={agentHostIcon(selectedAgent.hostKind)}/></span>
+              <b>{isDesktopMirror ? `${selectedAgent.title} · 远端镜像` : '今天想聊点什么？'}</b>
+              <p>
+                {isDesktopMirror
+                  ? '该助手运行于本地 Windows 客户端，同步的对话与工具调用轨迹将显示在此处。'
+                  : '在下方输入消息，开始新对话。'}
+              </p>
+              {(board.content.trim() || sysctx.content.trim()) && (
                 <button
                   type="button"
                   className="btn btn--secondary btn--compact"
                   disabled={boardUnavailable}
-                  onClick={handleOpenBoard}
+                  onClick={() => handleOpenBoard()}
                 >
                   查看当前态势板
                 </button>
@@ -2320,7 +2698,23 @@ export function AssistantView({
               </button>
             </div>
           )}
-          <div className={`composer${armed || includeSecret ? ' secret' : ''}`}>
+          {isDesktopMirror && (
+            <div className="desktop-mirror-banner" data-testid="desktop-mirror-banner" role="status">
+              <div className="desktop-mirror-banner__head">
+                <Icon name="workers" />
+                <strong>桌面助手远端镜像视图</strong>
+                {selectedAgent.lastSeenAt && (
+                  <span className="desktop-mirror-banner__sync">
+                    最近同步 {formatUpdatedAt(selectedAgent.lastSeenAt)}
+                  </span>
+                )}
+              </div>
+              <p className="desktop-mirror-banner__desc">
+                该助手运行在本地 Windows 客户端。可在此完整查看对话、开启详细模式检查工具轨迹、切换私密模式，或编辑/回滚态势板与私有设定；后续 Wave 3 将支持通过跨助手信箱远程派单。
+              </p>
+            </div>
+          )}
+          <div className={`composer${armed || includeSecret ? ' secret' : ''}${isDesktopMirror ? ' is-mirror' : ''}`}>
           {draftTasks.length > 0 && (
             <div className="assistant-draft-attachments" data-testid="assistant-draft-attachments">
               {draftTasks.map((task) => (
@@ -2378,9 +2772,14 @@ export function AssistantView({
             <textarea
               ref={textareaRef}
               id="assistant-message-input"
-              className="chat-input" autoComplete="off" readOnly={sending && (armed || includeSecret)}
+              className="chat-input" autoComplete="off" readOnly={isDesktopMirror || (sending && (armed || includeSecret))}
+              disabled={isDesktopMirror}
               rows={1}
-              placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
+              placeholder={
+                isDesktopMirror
+                  ? '该助手运行在本地 Windows 客户端（远端镜像视图；Wave 3 将支持跨助手信箱派单）'
+                  : '输入消息…（Enter 发送，Shift+Enter 换行）'
+              }
               aria-label="输入消息"
               value={inputText}
               maxLength={MAX_ASSISTANT_MESSAGE_CHARS}
@@ -2408,9 +2807,10 @@ export function AssistantView({
               }}
             />
             <button type="button" id="assistant-attach-btn" className="tool" aria-label="上传图片或文件" title="上传图片或文件"
+              disabled={isDesktopMirror}
               onClick={() => attachInputRef.current?.click()}><Icon name="paperclip"/></button>
             <button id="lock" className="tool" aria-label={lockLabel} title={lockLabel} aria-pressed={armed || includeSecret}
-              disabled={sending} onClick={() => {
+              disabled={sending || (isDesktopMirror && !includeSecret)} onClick={() => {
                 if (includeSecret) switchView(false);
                 else setArmed(value => !value);
                 textareaRef.current?.focus({ preventScroll: true });
@@ -2419,15 +2819,24 @@ export function AssistantView({
             </button>
             {(armed || includeSecret) && <span className="lock-hint">{includeSecret ? '私密模式 · 新问答均为私密' : '仅下一轮 · 刷新或 5 分钟后隐藏'}</span>}
             <button type="button" className="send assistant-send-btn" aria-label={sending ? '发送中' : '发送'}
-              disabled={sending || isPrivacyLockedTurn || routeSaving || !selected || hasUploadingAttachment || (!inputText.trim() && !readyAttachments.length)}
+              disabled={isDesktopMirror || sending || isPrivacyLockedTurn || routeSaving || !selected || hasUploadingAttachment || (!inputText.trim() && !readyAttachments.length)}
               onClick={() => void handleSend()}><Icon name="plane"/></button>
           </div>
           </div>
           <div className="runner-info">
-            <span className={`runner-badge ${runner.online ? 'is-online' : 'is-offline'}`}>
-              <span className="runner-badge__dot"/>{runner.online ? 'Runner 在线' : 'Runner 离线'}
-            </span>
-            {!runner.routesReported ? '尚未上报模型' : !selected ? '没有可用模型' : quotaText && <span className="quota-pill">{quotaText}</span>}
+            {isDesktopMirror ? (
+              <span className="runner-badge is-mirror">
+                <span className="runner-badge__dot"/>Windows 桌面助手远端镜像
+                {selectedAgent.lastSeenAt ? ` · ${formatUpdatedAt(selectedAgent.lastSeenAt)}` : ''}
+              </span>
+            ) : (
+              <>
+                <span className={`runner-badge ${runner.online ? 'is-online' : 'is-offline'}`}>
+                  <span className="runner-badge__dot"/>{runner.online ? 'Runner 在线' : 'Runner 离线'}
+                </span>
+                {!runner.routesReported ? '尚未上报模型' : !selected ? '没有可用模型' : quotaText && <span className="quota-pill">{quotaText}</span>}
+              </>
+            )}
           </div>
         </div>
       </footer>
@@ -2461,15 +2870,33 @@ export function AssistantView({
         >
           <div className="modal-card assistant-board-modal">
             <div className="assistant-board-modal__head">
-              <h2 id="board-dialog-title" className="modal-card__title">
-                {includeSecret && boardTab === 'secret' ? '私密态势板' : '普通态势板 (Board)'}
-              </h2>
-              <span className="assistant-char-count">
-                {boardDraft.length} / {MAX_ASSISTANT_SHAREBOARD_CHARS}
-              </span>
+              <div className="assistant-board-modal__title-wrap">
+                <h2 id="board-dialog-title" className="modal-card__title">
+                  {includeSecret && boardTab === 'secret'
+                    ? '私密态势板'
+                    : boardTab === 'sysctx'
+                      ? '私有设定 (SystemContext)'
+                      : '普通态势板 (Board)'}
+                </h2>
+                <span className="version-pill">v{getDocForTab(boardTab).version}</span>
+              </div>
+              <div className="assistant-board-modal__head-right">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--xs"
+                  data-testid="board-history-btn"
+                  disabled={boardSaving}
+                  onClick={() => setHistoryTarget(boardTab)}
+                >
+                  历史记录
+                </button>
+                <span className="assistant-char-count">
+                  {boardDraft.length} / {activeBoardMaxChars}
+                </span>
+              </div>
             </div>
-            {includeSecret && (
-              <div className="assistant-board-tabs" role="tablist" aria-label="态势板切换">
+            <div className="assistant-board-tabs" role="tablist" aria-label="态势板与设定切换">
+              {includeSecret && (
                 <button
                   type="button"
                   role="tab"
@@ -2481,46 +2908,80 @@ export function AssistantView({
                 >
                   私密态势板
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  data-testid="board-tab-normal"
-                  aria-selected={boardTab === 'normal'}
-                  disabled={boardSaving}
-                  className={`assistant-board-tab${boardTab === 'normal' ? ' is-active' : ''}`}
-                  onClick={() => handleSwitchBoardTab('normal')}
-                >
-                  普通态势板
-                </button>
-              </div>
-            )}
+              )}
+              <button
+                type="button"
+                role="tab"
+                data-testid="board-tab-normal"
+                aria-selected={boardTab === 'normal'}
+                disabled={boardSaving}
+                className={`assistant-board-tab${boardTab === 'normal' ? ' is-active' : ''}`}
+                onClick={() => handleSwitchBoardTab('normal')}
+              >
+                普通态势板
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="board-tab-sysctx"
+                aria-selected={boardTab === 'sysctx'}
+                disabled={boardSaving}
+                className={`assistant-board-tab${boardTab === 'sysctx' ? ' is-active' : ''}`}
+                onClick={() => handleSwitchBoardTab('sysctx')}
+              >
+                私有设定
+              </button>
+            </div>
             <p className="modal-card__desc">
               {includeSecret && boardTab === 'secret'
                 ? '仅在私密模式下可见并注入私密轮上下文，普通模式、后台压缩与历史查询均不可见（端到端加密存于 Vault）。'
-                : includeSecret
-                  ? '私密模式下普通态势板也可编辑，方便手动清理误写的敏感内容或同步脱敏进展（端到端加密存于 Vault）。'
-                  : '跨模型、跨对话持续保留的工作态势、当前目标与关键约定（端到端加密存于 Vault）。'}
+                : boardTab === 'sysctx'
+                  ? `仅注入当前助手「${selectedAgent.title}」自身系统上下文（Layer 1），其他长期助手与跨助手互看 MCP 均不可见（上限 ${MAX_ASSISTANT_SYSCTX_CHARS} 字）。`
+                  : includeSecret
+                    ? '私密模式下普通态势板也可编辑，方便手动清理误写的敏感内容或同步脱敏进展（端到端加密存于 Vault）。'
+                    : '跨模型、跨对话持续保留的公开工作态势、当前目标与关键约定；同账号其他长期助手可只读互看（端到端加密存于 Vault）。'}
             </p>
             <div className="modal-field">
               <label className="modal-field__label" htmlFor="assistant-board-input">
-                {includeSecret && boardTab === 'secret' ? '私密态势板内容' : '态势板内容'}
+                {includeSecret && boardTab === 'secret'
+                  ? '私密态势板内容'
+                  : boardTab === 'sysctx'
+                    ? '私有设定内容'
+                    : '态势板内容'}
               </label>
               <textarea
                 id="assistant-board-input"
                 className="modal-textarea assistant-board-textarea"
                 rows={8}
-                maxLength={MAX_ASSISTANT_SHAREBOARD_CHARS}
+                maxLength={activeBoardMaxChars}
                 placeholder={
                   includeSecret && boardTab === 'secret'
                     ? '仅私密模式可见的长期记忆、敏感备忘与约束…'
-                    : '例如：当前重点项目、待办事项、偏好与约束…'
+                    : boardTab === 'sysctx'
+                      ? '例如：该助手的专属角色定位、输出风格、工作目录规范与禁止事项…'
+                      : '例如：当前重点项目、待办事项、偏好与约束…'
                 }
                 value={boardDraft}
                 onChange={(e) => setBoardDraft(e.target.value)}
               />
             </div>
 
-            {!(includeSecret && boardTab === 'secret') && (
+            <div className="modal-field">
+              <label className="modal-field__label" htmlFor="assistant-board-summary-input">
+                变更摘要（可选）
+              </label>
+              <input
+                id="assistant-board-summary-input"
+                type="text"
+                className="modal-input"
+                maxLength={120}
+                placeholder="简述本次修改原因，将记录到历史版本列表"
+                value={boardSummaryDraft}
+                onChange={(e) => setBoardSummaryDraft(e.target.value)}
+              />
+            </div>
+
+            {boardTab === 'normal' && (
               <div className="assistant-summary-box">
                 <div className="assistant-summary-box__head">
                   <span>上下文压缩摘要</span>
@@ -2559,7 +3020,105 @@ export function AssistantView({
                   ? '保存中…'
                   : includeSecret && boardTab === 'secret'
                     ? '保存私密态势板'
-                    : '保存态势板'}
+                    : boardTab === 'sysctx'
+                      ? '保存私有设定'
+                      : '保存态势板'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {historyDrawerAdapter && (
+        <HistoryDrawer
+          adapter={historyDrawerAdapter}
+          onClose={() => setHistoryTarget(null)}
+        />
+      )}
+
+      {createAgentOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-agent-dialog-title"
+          data-testid="create-agent-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !creatingAgent) setCreateAgentOpen(false);
+          }}
+        >
+          <div className="modal-card">
+            <h2 id="create-agent-dialog-title" className="modal-card__title">
+              新建长期助手
+            </h2>
+            <p className="modal-card__desc">
+              每个长期助手拥有独立的对话流、公开态势板（ShareBoard）与专属私有设定（SystemContext），同账号助手间可只读互看公开态势板与脱敏历史。
+            </p>
+            <div className="modal-field">
+              <label className="modal-field__label" htmlFor="new-agent-title-input">
+                助手名称
+              </label>
+              <input
+                id="new-agent-title-input"
+                type="text"
+                className="modal-input"
+                maxLength={MAX_ASSISTANT_AGENT_TITLE_CHARS}
+                placeholder="例如：科研写作助手、运维巡检助手"
+                value={newAgentTitle}
+                onChange={(e) => setNewAgentTitle(e.target.value)}
+              />
+            </div>
+            <div className="modal-field">
+              <label className="modal-field__label" htmlFor="new-agent-id-input">
+                助手 ID（可选，留空自动生成）
+              </label>
+              <input
+                id="new-agent-id-input"
+                type="text"
+                className="modal-input"
+                maxLength={48}
+                placeholder="例如：cloud-research（小写字母/数字/短横线）"
+                value={newAgentId}
+                onChange={(e) => setNewAgentId(e.target.value)}
+              />
+            </div>
+            <div className="modal-field">
+              <label className="modal-field__label" htmlFor="new-agent-host-kind">
+                宿主类型
+              </label>
+              <select
+                id="new-agent-host-kind"
+                className="modal-input"
+                value={newAgentHostKind}
+                onChange={(e) => setNewAgentHostKind(e.target.value as AssistantHostKind)}
+              >
+                <option value="cloud">云端长期助手 (cloud)</option>
+                <option value="custom">自定义长期助手 (custom)</option>
+                <option value="windows">Windows 桌面助手镜像 (windows)</option>
+              </select>
+            </div>
+            {createAgentError && (
+              <p className="modal-error" role="alert">
+                {createAgentError}
+              </p>
+            )}
+            <div className="modal-card__actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={creatingAgent}
+                onClick={() => setCreateAgentOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary"
+                data-testid="create-agent-submit-btn"
+                disabled={creatingAgent}
+                onClick={() => void handleCreateAgentSubmit()}
+              >
+                {creatingAgent ? '创建中…' : '创建并切换'}
               </button>
             </div>
           </div>

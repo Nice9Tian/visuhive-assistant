@@ -26,6 +26,7 @@ import type {
 } from '../types.ts';
 
 interface SchedulesViewProps {
+  agentId?: string;
   schedules: AssistantScheduleItem[];
   loading: boolean;
   csrfToken: string;
@@ -238,6 +239,7 @@ function itemToForm(item: AssistantScheduleItem): ScheduleFormState {
 }
 
 export function SchedulesView({
+  agentId,
   schedules,
   loading,
   csrfToken,
@@ -347,6 +349,7 @@ export function SchedulesView({
     try {
       if (editingItem) {
         const res = await updateAssistantSchedule(editingItem.id, {
+          agentId,
           title,
           triggerType: form.triggerType,
           at,
@@ -362,6 +365,7 @@ export function SchedulesView({
         onFlashStatus('已更新计划任务');
       } else {
         const res = await createAssistantSchedule({
+          agentId,
           title,
           triggerType: form.triggerType,
           at,
@@ -382,7 +386,7 @@ export function SchedulesView({
     } finally {
       setFormSaving(false);
     }
-  }, [csrfToken, editingItem, form, formSaving, onFlashStatus, onSchedulesChange]);
+  }, [agentId, csrfToken, editingItem, form, formSaving, onFlashStatus, onSchedulesChange]);
 
   const handleTogglePause = useCallback(
     async (item: AssistantScheduleItem) => {
@@ -392,6 +396,7 @@ export function SchedulesView({
       setActionError(null);
       try {
         const res = await updateAssistantSchedule(item.id, {
+          agentId,
           status: nextStatus,
           csrfToken,
         });
@@ -404,7 +409,7 @@ export function SchedulesView({
         setBusyId(null);
       }
     },
-    [busyId, csrfToken, onFlashStatus, onSchedulesChange],
+    [agentId, busyId, csrfToken, onFlashStatus, onSchedulesChange],
   );
 
   const handleRunNow = useCallback(
@@ -413,7 +418,7 @@ export function SchedulesView({
       setBusyId(item.id);
       setActionError(null);
       try {
-        const res = await runAssistantScheduleNow(item.id, { csrfToken });
+        const res = await runAssistantScheduleNow(item.id, { agentId, csrfToken });
         onTurnTriggered(res.userMessage, res.assistantMessage);
         onSchedulesChange(
           schedules.map((s) => (s.id === res.schedule.id ? res.schedule : s)),
@@ -426,7 +431,7 @@ export function SchedulesView({
         setBusyId(null);
       }
     },
-    [busyId, csrfToken, onFlashStatus, onSchedulesChange, onTurnTriggered, schedules],
+    [agentId, busyId, csrfToken, onFlashStatus, onSchedulesChange, onTurnTriggered, schedules],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -434,7 +439,7 @@ export function SchedulesView({
     setDeleting(true);
     setActionError(null);
     try {
-      const res = await deleteAssistantSchedule(deletingItem.id, { csrfToken });
+      const res = await deleteAssistantSchedule(deletingItem.id, { agentId, csrfToken });
       onSchedulesChange(res.schedules);
       onFlashStatus(`已删除「${deletingItem.title}」`);
       setDeletingItem(null);
@@ -445,7 +450,7 @@ export function SchedulesView({
     } finally {
       setDeleting(false);
     }
-  }, [csrfToken, deleting, deletingItem, onFlashStatus, onSchedulesChange]);
+  }, [agentId, csrfToken, deleting, deletingItem, onFlashStatus, onSchedulesChange]);
 
   return (
     <div className="page-shell assistant-shell schedules-shell" data-testid="schedules-view">

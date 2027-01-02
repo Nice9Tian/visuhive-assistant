@@ -1,9 +1,11 @@
-import type { NotebookGroup, NotebookKind, NotebookItemPayload } from '@visuhive/assistant';
+import { DEFAULT_ASSISTANT_AGENT_ID, type NotebookGroup, type NotebookKind, type NotebookItemPayload } from '@visuhive/assistant';
 import { Sha256Hasher } from './sha256.ts';
 import type {
+  AssistantAgentsResponse,
   AssistantBgCancelResponse,
   AssistantBgListResponse,
   AssistantBgSteerResponse,
+  AssistantHostKind,
   AssistantMessagesResponse,
   AssistantMessage,
   AssistantScheduleStatus,
@@ -28,11 +30,13 @@ import type {
   ManifestResponse,
   MemoriesResponse,
   MemoryDetailResponse,
+  MutateAssistantAgentResponse,
   MutateAssistantScheduleResponse,
   PatchFileResponse,
   PatchItemMetaResponse,
   PostAssistantMessageResponse,
   PutAssistantBoardResponse,
+  PutAssistantSysctxResponse,
   RestoreItemResponse,
   RunAssistantScheduleResponse,
   SecretAccessActionResponse,
@@ -490,18 +494,79 @@ export function deleteMemory(
   });
 }
 
+function withAgentQuery(qs: URLSearchParams, agentId?: string): string {
+  const clean = agentId?.trim();
+  if (clean && clean !== DEFAULT_ASSISTANT_AGENT_ID) qs.set('agentId', clean);
+  const text = qs.toString();
+  return text ? `?${text}` : '';
+}
+
+export function fetchAssistantAgents(): Promise<AssistantAgentsResponse> {
+  return requestJson<AssistantAgentsResponse>('/api/ai-desk/assistant/agents');
+}
+
+export function createAssistantAgent(params: {
+  agentId?: string;
+  title: string;
+  hostKind?: AssistantHostKind;
+  deviceSlug?: string;
+  csrfToken: string;
+}): Promise<MutateAssistantAgentResponse> {
+  const body: Record<string, unknown> = { title: params.title };
+  if (params.agentId?.trim()) body.agentId = params.agentId.trim();
+  if (params.hostKind) body.hostKind = params.hostKind;
+  if (params.deviceSlug?.trim()) body.deviceSlug = params.deviceSlug.trim();
+  return requestJson<MutateAssistantAgentResponse>('/api/ai-desk/assistant/agents', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateAssistantAgent(
+  agentId: string,
+  params: {
+    title?: string;
+    hostKind?: AssistantHostKind;
+    deviceSlug?: string | null;
+    setDefault?: boolean;
+    csrfToken: string;
+  },
+): Promise<MutateAssistantAgentResponse> {
+  const body: Record<string, unknown> = {};
+  if (params.title !== undefined) body.title = params.title;
+  if (params.hostKind !== undefined) body.hostKind = params.hostKind;
+  if (params.deviceSlug !== undefined) body.deviceSlug = params.deviceSlug;
+  if (params.setDefault !== undefined) body.setDefault = params.setDefault;
+  return requestJson<MutateAssistantAgentResponse>(
+    `/api/ai-desk/assistant/agents/${encodeURIComponent(agentId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': params.csrfToken,
+      },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 export function fetchAssistantState(params?: {
+  agentId?: string;
   includeSecret?: boolean;
   limit?: number;
 }): Promise<AssistantStateResponse> {
   const qs = new URLSearchParams();
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
   if (params?.includeSecret) qs.set('includeSecret', '1');
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return requestJson<AssistantStateResponse>(`/api/ai-desk/assistant/state${suffix}`);
+  return requestJson<AssistantStateResponse>(`/api/ai-desk/assistant/state${withAgentQuery(qs, params?.agentId)}`);
 }
 
 export function fetchAssistantMessages(params?: {
+  agentId?: string;
   includeSecret?: boolean;
   before?: string;
   limit?: number;
@@ -510,11 +575,11 @@ export function fetchAssistantMessages(params?: {
   if (params?.before) qs.set('before', params.before);
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
   if (params?.includeSecret) qs.set('includeSecret', '1');
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return requestJson<AssistantMessagesResponse>(`/api/ai-desk/assistant/messages${suffix}`);
+  return requestJson<AssistantMessagesResponse>(`/api/ai-desk/assistant/messages${withAgentQuery(qs, params?.agentId)}`);
 }
 
 export function setAssistantSecret(csrfToken: string, params: {
+  agentId?: string;
   previewToken?: string; runId?: string; messageIds?: string[]; secret: boolean; regenerate?: boolean; includeSecret: boolean;
 }) {
   return requestJson<{ messages: AssistantMessage[] }>('/api/ai-desk/assistant/messages/secret', {
@@ -523,17 +588,26 @@ export function setAssistantSecret(csrfToken: string, params: {
   });
 }
 
-export function readTurnPreview(csrfToken: string, token: string, options: { signal?: AbortSignal; hide?: boolean }) {
+export function readTurnPreview(
+  csrfToken: string,
+  token: string,
+  options: { agentId?: string; signal?: AbortSignal; hide?: boolean },
+) {
   return requestJson<Pick<AssistantMessage, 'runId' | 'id' | 'route' | 'routeLabel' | 'routeSource' | 'routeLabelOnly' | 'routeUnknown' | 'status' | 'content'> & { remainingMs: number }>(
     '/api/ai-desk/assistant/preview', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken },
       signal: options.signal, keepalive: options.hide, cache: 'no-store',
-      body: JSON.stringify({ token, hide: options.hide }),
+      body: JSON.stringify({
+        token,
+        hide: options.hide,
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+      }),
     });
 }
 
 export function postAssistantMessage(params: {
+  agentId?: string;
   oneShot?: boolean;
   secret?: boolean;
   content: string;
@@ -543,6 +617,7 @@ export function postAssistantMessage(params: {
   csrfToken: string;
 }): Promise<PostAssistantMessageResponse> {
   const body: Record<string, unknown> = { content: params.content };
+  if (params.agentId) body.agentId = params.agentId;
   if (params.attachments && params.attachments.length > 0) {
     body.attachments = params.attachments.map((a) => ({ fileId: a.fileId }));
   }
@@ -550,7 +625,9 @@ export function postAssistantMessage(params: {
   if (params.forceNewSession) body.forceNewSession = true;
   if (params.secret) body.secret = true;
   if (params.oneShot) body.oneShot = true;
-  return requestJson<PostAssistantMessageResponse>(`/api/ai-desk/assistant/messages${params.secret && !params.oneShot ? '?includeSecret=1' : ''}`, {
+  const qs = new URLSearchParams();
+  if (params.secret && !params.oneShot) qs.set('includeSecret', '1');
+  return requestJson<PostAssistantMessageResponse>(`/api/ai-desk/assistant/messages${withAgentQuery(qs, params.agentId)}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -561,20 +638,25 @@ export function postAssistantMessage(params: {
 }
 
 export function cancelAssistantRun(params: {
+  agentId?: string;
   runId?: string;
   csrfToken: string;
 }): Promise<CancelAssistantResponse> {
+  const body: Record<string, unknown> = {};
+  if (params.runId) body.runId = params.runId;
+  if (params.agentId) body.agentId = params.agentId;
   return requestJson<CancelAssistantResponse>('/api/ai-desk/assistant/cancel', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify(params.runId ? { runId: params.runId } : {}),
+    body: JSON.stringify(body),
   });
 }
 
 export function listAssistantBackgrounds(params: {
+  agentId?: string;
   csrfToken: string;
 }): Promise<AssistantBgListResponse> {
   return requestJson<AssistantBgListResponse>('/api/ai-desk/assistant/bg_list', {
@@ -583,11 +665,12 @@ export function listAssistantBackgrounds(params: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify(params.agentId ? { agentId: params.agentId } : {}),
   });
 }
 
 export function steerAssistantBackground(params: {
+  agentId?: string;
   bgId: string;
   message: string;
   mode: 'followup' | 'interrupt';
@@ -600,6 +683,7 @@ export function steerAssistantBackground(params: {
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
       bgId: params.bgId,
       message: params.message,
       mode: params.mode,
@@ -608,6 +692,7 @@ export function steerAssistantBackground(params: {
 }
 
 export function cancelAssistantBackground(params: {
+  agentId?: string;
   bgId: string;
   reason?: string;
   csrfToken: string;
@@ -619,6 +704,7 @@ export function cancelAssistantBackground(params: {
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
       bgId: params.bgId,
       ...(params.reason ? { reason: params.reason } : {}),
     }),
@@ -626,6 +712,7 @@ export function cancelAssistantBackground(params: {
 }
 
 export function selectAssistantRoute(params: {
+  agentId?: string;
   route: string;
   csrfToken: string;
 }): Promise<SelectAssistantRouteResponse> {
@@ -635,11 +722,15 @@ export function selectAssistantRoute(params: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify({ route: params.route }),
+    body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      route: params.route,
+    }),
   });
 }
 
 export function compactAssistantSession(params: {
+  agentId?: string;
   clearMessages?: boolean;
   csrfToken: string;
 }): Promise<CompactAssistantResponse> {
@@ -649,39 +740,195 @@ export function compactAssistantSession(params: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
-    body: JSON.stringify({ clearMessages: Boolean(params.clearMessages) }),
+    body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      clearMessages: Boolean(params.clearMessages),
+    }),
   });
 }
 
 export function saveAssistantBoard(params: {
+  agentId?: string;
   ifVersion?: number;
   content: string;
+  summary?: string;
   scope?: 'normal' | 'secret';
   includeSecret?: boolean;
   csrfToken: string;
 }): Promise<PutAssistantBoardResponse> {
   const isSecret = params.scope === 'secret';
-  const qs = isSecret && params.includeSecret ? '?scope=secret&includeSecret=1' : (isSecret ? '?scope=secret' : '');
-  return requestJson<PutAssistantBoardResponse>(`/api/ai-desk/assistant/board${qs}`, {
+  const qs = new URLSearchParams();
+  if (isSecret) qs.set('scope', 'secret');
+  if (isSecret && params.includeSecret) qs.set('includeSecret', '1');
+  return requestJson<PutAssistantBoardResponse>(`/api/ai-desk/assistant/board${withAgentQuery(qs, params.agentId)}`, {
     method: 'PUT',
     headers: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
       content: params.content,
       ifVersion: params.ifVersion,
+      ...(params.summary ? { summary: params.summary } : {}),
       scope: isSecret ? 'secret' : 'normal',
       ...(isSecret && params.includeSecret ? { includeSecret: true } : {}),
     }),
   });
 }
 
-export function fetchAssistantSchedules(): Promise<AssistantSchedulesResponse> {
-  return requestJson<AssistantSchedulesResponse>('/api/ai-desk/assistant/schedules');
+export function fetchAssistantBoardHistory(params: {
+  agentId?: string;
+  scope?: 'normal' | 'secret';
+  includeSecret?: boolean;
+}): Promise<ItemHistoryResponse> {
+  const isSecret = params.scope === 'secret';
+  const qs = new URLSearchParams();
+  if (isSecret) qs.set('scope', 'secret');
+  if (isSecret && params.includeSecret) qs.set('includeSecret', '1');
+  return requestJson<ItemHistoryResponse>(`/api/ai-desk/assistant/board/history${withAgentQuery(qs, params.agentId)}`);
+}
+
+export function fetchAssistantBoardVersion(params: {
+  agentId?: string;
+  version: number;
+  scope?: 'normal' | 'secret';
+  includeSecret?: boolean;
+}): Promise<ItemVersionResponse> {
+  const isSecret = params.scope === 'secret';
+  const qs = new URLSearchParams();
+  if (isSecret) qs.set('scope', 'secret');
+  if (isSecret && params.includeSecret) qs.set('includeSecret', '1');
+  return requestJson<ItemVersionResponse>(
+    `/api/ai-desk/assistant/board/versions/${encodeURIComponent(String(params.version))}${withAgentQuery(qs, params.agentId)}`,
+  );
+}
+
+export function fetchAssistantBoardDiff(params: {
+  agentId?: string;
+  from: number;
+  to?: number;
+  context?: number;
+  scope?: 'normal' | 'secret';
+  includeSecret?: boolean;
+}): Promise<ItemDiffResponse> {
+  const isSecret = params.scope === 'secret';
+  const qs = new URLSearchParams({ from: String(params.from) });
+  if (params.to !== undefined) qs.set('to', String(params.to));
+  if (params.context !== undefined) qs.set('context', String(params.context));
+  if (isSecret) qs.set('scope', 'secret');
+  if (isSecret && params.includeSecret) qs.set('includeSecret', '1');
+  return requestJson<ItemDiffResponse>(`/api/ai-desk/assistant/board/diff${withAgentQuery(qs, params.agentId)}`);
+}
+
+export function restoreAssistantBoard(params: {
+  agentId?: string;
+  version: number;
+  ifVersion?: number;
+  summary?: string;
+  scope?: 'normal' | 'secret';
+  includeSecret?: boolean;
+  csrfToken: string;
+}): Promise<PutAssistantBoardResponse> {
+  const isSecret = params.scope === 'secret';
+  const qs = new URLSearchParams();
+  if (isSecret) qs.set('scope', 'secret');
+  if (isSecret && params.includeSecret) qs.set('includeSecret', '1');
+  return requestJson<PutAssistantBoardResponse>(`/api/ai-desk/assistant/board/restore${withAgentQuery(qs, params.agentId)}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      version: params.version,
+      ...(params.ifVersion !== undefined ? { ifVersion: params.ifVersion } : {}),
+      ...(params.summary ? { summary: params.summary } : {}),
+      scope: isSecret ? 'secret' : 'normal',
+      ...(isSecret && params.includeSecret ? { includeSecret: true } : {}),
+    }),
+  });
+}
+
+export function saveAssistantSysctx(params: {
+  agentId?: string;
+  ifVersion?: number;
+  content: string;
+  summary?: string;
+  csrfToken: string;
+}): Promise<PutAssistantSysctxResponse> {
+  const qs = new URLSearchParams();
+  return requestJson<PutAssistantSysctxResponse>(`/api/ai-desk/assistant/sysctx${withAgentQuery(qs, params.agentId)}`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      content: params.content,
+      ifVersion: params.ifVersion,
+      ...(params.summary ? { summary: params.summary } : {}),
+    }),
+  });
+}
+
+export function fetchAssistantSysctxHistory(params: {
+  agentId?: string;
+}): Promise<ItemHistoryResponse> {
+  return requestJson<ItemHistoryResponse>(`/api/ai-desk/assistant/sysctx/history${withAgentQuery(new URLSearchParams(), params.agentId)}`);
+}
+
+export function fetchAssistantSysctxVersion(params: {
+  agentId?: string;
+  version: number;
+}): Promise<ItemVersionResponse> {
+  return requestJson<ItemVersionResponse>(
+    `/api/ai-desk/assistant/sysctx/versions/${encodeURIComponent(String(params.version))}${withAgentQuery(new URLSearchParams(), params.agentId)}`,
+  );
+}
+
+export function fetchAssistantSysctxDiff(params: {
+  agentId?: string;
+  from: number;
+  to?: number;
+  context?: number;
+}): Promise<ItemDiffResponse> {
+  const qs = new URLSearchParams({ from: String(params.from) });
+  if (params.to !== undefined) qs.set('to', String(params.to));
+  if (params.context !== undefined) qs.set('context', String(params.context));
+  return requestJson<ItemDiffResponse>(`/api/ai-desk/assistant/sysctx/diff${withAgentQuery(qs, params.agentId)}`);
+}
+
+export function restoreAssistantSysctx(params: {
+  agentId?: string;
+  version: number;
+  ifVersion?: number;
+  summary?: string;
+  csrfToken: string;
+}): Promise<PutAssistantSysctxResponse> {
+  return requestJson<PutAssistantSysctxResponse>(`/api/ai-desk/assistant/sysctx/restore${withAgentQuery(new URLSearchParams(), params.agentId)}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-csrf-token': params.csrfToken,
+    },
+    body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      version: params.version,
+      ...(params.ifVersion !== undefined ? { ifVersion: params.ifVersion } : {}),
+      ...(params.summary ? { summary: params.summary } : {}),
+    }),
+  });
+}
+
+export function fetchAssistantSchedules(params?: { agentId?: string }): Promise<AssistantSchedulesResponse> {
+  return requestJson<AssistantSchedulesResponse>(`/api/ai-desk/assistant/schedules${withAgentQuery(new URLSearchParams(), params?.agentId)}`);
 }
 
 export function createAssistantSchedule(params: {
+  agentId?: string;
   title: string;
   triggerType: AssistantScheduleTriggerType;
   at?: string | null;
@@ -692,13 +939,14 @@ export function createAssistantSchedule(params: {
   route?: string | null;
   csrfToken: string;
 }): Promise<MutateAssistantScheduleResponse> {
-  return requestJson<MutateAssistantScheduleResponse>('/api/ai-desk/assistant/schedules', {
+  return requestJson<MutateAssistantScheduleResponse>(`/api/ai-desk/assistant/schedules${withAgentQuery(new URLSearchParams(), params.agentId)}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       'x-csrf-token': params.csrfToken,
     },
     body: JSON.stringify({
+      ...(params.agentId ? { agentId: params.agentId } : {}),
       title: params.title,
       triggerType: params.triggerType,
       at: params.at ?? null,
@@ -714,6 +962,7 @@ export function createAssistantSchedule(params: {
 export function updateAssistantSchedule(
   id: string,
   params: {
+    agentId?: string;
     title?: string;
     triggerType?: AssistantScheduleTriggerType;
     at?: string | null;
@@ -727,6 +976,7 @@ export function updateAssistantSchedule(
   },
 ): Promise<MutateAssistantScheduleResponse> {
   const body: Record<string, unknown> = {};
+  if (params.agentId) body.agentId = params.agentId;
   if (params.title !== undefined) body.title = params.title;
   if (params.triggerType !== undefined) body.triggerType = params.triggerType;
   if (params.at !== undefined) body.at = params.at;
@@ -737,7 +987,7 @@ export function updateAssistantSchedule(
   if (params.route !== undefined) body.route = params.route;
   if (params.status !== undefined) body.status = params.status;
   return requestJson<MutateAssistantScheduleResponse>(
-    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}`,
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}${withAgentQuery(new URLSearchParams(), params.agentId)}`,
     {
       method: 'PATCH',
       headers: {
@@ -751,10 +1001,10 @@ export function updateAssistantSchedule(
 
 export function deleteAssistantSchedule(
   id: string,
-  params: { csrfToken: string },
+  params: { agentId?: string; csrfToken: string },
 ): Promise<DeleteAssistantScheduleResponse> {
   return requestJson<DeleteAssistantScheduleResponse>(
-    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}`,
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}${withAgentQuery(new URLSearchParams(), params.agentId)}`,
     {
       method: 'DELETE',
       headers: {
@@ -766,10 +1016,10 @@ export function deleteAssistantSchedule(
 
 export function runAssistantScheduleNow(
   id: string,
-  params: { csrfToken: string },
+  params: { agentId?: string; csrfToken: string },
 ): Promise<RunAssistantScheduleResponse> {
   return requestJson<RunAssistantScheduleResponse>(
-    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}/run`,
+    `/api/ai-desk/assistant/schedules/${encodeURIComponent(id)}/run${withAgentQuery(new URLSearchParams(), params.agentId)}`,
     {
       method: 'POST',
       headers: {

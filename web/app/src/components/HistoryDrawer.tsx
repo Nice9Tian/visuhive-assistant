@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocPayload, TablePayload } from '@visuhive/assistant';
 import {
   ApiError,
@@ -10,8 +10,10 @@ import {
   restoreItemVersion,
 } from '../api.ts';
 import type {
+  ItemDiffResponse,
   ItemDiffResult,
   ItemHistoryEntry,
+  ItemHistoryResponse,
   ItemVersionResponse,
   LoadedItem,
   RestoreItemResponse,
@@ -21,19 +23,67 @@ import { TableViewer } from './TableViewer.tsx';
 
 type DetailTab = 'diff-current' | 'diff-prev' | 'preview';
 
-interface HistoryDrawerProps {
-  item: LoadedItem;
-  csrfToken: string;
-  onClose: () => void;
-  onRestored: (res: RestoreItemResponse) => void;
+export interface HistoryDrawerAdapter {
+  adapterKey: string;
+  title: string;
+  currentVersion: number;
+  fetchHistory: () => Promise<ItemHistoryResponse>;
+  fetchVersion: (version: number) => Promise<ItemVersionResponse>;
+  fetchDiff: (params: { from: number; to?: number; context?: number }) => Promise<ItemDiffResponse>;
+  restoreVersion: (targetVersion: number) => Promise<void>;
 }
 
-export function HistoryDrawer({
-  item,
-  csrfToken,
-  onClose,
-  onRestored,
-}: HistoryDrawerProps) {
+type HistoryDrawerProps =
+  | {
+      item: LoadedItem;
+      csrfToken: string;
+      onClose: () => void;
+      onRestored: (res: RestoreItemResponse) => void;
+      adapter?: undefined;
+    }
+  | {
+      adapter: HistoryDrawerAdapter;
+      onClose: () => void;
+      item?: undefined;
+      csrfToken?: undefined;
+      onRestored?: undefined;
+    };
+
+export function HistoryDrawer(props: HistoryDrawerProps) {
+  const { onClose } = props;
+  const item = props.item;
+  const csrfToken = props.csrfToken;
+  const onRestored = props.onRestored;
+
+  const resolvedAdapter = useMemo<HistoryDrawerAdapter>(() => {
+    if (props.adapter) return props.adapter;
+    const loaded = item!;
+    const token = csrfToken!;
+    const handleRestored = onRestored!;
+    return {
+      adapterKey: `item:${loaded.id}`,
+      title: loaded.title || loaded.id,
+      currentVersion: loaded.version,
+      fetchHistory: () => fetchItemHistory(loaded.id),
+      fetchVersion: (version) => fetchItemVersion(loaded.id, version),
+      fetchDiff: (params) => fetchItemDiff(loaded.id, params),
+      restoreVersion: async (targetVersion) => {
+        const res = await restoreItemVersion(loaded.id, {
+          targetVersion,
+          baseVersion: loaded.version,
+          csrfToken: token,
+        });
+        handleRestored(res);
+      },
+    };
+  }, [props.adapter, item, csrfToken, onRestored]);
+
+  // Keep latest callbacks in a ref so parent re-renders (e.g. inline onRestored or
+  // statusMessage timeouts) never re-fetch history or reset the user's selection.
+  const adapterRef = useRef<HistoryDrawerAdapter>(resolvedAdapter);
+  adapterRef.current = resolvedAdapter;
+  const adapterKey = resolvedAdapter.adapterKey;
+
   const [versions, setVersions] = useState<ItemHistoryEntry[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -49,13 +99,16 @@ export function HistoryDrawer({
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
 
+  const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setListLoading(true);
     setListError(null);
     try {
-      const res = await fetchItemHistory(item.id);
+      const res = await adapterRef.current.fetchHistory();
+      if (seq !== listSeqRef.current) return;
       setVersions(res.versions);
       const initial = res.versions.length > 1 ? res.versions[1] : res.versions[0];
       if (initial) {
@@ -65,23 +118,26 @@ export function HistoryDrawer({
         setSelectedVersion(null);
       }
     } catch (err) {
-      if (err instanceof NotLoggedInError) return;
+      if (err instanceof NotLoggedInError || seq !== listSeqRef.current) return;
       setListError(err instanceof ApiError ? err.message : '加载历史版本失败，请重试。');
     } finally {
-      setListLoading(false);
+      if (seq === listSeqRef.current) {
+        setListLoading(false);
+      }
     }
-  }, [item.id]);
+  }, [adapterKey]);
 
   useEffect(() => {
     void loadList();
   }, [loadList]);
 
   const selectedEntry = versions.find((v) => v.version === selectedVersion) ?? null;
-  const latestVersion = versions[0]?.version ?? item.version;
+  const latestVersion = versions[0]?.version ?? resolvedAdapter.currentVersion;
   const selectedIndex = versions.findIndex((v) => v.version === selectedVersion);
   const prevEntry = selectedIndex >= 0 && selectedIndex + 1 < versions.length
     ? versions.slice(selectedIndex + 1).find((v) => !v.deleted) ?? null
     : null;
+  const prevVersion = prevEntry?.version ?? null;
 
   useEffect(() => {
     if (selectedVersion === null) return;
@@ -92,33 +148,34 @@ export function HistoryDrawer({
     setRestoreError(null);
 
     const run = async () => {
+      const adapter = adapterRef.current;
       try {
         if (detailTab === 'preview') {
-          const res = await fetchItemVersion(item.id, selectedVersion);
+          const res = await adapter.fetchVersion(selectedVersion);
           if (seq !== detailSeqRef.current) return;
           setPreviewData(res);
           setDiffData(null);
         } else if (detailTab === 'diff-current') {
           if (selectedVersion === latestVersion) {
-            const res = await fetchItemVersion(item.id, selectedVersion);
+            const res = await adapter.fetchVersion(selectedVersion);
             if (seq !== detailSeqRef.current) return;
             setPreviewData(res);
             setDiffData(null);
           } else {
-            const res = await fetchItemDiff(item.id, { from: selectedVersion });
+            const res = await adapter.fetchDiff({ from: selectedVersion });
             if (seq !== detailSeqRef.current) return;
             setDiffData(res.diff);
             setPreviewData(null);
           }
         } else {
-          if (!prevEntry) {
-            const res = await fetchItemVersion(item.id, selectedVersion);
+          if (prevVersion === null) {
+            const res = await adapter.fetchVersion(selectedVersion);
             if (seq !== detailSeqRef.current) return;
             setPreviewData(res);
             setDiffData(null);
           } else {
-            const res = await fetchItemDiff(item.id, {
-              from: prevEntry.version,
+            const res = await adapter.fetchDiff({
+              from: prevVersion,
               to: selectedVersion,
             });
             if (seq !== detailSeqRef.current) return;
@@ -139,7 +196,7 @@ export function HistoryDrawer({
     };
 
     void run();
-  }, [detailTab, item.id, latestVersion, prevEntry, selectedVersion]);
+  }, [adapterKey, detailTab, latestVersion, prevVersion, selectedVersion]);
 
   const handleSelectVersion = (entry: ItemHistoryEntry) => {
     setSelectedVersion(entry.version);
@@ -157,12 +214,7 @@ export function HistoryDrawer({
     setRestoring(true);
     setRestoreError(null);
     try {
-      const res = await restoreItemVersion(item.id, {
-        targetVersion: selectedVersion,
-        baseVersion: item.version,
-        csrfToken,
-      });
-      onRestored(res);
+      await adapterRef.current.restoreVersion(selectedVersion);
     } catch (err) {
       if (err instanceof NotLoggedInError) return;
       setRestoreError(err instanceof ApiError ? err.message : '恢复失败，请重试。');
@@ -188,7 +240,7 @@ export function HistoryDrawer({
         <header className="history-drawer__header">
           <div className="history-drawer__heading">
             <h2 id="history-drawer-title" className="history-drawer__title">
-              历史版本 · {item.title || item.id}
+              历史版本 · {resolvedAdapter.title}
             </h2>
             <span className="history-drawer__count">共 {versions.length} 版</span>
           </div>
@@ -241,6 +293,9 @@ export function HistoryDrawer({
                         </div>
                         <div className="history-version-btn__who">
                           {v.who || '未记录'}
+                          {v.writer?.agentId && !(v.who || '').includes(v.writer.agentId)
+                            ? ` (${v.writer.agentId})`
+                            : ''}
                         </div>
                       </button>
                     </li>

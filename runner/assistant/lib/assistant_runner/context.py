@@ -18,6 +18,7 @@ import re
 from .routes import RouteSpec
 
 MAX_BOARD_CHARS = 6000
+MAX_SYSCTX_CHARS = 8000
 MAX_RECENT_CHARS = 12000
 MAX_RECENT_MESSAGES = 10
 MAX_DELTA_CHARS = 8000
@@ -289,6 +290,8 @@ def build_prompt_plan(
     session_doc: dict | None,
     board_doc: dict | None,
     board_external_changes: dict | None = None,
+    sysctx_doc: dict | None = None,
+    sysctx_external_changes: dict | None = None,
     is_secret_turn: bool = False,
     secret_board_doc: dict | None = None,
     secret_board_external_changes: dict | None = None,
@@ -302,6 +305,7 @@ def build_prompt_plan(
     now_ts = time_now(now_epoch)
     sdoc = session_doc if isinstance(session_doc, dict) else {}
     bdoc = board_doc if isinstance(board_doc, dict) else {}
+    scdoc = sysctx_doc if isinstance(sysctx_doc, dict) else {}
     sbdoc = secret_board_doc if is_secret_turn and isinstance(secret_board_doc, dict) else {}
 
     cli_sessions = sdoc.get("cliSessions") if isinstance(sdoc.get("cliSessions"), dict) else {}
@@ -346,6 +350,11 @@ def build_prompt_plan(
     if not effective_user_text and att_block:
         effective_user_text = "请查看上述上传的图片/文件并协助处理。"
     changes = board_changes_block(board_external_changes)
+    sysctx_changes = board_changes_block(
+        sysctx_external_changes,
+        tag="sysctx_external_changes",
+        title="SystemContext",
+    )
     secret_changes = (
         board_changes_block(
             secret_board_external_changes,
@@ -355,7 +364,12 @@ def build_prompt_plan(
         if is_secret_turn
         else ""
     )
-    tail_pieces = [changes, time_tag] if (changes and not is_secret_turn) else [time_tag]
+    tail_pieces: list[str] = []
+    if sysctx_changes and not is_secret_turn:
+        tail_pieces.append(sysctx_changes)
+    if changes and not is_secret_turn:
+        tail_pieces.append(changes)
+    tail_pieces.append(time_tag)
     # Explicit sync is independent of the CLI's last-seen cursor. A demoted
     # bubble can finish *behind* that cursor; never truncate or replay it twice.
     sync_ids = set(sdoc.get('pendingContextSync') or [])
@@ -407,7 +421,8 @@ def build_prompt_plan(
             reason="warm_resume_with_delta" if missed_turns else "warm_resume",
         )
 
-    # Fresh CLI session: Layer 0 (static) + Layer 1 (Board + compactSummary + recent dialogue) + Layer 2 (time + user)
+    # Fresh CLI session: Layer 0 (static) + Layer 1 (SysCtx + Board + compactSummary + recent dialogue) + Layer 2 (time + user)
+    sysctx_text = str(scdoc.get("text", scdoc.get("content")) or "").strip()
     board_text = str(bdoc.get("text", bdoc.get("content")) or "").strip()
     secret_board_text = str(sbdoc.get("text", sbdoc.get("content")) or "").strip()
     compact_summary = str(sdoc.get("compactSummary") or "").strip()
@@ -427,6 +442,13 @@ def build_prompt_plan(
 
     sections: list[str] = [build_static_layer_0(aidesk_origin, system_prompt_append)]
     layer1_parts: list[str] = []
+    if sysctx_text:
+        sysctx_section = f"## 助手私有设定 (SystemContext，仅本助手可见)\n{sysctx_text[:MAX_SYSCTX_CHARS]}"
+        if is_secret_turn and sysctx_changes:
+            sysctx_section += f"\n\n{sysctx_changes}"
+        layer1_parts.append(sysctx_section)
+    elif is_secret_turn and sysctx_changes:
+        layer1_parts.append(f"## 助手私有设定 (SystemContext，仅本助手可见)\n（空）\n\n{sysctx_changes}")
     if is_secret_turn:
         private_section = f"## 私密态势板 (Private Board，仅私密模式可见)\n{secret_board_text or '（空）'}"
         if secret_changes:

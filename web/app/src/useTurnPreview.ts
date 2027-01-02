@@ -28,13 +28,13 @@ function remaining(ticket: Receipt) {
 
 // Ordinary SSE, pagination, and the main message cache always contain placeholders.
 // Project these two IDs only at render time; no merging preview data into snapshots.
-export function useTurnPreview(csrfToken: string, chat: boolean) {
+export function useTurnPreview(csrfToken: string, chat: boolean, agentId?: string) {
   const current = useRef<Receipt | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [pair, setPair] = useState<VisiblePair | null>(null);
-  const revoke = useCallback((token: string) => {
-    void readTurnPreview(csrfToken, token, { hide: true }).catch(() => { /* hard TTL on BFF */ });
-  }, [csrfToken]);
+  const revoke = useCallback((token: string, scopedAgentId?: string) => {
+    void readTurnPreview(csrfToken, token, { agentId: scopedAgentId ?? agentId, hide: true }).catch(() => { /* hard TTL on BFF */ });
+  }, [csrfToken, agentId]);
   const hide = useCallback(() => {
     const ticket = current.current;
     current.current = null;
@@ -61,7 +61,7 @@ export function useTurnPreview(csrfToken: string, chat: boolean) {
       document.removeEventListener('visibilitychange', check);
       hide();
     };
-  }, [hide, chat]);
+  }, [hide, chat, agentId]);
 
   const begin = useCallback(() => {
     hide();
@@ -93,7 +93,7 @@ export function useTurnPreview(csrfToken: string, chat: boolean) {
       if (ticket !== current.current || !ticket.token) return;
       if (remaining(ticket) <= 0) { hide(); return; }
       try {
-        const reply = await readTurnPreview(csrfToken, ticket.token, { signal: ticket.controller.signal });
+        const reply = await readTurnPreview(csrfToken, ticket.token, { agentId, signal: ticket.controller.signal });
         if (ticket !== current.current) return;
         ticket.deadline = Math.min(ticket.deadline, Date.now() + reply.remainingMs);
         if (remaining(ticket) <= 0 || reply.id !== assistantMessage.id || reply.runId !== runId) { hide(); return; }
@@ -108,7 +108,7 @@ export function useTurnPreview(csrfToken: string, chat: boolean) {
       }
     };
     void read();
-  }, [csrfToken, hide, revoke]);
+  }, [agentId, csrfToken, hide, revoke]);
 
   const tokenFor = (m: AssistantMessage) => {
     const ticket = current.current;

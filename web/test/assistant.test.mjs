@@ -4,13 +4,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  assistantSessionKey, assistantShareboardKey, ASSISTANT_AGENTS_KEY,
+  assistantSessionKey, assistantShareboardKey, assistantSysctxKey, ASSISTANT_AGENTS_KEY,
   ASSISTANT_BOARD_KEY,
   ASSISTANT_SCHEDULES_KEY,
   ASSISTANT_SESSION_KEY,
   DEFAULT_ASSISTANT_ROUTE,
   DEFAULT_ASSISTANT_ROUTES, LEGACY_ASSISTANT_ROUTES,
-  MAX_ASSISTANT_MESSAGES,
+  MAX_ASSISTANT_AGENTS, MAX_ASSISTANT_MESSAGES, MAX_ASSISTANT_SYSCTX_CHARS,
   ASSISTANT_TOPICS, normalizeAssistantSessionDoc, projectSessionForRunner,
 } from '../../assistant/src/protocol/index.ts';
 import { MAX_ASSISTANT_AGENT_BUCKETS } from '../server/assistant-service.mjs';
@@ -1388,11 +1388,13 @@ async function agentFixture(t, bffOptions) {
   const headers = { cookie: `vh_session=${sessionToken}` };
   const boot = await apiJson(bffOrigin, '/api/ai-desk/bootstrap', { headers });
   const browser = browserWriteHeaders(bffOrigin, sessionToken, boot.json.csrfToken);
-  async function api(path, data, expected = 200) {
+  async function api(path, data, expected = 200, method) {
+    const basePath = path.split('?')[0];
+    const resolvedMethod = method ?? (!data ? 'GET' : (basePath === 'board' || basePath === 'sysctx') ? 'PUT' : 'POST');
     const result = await apiJson(bffOrigin, `/api/ai-desk/assistant/${path}`, {
-      method: !data ? 'GET' : path.split('?')[0] === 'board' ? 'PUT' : 'POST',
+      method: resolvedMethod,
       headers: path.startsWith('runner/') || path === 'history' ? runnerHeaders(mcpKey) : data ? browser : headers,
-      body: JSON.stringify(data),
+      body: data !== undefined ? JSON.stringify(data) : undefined,
     });
     assert.equal(result.status, expected, `${path}: ${result.text.slice(0, 200)}`);
     return result.json;
@@ -2787,4 +2789,185 @@ test('路由 ID 是唯一选择入口；兼容旧计划与旧偏好但不伪造�
   assert.equal(follow.route, opus.id);
   await api('runner/complete', { runId: follow.runId, status: 'error', error: 'not started' });
   assert.equal((await api('state')).session.messages.at(-1).routeUnknown, true);
+});
+
+test('Wave 2 P7: assistant_agents.json BFF 管理（CRUD/上限/CSRF/在线态）、sysctx 历史回滚、Board Diff 与 poll 隔离下发', async (t) => {
+  const { api, world, vault } = await agentFixture(t);
+  const { bffOrigin: origin, sessionToken } = world;
+
+  // 1. GET /agents 自动确保 cloud-main 存在，返回在线态摘要
+  const initialAgents = await api('agents');
+  assert.equal(initialAgents.defaultAgentId, 'cloud-main');
+  assert.equal(initialAgents.agents.length, 1);
+  assert.equal(initialAgents.agents[0].agentId, 'cloud-main');
+  assert.equal(initialAgents.agents[0].online, false);
+
+  // 写接口强校验 CSRF
+  const noCsrf = await apiJson(origin, '/api/ai-desk/assistant/agents', {
+    method: 'POST',
+    headers: { cookie: `vh_session=${sessionToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: '无CSRF' }),
+  });
+  assert.equal(noCsrf.status, 403);
+
+  // 2. POST /agents 创建云端助手 cloud-research 与桌面助手 win-desktop
+  const createdCloud = await api('agents', {
+    agentId: 'cloud-research',
+    title: '科研助手',
+    hostKind: 'cloud',
+  }, 201);
+  assert.equal(createdCloud.agent.agentId, 'cloud-research');
+  assert.equal(createdCloud.agent.hostKind, 'cloud');
+  assert.equal(createdCloud.agents.length, 2);
+
+  const createdWin = await api('agents', {
+    agentId: 'win-desktop',
+    title: 'Windows 桌面助手',
+    hostKind: 'windows',
+    deviceSlug: 'studio-pc',
+  }, 201);
+  assert.equal(createdWin.agent.hostKind, 'windows');
+  assert.equal(createdWin.agent.deviceSlug, 'studio-pc');
+
+  // 重复 agentId 报 409
+  const dup = await api('agents', { agentId: 'cloud-research', title: '重复' }, 409);
+  assert.equal(dup.code, 'agent-exists');
+
+  // PATCH /agents/:agentId 重命名并校验 cloud-main 禁止改非 cloud
+  const patched = await api('agents/cloud-research', { title: '论文写作助手' }, 200, 'PATCH');
+  assert.equal(patched.agent.title, '论文写作助手');
+  const badMain = await api('agents/cloud-main', { hostKind: 'windows' }, 400, 'PATCH');
+  assert.equal(badMain.code, 'bad-host-kind');
+
+  // 3. SystemContext 独立读写、8000 字上限、CAS 409、历史 Diff、预览与一键回滚
+  const stream2 = await openSseStream(origin, sessionToken, '?agentId=cloud-research');
+  t.after(() => stream2.close());
+  const init2 = await stream2.waitForEvent((e) => e.event === 'init');
+  assert.equal(init2.data.agentId, 'cloud-research');
+  assert.equal(init2.data.sysctx.version, 0);
+
+  await api('sysctx?agentId=cloud-main', {
+    content: 'MAIN_ONLY_PRIVATE_SYSCTX',
+    ifVersion: 0,
+    summary: '设置主助手私有设定',
+  }, 200, 'PUT');
+
+  const tooLong = await api('sysctx?agentId=cloud-research', {
+    content: 'x'.repeat(MAX_ASSISTANT_SYSCTX_CHARS + 1),
+    ifVersion: 0,
+  }, 400, 'PUT');
+  assert.equal(tooLong.code, 'sysctx-too-large');
+
+  const sc1 = await api('sysctx?agentId=cloud-research', {
+    content: '第一行：使用学术中文\n第二行：严禁编造文献',
+    ifVersion: 0,
+    summary: '初始化科研设定',
+  }, 200, 'PUT');
+  assert.equal(sc1.sysctx.version, 1);
+  const sseSc1 = await stream2.waitForEvent((e) => e.event === 'sysctx_updated' && e.data.sysctx.version === 1);
+  assert.match(sseSc1.data.sysctx.content, /学术中文/);
+
+  // CAS 409 拦截
+  const scConflict = await api('sysctx?agentId=cloud-research', {
+    content: '冲突写入',
+    ifVersion: 0,
+  }, 409, 'PUT');
+  assert.equal(scConflict.code, 'board-conflict');
+
+  const sc2 = await api('sysctx?agentId=cloud-research', {
+    content: '第一行：使用学术英文\n第二行：严禁编造文献\n第三行：附带 BibTeX',
+    ifVersion: 1,
+    summary: '改为英文并要求 BibTeX',
+  }, 200, 'PUT');
+  assert.equal(sc2.sysctx.version, 2);
+
+  // history / versions/:v / diff / restore 与 HistoryDrawer 协议完全一致
+  const scHist = await api('sysctx/history?agentId=cloud-research');
+  assert.equal(scHist.total, 2);
+  assert.equal(scHist.versions[0].version, 2);
+  assert.equal(scHist.versions[0].summary, '改为英文并要求 BibTeX');
+  assert.equal(scHist.versions[0].who, 'AI Desk Web');
+  const scVer1 = await api('sysctx/versions/1?agentId=cloud-research');
+  assert.equal(scVer1.payload.text, '第一行：使用学术中文\n第二行：严禁编造文献');
+  const scDiff = await api('sysctx/diff?agentId=cloud-research&from=1&to=2');
+  assert.equal(scDiff.diff.kind, 'doc');
+  assert.equal(scDiff.diff.identical, false);
+  assert.match(scDiff.diff.unified, /-第一行：使用学术中文/);
+  assert.match(scDiff.diff.unified, /\+第三行：附带 BibTeX/);
+
+  const scRestored = await api('sysctx/restore?agentId=cloud-research', {
+    version: 1,
+    ifVersion: 2,
+  }, 200, 'POST');
+  assert.equal(scRestored.restoredFrom, 1);
+  assert.equal(scRestored.sysctx.version, 3);
+  assert.equal(scRestored.sysctx.content, '第一行：使用学术中文\n第二行：严禁编造文献');
+  assert.equal(vault.readDecrypted(assistantSysctxKey('cloud-research')).text, '第一行：使用学术中文\n第二行：严禁编造文献');
+
+  // 4. Board /versions/:v & /diff 与 SecretBoard 403 门阀，及 restore 触发下一轮 <shareboard_external_changes>
+  await api('board?agentId=cloud-research', { content: '共享板 v1', ifVersion: 0, summary: '初版' }, 200, 'PUT');
+  await api('board?agentId=cloud-research', { content: '共享板 v2\n新增目标', ifVersion: 1, summary: '加目标' }, 200, 'PUT');
+  const bHist = await api('board/history?agentId=cloud-research');
+  assert.equal(bHist.versions.length, 2);
+  const bVer1 = await api('board/versions/1?agentId=cloud-research');
+  assert.equal(bVer1.payload.text, '共享板 v1');
+  const bDiff = await api('board/diff?agentId=cloud-research&from=1');
+  assert.equal(bDiff.diff.stats.added, 2);
+
+  // 私密板版本与 Diff 严守 403 门阀
+  await api('board?agentId=cloud-research&scope=secret&includeSecret=1', {
+    content: '私密板 v1', ifVersion: 0, scope: 'secret', includeSecret: true,
+  }, 200, 'PUT');
+  await api('board/versions/1?agentId=cloud-research&scope=secret', undefined, 403);
+  await api('board/diff?agentId=cloud-research&scope=secret&from=1', undefined, 403);
+  const sbVer1 = await api('board/versions/1?agentId=cloud-research&scope=secret&includeSecret=1');
+  assert.equal(sbVer1.payload.text, '私密板 v1');
+
+  // 5. Runner poll 隔离下发本助手专属 sysctx + sysctxExternalChanges（绝不泄露 cloud-main 的 sysctx！）
+  await api('messages?agentId=cloud-research', { content: '你好科研助手' }, 201);
+  const poll1 = await api('runner/poll', { agentId: 'cloud-research', timeoutMs: 0 });
+  assert.equal(poll1.job.agentId, 'cloud-research');
+  assert.equal(poll1.job.sysctx.text, '第一行：使用学术中文\n第二行：严禁编造文献');
+  assert.equal(poll1.job.sysctx.version, 3);
+  assert.equal(poll1.job.sysctxExternalChanges.toVersion, 3);
+  assert.doesNotMatch(JSON.stringify(poll1.job), /MAIN_ONLY_PRIVATE_SYSCTX/);
+
+  // GET /agents 此时反映 cloud-research 在线且活跃运行中
+  const agentsLive = await api('agents');
+  const liveResearch = agentsLive.agents.find((a) => a.agentId === 'cloud-research');
+  assert.equal(liveResearch.online, true);
+  assert.equal(liveResearch.hasForegroundRun, true);
+
+  // 完结推进 lastSeenBoardVersion & lastSeenSysctxVersion
+  await api('runner/complete', {
+    agentId: 'cloud-research',
+    runId: poll1.job.runId,
+    runGrant: poll1.job.runGrant,
+    status: 'done',
+    content: '收到！',
+  });
+
+  // 回滚 ShareBoard v1 -> 生成 v3 commit -> 下一轮 poll 必须携带 boardExternalChanges 而无 sysctxExternalChanges
+  const bRestored = await api('board/restore?agentId=cloud-research', { version: 1, ifVersion: 2 }, 200, 'POST');
+  assert.equal(bRestored.board.version, 3);
+  await api('messages?agentId=cloud-research', { content: '第二轮检查变更' }, 201);
+  const poll2 = await api('runner/poll', { agentId: 'cloud-research', timeoutMs: 0 });
+  assert.equal(poll2.job.boardExternalChanges.fromVersion, 2);
+  assert.equal(poll2.job.boardExternalChanges.toVersion, 3);
+  assert.equal(poll2.job.boardExternalChanges.latestText, '共享板 v1');
+  assert.equal(poll2.job.sysctxExternalChanges, undefined);
+  await api('runner/complete', {
+    agentId: 'cloud-research',
+    runId: poll2.job.runId,
+    runGrant: poll2.job.runGrant,
+    status: 'done',
+    content: '已感知回滚',
+  });
+
+  // 6. 单账号注册上限保护（<= MAX_ASSISTANT_AGENTS = 16）
+  for (let i = 3; i < MAX_ASSISTANT_AGENTS; i++) {
+    await api('agents', { agentId: `cloud-extra-${i}`, title: `助手 ${i}` }, 201);
+  }
+  const overLimit = await api('agents', { agentId: 'cloud-overflow', title: '超限助手' }, 400);
+  assert.equal(overLimit.code, 'agent-limit');
 });

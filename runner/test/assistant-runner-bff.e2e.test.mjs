@@ -573,3 +573,98 @@ else:
     }
   }
 });
+
+test('real runner (P7): 非默认长期助手注入专属 sysctx、VH_ASSISTANT_AGENT_ID 与外部变更同步，严禁跨助手泄露', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vh-runner-p7-'));
+  const world = await startAiDeskWorld({ host: '127.0.0.1' });
+  const { bffOrigin: origin, mcpKey, sessionToken } = world;
+  const agentId = 'cloud-research';
+
+  const cliScript = `#!/usr/bin/env python3
+import json, os, sys
+prompt = sys.stdin.read()
+assert os.environ.get('VH_ASSISTANT_AGENT_ID') == '${agentId}', os.environ.get('VH_ASSISTANT_AGENT_ID')
+assert 'MAIN_SECRET_SYSCTX_DO_NOT_LEAK' not in prompt
+if 'turn-1-sysctx' in prompt:
+    assert 'RESEARCH_SYSCTX_V1' in prompt, prompt[:400]
+    reply = 'SYSCTX_V1_OK'
+elif 'turn-2-sysctx' in prompt:
+    assert '<sysctx_external_changes>' in prompt and 'RESEARCH_SYSCTX_V2' in prompt, prompt[:400]
+    reply = 'SYSCTX_V2_OK'
+else:
+    raise AssertionError('unexpected prompt: ' + prompt[:300])
+print(json.dumps({'type': 'step_start', 'sessionID': 'ses_p7_1'}), flush=True)
+print(json.dumps({'type': 'text', 'sessionID': 'ses_p7_1', 'part': {'text': reply}}), flush=True)
+print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_p7_1'}), flush=True)
+`;
+
+  const creds = join(dir, 'credentials.json');
+  const cli = join(dir, 'opencode');
+  const work = join(dir, 'work');
+  await writeFile(creds, JSON.stringify({ mcpKey, workspaceRoot: work, aideskOrigin: origin }), { mode: 0o600 });
+  await writeFile(cli, cliScript, { mode: 0o700 });
+  const runner = spawn(bin, [], {
+    env: {
+      PATH: process.env.PATH,
+      PYTHONDONTWRITEBYTECODE: '1',
+      HOME: dir,
+      XDG_RUNTIME_DIR: dir,
+      ASSISTANT_AGENT_ID: agentId,
+      ASSISTANT_WORKDIR: work,
+      ASSISTANT_CREDENTIALS_FILE: creds,
+      AIDESK_ORIGIN: origin,
+      ASSISTANT_OPENCODE_BIN: cli,
+      ASSISTANT_AGY_BIN: join(dir, 'missing'),
+    },
+  });
+  let logs = '';
+  runner.stderr.on('data', (buf) => { logs += buf; });
+  const closed = once(runner, 'close');
+  t.after(async () => {
+    runner.kill('SIGTERM');
+    const timer = setTimeout(() => runner.kill('SIGKILL'), 3000);
+    await world.close();
+    await closed;
+    clearTimeout(timer);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const cookie = `vh_session=${sessionToken}`;
+  const { csrfToken } = await (await fetch(`${origin}/api/ai-desk/bootstrap`, { headers: { cookie } })).json();
+  async function api(path, data, method = data ? 'POST' : 'GET') {
+    const res = await fetch(`${origin}/api/ai-desk/assistant/${path}`, {
+      method,
+      ...(data ? { body: JSON.stringify(data) } : {}),
+      headers: {
+        cookie,
+        ...(data ? { 'content-type': 'application/json', origin, 'sec-fetch-site': 'same-origin', 'x-csrf-token': csrfToken } : {}),
+      },
+    });
+    if (!res.ok) assert.fail(`${res.status}: ${await res.text()}`);
+    return res.json();
+  }
+
+  await api('sysctx?agentId=cloud-main', { content: 'MAIN_SECRET_SYSCTX_DO_NOT_LEAK', ifVersion: 0 }, 'PUT');
+  await api(`sysctx?agentId=${agentId}`, { content: 'RESEARCH_SYSCTX_V1', ifVersion: 0, summary: '初版设定' }, 'PUT');
+
+  const until = async (fn, ms = 12_000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const state = await api(`state?agentId=${agentId}`);
+      if (fn(state)) return state;
+      await delay(80);
+    }
+    assert.fail(`timeout waiting runner (${agentId}); logs:\n${logs}`);
+  };
+
+  await until((s) => s.runner.online);
+  const t1 = await api(`messages?agentId=${agentId}`, { content: 'turn-1-sysctx' });
+  const s1 = await until((s) => s.session.messages.find((m) => m.runId === t1.runId && m.role === 'assistant')?.status === 'done');
+  assert.equal(s1.session.messages.find((m) => m.runId === t1.runId && m.role === 'assistant').content, 'SYSCTX_V1_OK');
+
+  // 外部更新 sysctx 后下一轮热续接必须携带 <sysctx_external_changes>
+  await api(`sysctx?agentId=${agentId}`, { content: 'RESEARCH_SYSCTX_V2', ifVersion: 1, summary: '升级设定' }, 'PUT');
+  const t2 = await api(`messages?agentId=${agentId}`, { content: 'turn-2-sysctx' });
+  const s2 = await until((s) => s.session.messages.find((m) => m.runId === t2.runId && m.role === 'assistant')?.status === 'done');
+  assert.equal(s2.session.messages.find((m) => m.runId === t2.runId && m.role === 'assistant').content, 'SYSCTX_V2_OK');
+});

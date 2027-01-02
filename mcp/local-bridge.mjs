@@ -1142,12 +1142,10 @@ export function createLocalBridge({
       const background = BACKGROUND_TOOLS.some(t => t.name === toolName);
       const toolArgs = message?.params?.arguments ?? {};
       const requestedAgentId = toolArgs && typeof toolArgs === 'object' ? toolArgs.agentId : undefined;
+      const omittedAgentId = requestedAgentId === undefined || requestedAgentId === null || requestedAgentId === '';
       const privateSelfHistory = canPrivateHistory
         && toolName === HISTORY_TOOL_NAME
-        && (requestedAgentId === undefined
-          || requestedAgentId === null
-          || requestedAgentId === ''
-          || requestedAgentId === currentAgentId);
+        && (omittedAgentId || requestedAgentId === currentAgentId);
       if (background || LOCAL_TOOL_NAMES.has(toolName) || privateSelfHistory) {
         try {
           let text;
@@ -1180,6 +1178,24 @@ export function createLocalBridge({
               isError: true,
             },
           };
+        }
+      }
+      // 非私密轮调用 visuhive_assistant_history 且未指定 agentId 时，自动绑定当前助手身份（VH_ASSISTANT_AGENT_ID）。
+      if (toolName === HISTORY_TOOL_NAME && omittedAgentId && currentAgentId !== 'cloud-main') {
+        const scopedMessage = {
+          ...message,
+          params: {
+            ...message.params,
+            arguments: {
+              ...(toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs) ? toolArgs : {}),
+              agentId: currentAgentId,
+            },
+          },
+        };
+        try {
+          return await forwardRemote(scopedMessage);
+        } catch (err) {
+          return { jsonrpc: '2.0', id, error: { code: -32603, message: err.message } };
         }
       }
     }
