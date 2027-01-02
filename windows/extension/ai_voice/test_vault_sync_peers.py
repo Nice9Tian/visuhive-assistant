@@ -12,46 +12,18 @@ UTC `Z` 时间戳、`#29` `toolCalls` / `#26` `fileSummaries`、`vh_history.py` 
 """
 from __future__ import annotations
 
-import base64
-import copy
-import json
-import os
-import sys
-import tempfile
-import threading
-import time
-import types
-import unittest
+import base64, copy, json, os, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
-
 import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
-for extra_dir in (
-    ROOT / "backend",
-    ROOT / "extension" / "visuhive_account",
-    ROOT / "extension" / "ai_voice",
-    ROOT / "extension" / "mcp",
-):
-    s = str(extra_dir)
-    if s not in sys.path:
-        sys.path.insert(0, s)
+for extra_dir in (ROOT / "backend", ROOT / "extension" / "visuhive_account", ROOT / "extension" / "ai_voice", ROOT / "extension" / "mcp"):
+    if str(extra_dir) not in sys.path:
+        sys.path.insert(0, str(extra_dir))
 
-import access_control
-import agent
-import ai_client
-import assistant_peers
-import assistant_sync
-import attachments
-import cli_cache
-import events
-import extensions
-import registry
-import vh_client
-import vh_crypto
-import vh_history
+import access_control, agent, ai_client, assistant_peers, assistant_sync, attachments, cli_cache, events, extensions, registry, vh_client, vh_crypto, vh_history
 from vh_remote import VaultRemote
 from vh_sync import SyncEngine
 
@@ -70,22 +42,10 @@ class MockEncryptedVaultServer:
         self.before_put_hooks: dict[str, list] = {}
 
     def seal(self, key: str, payload: dict) -> str:
-        return vh_crypto.seal(
-            payload,
-            data_key=self.data_key,
-            key_id=self.key_id,
-            account_id=self.account_id,
-            item_key=key,
-        )
+        return vh_crypto.seal(payload, data_key=self.data_key, key_id=self.key_id, account_id=self.account_id, item_key=key)
 
     def unseal(self, key: str, ciphertext: str) -> dict:
-        return vh_crypto.unseal(
-            ciphertext,
-            data_key=self.data_key,
-            key_id=self.key_id,
-            account_id=self.account_id,
-            item_key=key,
-        )
+        return vh_crypto.unseal(ciphertext, data_key=self.data_key, key_id=self.key_id, account_id=self.account_id, item_key=key)
 
     def read_plain(self, key: str) -> tuple[int, dict | None]:
         row = self.items.get(key)
@@ -100,12 +60,8 @@ class MockEncryptedVaultServer:
         now_ms = int(time.time() * 1000)
         ciphertext = self.seal(key, payload)
         entry = {
-            "version": next_ver,
-            "deleted": False,
-            "data": ciphertext,
-            "size": len(ciphertext),
-            "updatedAt": now_ms,
-            "writer": writer or {"kind": "web", "name": "AI Desk Mobile"},
+            "version": next_ver, "deleted": False, "data": ciphertext, "size": len(ciphertext),
+            "updatedAt": now_ms, "writer": writer or {"kind": "web", "name": "AI Desk Mobile"},
         }
         self.items[key] = entry
         self.versions.setdefault(key, []).append(copy.deepcopy(entry))
@@ -160,25 +116,16 @@ class MockEncryptedVaultServer:
                 row = self.items.get(key)
                 cur_ver = row["version"] if row else 0
                 if base_ver != cur_ver:
-                    return httpx.Response(
-                        409,
-                        json={
-                            "ok": False,
-                            "code": "conflict",
-                            "message": f"expected {cur_ver}, got {base_ver}",
-                            "current": {"version": cur_ver, "deleted": bool(row and row["deleted"])},
-                        },
-                    )
+                    return httpx.Response(409, json={
+                        "ok": False, "code": "conflict", "message": f"expected {cur_ver}, got {base_ver}",
+                        "current": {"version": cur_ver, "deleted": bool(row and row["deleted"])},
+                    })
                 next_ver = cur_ver + 1
                 self.head += 1
                 now_ms = int(time.time() * 1000)
                 entry = {
-                    "version": next_ver,
-                    "deleted": False,
-                    "data": ciphertext,
-                    "size": len(ciphertext),
-                    "updatedAt": now_ms,
-                    "writer": {"kind": "notebook", "loginId": "login_win_pc", "name": "WinAuto · Desktop"},
+                    "version": next_ver, "deleted": False, "data": ciphertext, "size": len(ciphertext),
+                    "updatedAt": now_ms, "writer": {"kind": "notebook", "loginId": "login_win_pc", "name": "WinAuto · Desktop"},
                 }
                 self.items[key] = entry
                 self.versions.setdefault(key, []).append(copy.deepcopy(entry))
@@ -303,12 +250,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
             remote_factory=remote_factory,
             log=lambda *a: None,
         )
-        self.fake_vh_module = types.SimpleNamespace(
-            api=self.api,
-            session=self.vh_session,
-            sync=self.sync_engine,
-        )
-
+        self.fake_vh_module = types.SimpleNamespace(api=self.api, session=self.vh_session, sync=self.sync_engine)
         orig_module = extensions.module
 
         def module_router(ext_id: str):
@@ -323,16 +265,10 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
         self.addCleanup(self.ext_patch.stop)
 
         self.ledger = cli_cache.CliCacheLedger(
-            self.data_dir / "ai_voice" / "cli-cache-ledger.json",
-            home=self.fake_home,
-            env=os.environ,
-        )
+            self.data_dir / "ai_voice" / "cli-cache-ledger.json", home=self.fake_home, env=os.environ)
         self.sync_mgr = assistant_sync.DesktopVaultSyncManager(
-            state_dir=self.data_dir / "ai_voice",
-            cache_ledger=self.ledger,
-            remote_getter=remote_factory,
-            sync_getter=lambda: self.sync_engine,
-        )
+            state_dir=self.data_dir / "ai_voice", cache_ledger=self.ledger,
+            remote_getter=remote_factory, sync_getter=lambda: self.sync_engine)
         agent.ensure_primary_sync_chat(self.sync_mgr)
         self.sync_mgr.register_with_sync_engine(self.sync_engine)
 
@@ -408,28 +344,17 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
     def test_agents_registry_cas_self_registration_preserves_peers_on_409_conflict(self):
         # 预置云端 cloud-main 注册表
         self.vault_server.seed_plain("assistant_agents.json", {
-            "version": 1,
-            "defaultAgentId": "cloud-main",
-            "updatedAt": "2027-01-02T01:00:00.000Z",
-            "agents": [{
-                "agentId": "cloud-main",
-                "title": "云端主助手",
-                "hostKind": "cloud",
-                "createdAt": "2027-01-01T00:00:00.000Z",
-                "updatedAt": "2027-01-02T01:00:00.000Z",
-            }],
+            "version": 1, "defaultAgentId": "cloud-main", "updatedAt": "2027-01-02T01:00:00.000Z",
+            "agents": [{"agentId": "cloud-main", "title": "云端主助手", "hostKind": "cloud",
+                        "createdAt": "2027-01-01T00:00:00.000Z", "updatedAt": "2027-01-02T01:00:00.000Z"}],
         })
 
         # 模拟桌面首次写入 assistant_agents.json 时刚好另一台设备抢先写入引发 409 Conflict
         def concurrent_peer_write():
             _, cur = self.vault_server.read_plain("assistant_agents.json")
             cur["agents"].append({
-                "agentId": "win-desktop-laptop",
-                "title": "笔记本助手",
-                "hostKind": "windows",
-                "deviceSlug": "laptop",
-                "createdAt": "2027-01-02T02:00:00.000Z",
-                "updatedAt": "2027-01-02T02:00:00.000Z",
+                "agentId": "win-desktop-laptop", "title": "笔记本助手", "hostKind": "windows", "deviceSlug": "laptop",
+                "createdAt": "2027-01-02T02:00:00.000Z", "updatedAt": "2027-01-02T02:00:00.000Z",
             })
             self.vault_server.seed_plain("assistant_agents.json", cur)
 
@@ -471,13 +396,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
                 tname = f"local_tool_{i}"
                 on_event({"type": "tool", "name": tname, "input": {"step": i, "secretProbe": f"TOOL_SECRET_TRACE_{i}"}})
                 on_event({"type": "tool_result", "name": tname, "text": f"result_payload_{i}", "error": i == 2})
-            on_event({
-                "type": "text",
-                "text": (
-                    "预算与里程碑均已核对完毕。\n"
-                    f'<file_summary file_id="{fid1}">2027 Q1 研发预算总额为 500 万</file_summary>'
-                ),
-            })
+            on_event({"type": "text", "text": f'预算与里程碑均已核对完毕。\n<file_summary file_id="{fid1}">2027 Q1 研发预算总额为 500 万</file_summary>'})
             return "claude-sess-t1"
 
         cfg_claude = {**ai_client.DEFAULTS, "route": "claude", "claudeModel": "sonnet"}
@@ -541,13 +460,7 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
 
         def fake_claude_v1(prompt, system, *, session="", on_event, **_kw):
             seen_calls.append({"session": session, "system": system, "prompt": prompt})
-            on_event({
-                "type": "text",
-                "text": (
-                    "已为您记入桌面态势板。\n"
-                    '<board_update summary="建立桌面开发主线"># 桌面主线\n- 完成 Vault 直连同步\n- 保留四路 CLI</board_update>'
-                ),
-            })
+            on_event({"type": "text", "text": '已为您记入桌面态势板。\n<board_update summary="建立桌面开发主线"># 桌面主线\n- 完成 Vault 直连同步\n- 保留四路 CLI</board_update>'})
             return "claude-warm-sid-100"
 
         cfg_claude = {**ai_client.DEFAULTS, "route": "claude", "claudeModel": "sonnet"}
@@ -1331,6 +1244,77 @@ class WindowsVaultSyncAndPeersE2ETests(unittest.TestCase):
         self.assertFalse(junc_session_dir.exists(), "含 Windows NTFS junction 的会话目录应被完整移除")
         self.assertTrue(canary.is_file(), "NTFS junction 指向的外部目录文件严禁被删除")
         self.assertEqual(canary.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+        # 4) 账本符号链接防解引用绕过（CliCacheLedger.__init__ / default_ledger 均不得跟随文件或父目录 symlink 读写外部目标）
+        outside_target = self.fake_home.parent / "victim_ledger_target.json"
+        forged_raw = '[{"agentId":"win-desktop","cliKind":"claude","route":"claude:sonnet","sessionId":"sid-forged","pending":true}]'
+        outside_target.write_text(forged_raw, encoding="utf-8")
+
+        symlink_file = self.fake_home.parent / "symlinked-cli-ledger.json"
+        os.symlink(outside_target, symlink_file)
+        sym_ledger = cli_cache.CliCacheLedger(symlink_file, home=self.fake_home)
+        self.assertEqual(sym_ledger.entries, [], "账本文件本身为符号链接时 _load 必须拒绝解引用读取")
+        with self.assertRaises(ValueError):
+            sym_ledger.record("win-desktop", "claude", "claude:sonnet", "sid-legit")
+        self.assertEqual(outside_target.read_text(encoding="utf-8"), forged_raw, "严禁通过符号链接覆盖外部文件")
+
+        outside_parent = self.fake_home.parent / "victim_parent_dir"
+        outside_parent.mkdir(parents=True, exist_ok=True)
+        (outside_parent / "cli-cache-ledger.json").write_text(forged_raw, encoding="utf-8")
+        symlink_parent = self.fake_home.parent / "symlinked_ai_voice_dir"
+        os.symlink(outside_parent, symlink_parent, target_is_directory=True)
+        parent_sym_ledger = cli_cache.CliCacheLedger(symlink_parent / "cli-cache-ledger.json", home=self.fake_home)
+        self.assertEqual(parent_sym_ledger.entries, [], "父目录为符号链接/联接点时同样必须拒绝加载")
+        with self.assertRaises(ValueError):
+            parent_sym_ledger.record("win-desktop", "claude", "claude:sonnet", "sid-legit-2")
+
+        default_ledger_link = Path(os.environ["WINAUTO_DATA_DIR"]) / "ai_voice" / "cli-cache-ledger.json"
+        default_ledger_link.parent.mkdir(parents=True, exist_ok=True)
+        default_ledger_link.unlink(missing_ok=True)
+        os.symlink(outside_target, default_ledger_link)
+        try:
+            cli_cache._default_ledger = None
+            cli_cache._default_ledger_path = None
+            dl = cli_cache.default_ledger()
+            self.assertEqual(dl.entries, [], "default_ledger() 不得提前 resolve() 解引用账本文件符号链接")
+            with self.assertRaises(ValueError):
+                dl.record("win-desktop", "claude", "claude:sonnet", "sid-legit-3")
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), forged_raw)
+        finally:
+            default_ledger_link.unlink(missing_ok=True)
+            cli_cache._default_ledger = None
+            cli_cache._default_ledger_path = None
+
+        # 5) _enforce_local_cli_cache_reset 锁内快照线程安全：与高频持锁修改 self._session 并发时不得抛 RuntimeError
+        race_errors: list[Exception] = []
+        stop_race = threading.Event()
+
+        def mutator():
+            idx = 0
+            while not stop_race.is_set():
+                idx += 1
+                with self.sync_mgr._lock:
+                    self.sync_mgr._session[f"dyn_{idx % 5}"] = idx
+                    if idx % 2 == 0:
+                        self.sync_mgr._session.pop(f"dyn_{(idx + 2) % 5}", None)
+                    self.sync_mgr._session["interactEpoch"] = idx + 10
+
+        t_mut = threading.Thread(target=mutator, daemon=True)
+        t_mut.start()
+        try:
+            for _ in range(40):
+                try:
+                    self.sync_mgr._enforce_local_cli_cache_reset()
+                except Exception as exc:
+                    race_errors.append(exc)
+        finally:
+            stop_race.set()
+            t_mut.join(timeout=2)
+            with self.sync_mgr._lock:
+                for k in list(self.sync_mgr._session.keys()):
+                    if k.startswith("dyn_"):
+                        self.sync_mgr._session.pop(k, None)
+        self.assertEqual(race_errors, [], "_enforce_local_cli_cache_reset 并发执行不得出现字典迭代修改异常")
 
 
 if __name__ == "__main__":

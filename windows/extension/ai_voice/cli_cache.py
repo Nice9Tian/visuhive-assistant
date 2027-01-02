@@ -41,6 +41,33 @@ def _is_link_or_junction(path: Path) -> bool:
     return False
 
 
+def _has_unsafe_link_chain(raw_file: Path) -> bool:
+    """检查目标文件本身及其父目录链路是否包含符号链接或 NTFS 目录联接点。"""
+    abs_file = Path(os.path.abspath(raw_file))
+    if _is_link_or_junction(abs_file):
+        return True
+    cur = abs_file.parent
+    while True:
+        if _is_link_or_junction(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _normalize_ledger_path(raw_path: Path) -> Path:
+    """规范化账本路径但绝不解引用账本文件本身（亦不解引用含符号链接/联接点的父目录）。"""
+    abs_path = Path(os.path.abspath(raw_path))
+    if _has_unsafe_link_chain(abs_path):
+        return abs_path
+    try:
+        return abs_path.parent.resolve() / abs_path.name
+    except OSError:
+        return abs_path
+
+
 def _is_safe_root(root: Path) -> bool:
     if not isinstance(root, Path) or not root.is_absolute() or ".." in root.parts:
         return False
@@ -128,6 +155,8 @@ def _safe_remove(target: Path, root: Path) -> None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if _has_unsafe_link_chain(path):
+        raise ValueError("unsafe symlink path")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -256,13 +285,17 @@ class CliCacheLedger:
         self.home = (Path(home) if home is not None else Path.home()).resolve()
         self.env = env
         raw_path = Path(ledger_path) if ledger_path is not None else (user_data_dir() / "ai_voice" / "cli-cache-ledger.json")
-        self.path = raw_path.resolve()
+        self._raw_path = Path(os.path.abspath(raw_path))
+        self.path = _normalize_ledger_path(self._raw_path)
         self.entries: list[dict] = []
         self._held: dict[str, set[tuple[str, str]]] = {}
         self._load()
 
+    def _is_unsafe_path(self) -> bool:
+        return _has_unsafe_link_chain(self._raw_path) or _has_unsafe_link_chain(self.path)
+
     def _load(self) -> None:
-        if not self.path.is_file() or _is_link_or_junction(self.path):
+        if self._is_unsafe_path() or not self.path.is_file():
             self.entries = []
             return
         try:
@@ -298,7 +331,7 @@ class CliCacheLedger:
         self.entries = cleaned
 
     def _save(self) -> None:
-        if _is_link_or_junction(self.path):
+        if self._is_unsafe_path():
             raise ValueError("unsafe ledger symlink path")
         _atomic_write_bytes(self.path, json.dumps(self.entries, ensure_ascii=False).encode("utf-8"))
 
@@ -454,11 +487,11 @@ _default_ledger_path: Path | None = None
 def default_ledger() -> CliCacheLedger:
     """获取绑定当前 WINAUTO_DATA_DIR 的默认账本单例（测试切换 WINAUTO_DATA_DIR 时自动重建）。"""
     global _default_ledger, _default_ledger_path
-    expected = (user_data_dir() / "ai_voice" / "cli-cache-ledger.json").resolve()
+    expected = _normalize_ledger_path(user_data_dir() / "ai_voice" / "cli-cache-ledger.json")
     with _default_ledger_lock:
         if _default_ledger is None or _default_ledger_path != expected:
             _default_ledger = CliCacheLedger(expected)
-            _default_ledger_path = expected
+            _default_ledger_path = _default_ledger.path
             # 启动/首次加载时自动清扫上次未完成的 pending 残留
             _default_ledger.drain()
         return _default_ledger

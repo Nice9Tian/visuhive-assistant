@@ -1227,7 +1227,7 @@ class DesktopVaultSyncManager:
         if self._loaded:
             return
         path = self._state_file()
-        if path.is_file():
+        if not cli_cache._has_unsafe_link_chain(path) and path.is_file():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
@@ -1263,8 +1263,12 @@ class DesktopVaultSyncManager:
             "lastSyncedSecrets": self._last_synced_secrets,
         }
         target = self._state_file()
+        if cli_cache._has_unsafe_link_chain(target):
+            raise ValueError("unsafe assistant state symlink path")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
+        if cli_cache._is_link_or_junction(tmp):
+            raise ValueError("unsafe assistant temp symlink path")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, target)
 
@@ -1584,7 +1588,9 @@ class DesktopVaultSyncManager:
     def _enforce_local_cli_cache_reset(self) -> None:
         """重置桌面内存中的 CLI 会话指针，并按账本物理擦除已淘汰的本地 CLI 会话文件。"""
         with self._lock:
-            active_cli_sessions = copy.deepcopy(self._session.get("cliSessions") or {})
+            session_snapshot = copy.deepcopy(self._session)
+            active_cli_sessions = copy.deepcopy(session_snapshot.get("cliSessions") or {})
+            interact_epoch = _safe_counter(session_snapshot.get("interactEpoch"), 1)
             callbacks = list(self._on_security_reset_callbacks)
         if not active_cli_sessions:
             self.cache_ledger.retire_all(self.agent_id)
@@ -1592,10 +1598,10 @@ class DesktopVaultSyncManager:
             self.cache_ledger.reconcile(self.agent_id, active_cli_sessions)
         for cb in callbacks:
             try:
-                cb(self.agent_id, copy.deepcopy(self._session))
-            except Exception:
-                pass
-        events.emit("ai_chat_sync", {"agentId": self.agent_id, "interactEpoch": self._session.get("interactEpoch", 1)})
+                cb(self.agent_id, copy.deepcopy(session_snapshot))
+            except Exception as err:
+                print(f"[AI 对话同步] security reset callback failed: {err}")
+        events.emit("ai_chat_sync", {"agentId": self.agent_id, "interactEpoch": interact_epoch})
 
     # ---------------------------------------------------------------- 远端轻量轮询与外部 Board 历史增量计算
 
@@ -1609,7 +1615,9 @@ class DesktopVaultSyncManager:
         except Exception:
             pass
 
-    def _build_board_external_changes(self, from_version: int, to_version: int, latest_board: dict) -> dict | None:
+    def _build_board_external_changes(
+        self, from_version: int, to_version: int, latest_board: dict, prev_snapshot: tuple[int, str] = (0, ""),
+    ) -> dict | None:
         if to_version <= from_version:
             return None
         latest_text = str(latest_board.get("text") or "")
@@ -1633,8 +1641,7 @@ class DesktopVaultSyncManager:
                         summary=str(latest_board.get("lastSummary") or ""))
                 base_ver = from_version
                 rec_base = vh_history.reconstruct_version(ledger, base_ver) if base_ver >= 1 else None
-                prev_text = rec_base[1].get("text", "") if rec_base else (
-                    self._board_prev_snapshot[1] if self._board_prev_snapshot[0] == from_version else "")
+                prev_text = rec_base[1].get("text", "") if rec_base else (prev_snapshot[1] if prev_snapshot[0] == from_version else "")
                 for c in ledger.get("commits", []):
                     cver = int(c.get("version") or 0)
                     if cver <= from_version or cver > to_version:
@@ -1652,7 +1659,7 @@ class DesktopVaultSyncManager:
                 commits_out = []
 
         if not commits_out:
-            prev_text = self._board_prev_snapshot[1] if self._board_prev_snapshot[0] <= from_version else ""
+            prev_text = prev_snapshot[1] if prev_snapshot[0] <= from_version else ""
             commits_out.append({
                 "version": to_version, "createdAt": latest_board.get("updatedAt"),
                 "writer": latest_board.get("updatedBy"), "summary": latest_board.get("lastSummary") or "外部更新态势板",
@@ -1675,14 +1682,15 @@ class DesktopVaultSyncManager:
             if force_new_session:
                 self._session["cliSessions"] = {}
                 self._session["interactEpoch"] = _safe_counter(self._session.get("interactEpoch"), 1) + 1
+                self._save_local()
                 self.cache_ledger.reconcile(self.agent_id, {})
 
             session = copy.deepcopy(self._session)
-            board, board_ver = copy.deepcopy(self._shareboard), self._board_version
+            board, board_ver, board_prev = copy.deepcopy(self._shareboard), self._board_version, self._board_prev_snapshot
             sysctx, sysctx_ver = copy.deepcopy(self._sysctx), self._sysctx_version
             last_seen_sysctx_ver = self._last_seen_sysctx_version
 
-        board_changes = self._build_board_external_changes(session["lastSeenBoardVersion"], board_ver, board)
+        board_changes = self._build_board_external_changes(session["lastSeenBoardVersion"], board_ver, board, board_prev)
         board_changes_xml = format_board_external_changes_block(board_changes)
 
         sysctx_text = str(sysctx.get("text") or "").strip()[:MAX_ASSISTANT_SYSCTX_CHARS]
@@ -2059,7 +2067,8 @@ def default_manager() -> DesktopVaultSyncManager:
     """获取绑定当前 WINAUTO_DATA_DIR 与设备配置的默认同步管理器（测试切换目录/环境时自动重建）。"""
     global _default_manager, _default_manager_key
     agent_id, slug = resolve_desktop_agent_config()
-    state_dir = (user_data_dir() / "ai_voice").resolve()
+    raw_state_dir = Path(os.path.abspath(user_data_dir() / "ai_voice"))
+    state_dir = raw_state_dir if cli_cache._has_unsafe_link_chain(raw_state_dir) else raw_state_dir.resolve()
     key = (agent_id, state_dir)
     with _manager_lock:
         if _default_manager is None or _default_manager_key != key:
